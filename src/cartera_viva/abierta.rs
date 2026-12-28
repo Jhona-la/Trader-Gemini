@@ -34,6 +34,7 @@ pub(super) struct Minutero {
     viejos: Option<(u64, Viejos)>,
     /// Cuándo se vio por última vez que un contrato se había movido como si hubiera una noticia.
     noticias: Mapa<u64>,
+    cierres: Cierres,
 }
 
 impl Default for Minutero {
@@ -45,6 +46,7 @@ impl Default for Minutero {
             filas: Mapa::new(),
             viejos: None,
             noticias: Mapa::new(),
+            cierres: Cierres::default(),
         }
     }
 }
@@ -95,13 +97,97 @@ async fn trae(
     Ok(salida)
 }
 
+fn vispera(ahora: u64) -> u64 {
+    (ahora / MS_POR_DIA_UTC).saturating_sub(1) * MS_POR_DIA_UTC
+}
+
+enum Cierre {
+    Pendiente,
+    Reintentar(u64),
+    Precio(f64),
+}
+
+#[derive(Default)]
+struct Cierres {
+    // Un precio por minuto de cierre y símbolo, compartido entre grupos.
+    por_minuto: BTreeMap<u64, Mapa<Cierre>>,
+    viajes: JoinSet<(u64, String, Cierre)>,
+    segundo: u64,
+}
+
+fn ultimo_cierre(datos: &Value, minuto: u64) -> Option<f64> {
+    let con_tratos = |f: &Value| {
+        let t = f[0].as_u64()?;
+        let hace = minuto.checked_sub(t)?;
+        (f[8].as_u64()? > 0).then_some(())?;
+        (hace <= HORA_MS && hace % MINUTO_MS == 0).then(|| (t, numero(&f[4]).ok()))
+    };
+    let candidatas = filas(datos).ok()?.iter().filter_map(con_tratos);
+    let (_, p) = candidatas.max_by_key(|x| x.0)?;
+    let p = p?;
+    (p > 0.).then(|| p.ln())
+}
+
+async fn trae_cierre(b: Arc<impl Bolsa>, s: String, t: u64) -> (u64, String, Cierre) {
+    let consulta = Dato::Minutos {
+        simbolo: &s,
+        desde: t - HORA_MS,
+        n: 61,
+        indice: false,
+    };
+    let datos = b.datos(consulta).await.ok();
+    let cierre = match datos.and_then(|v| ultimo_cierre(&v, t)) {
+        Some(p) => Cierre::Precio(p),
+        None => Cierre::Reintentar(b.ahora() + MINUTO_MS),
+    };
+    (t, s, cierre)
+}
+
 impl Minutero {
+    /// Una hora de adelanto, también al arrancar en mitad de la ventana. Nunca se espera en la mesa.
+    pub(super) fn pide_cierres(&mut self, b: &Arc<impl Bolsa>, a: &Aperturas) {
+        let ahora = b.ahora();
+        if self.cierres.segundo == ahora / 1000 {
+            return;
+        }
+        self.recibe_cierres();
+        let c = &mut self.cierres;
+        c.segundo = ahora / 1000;
+        c.por_minuto
+            .retain(|t, _| ahora.saturating_sub(*t) < 6 * MS_POR_DIA_UTC);
+        for (s, t) in a.antiguas(ahora, ahora + HORA_MS) {
+            let x = &a.0[s];
+            let otros = x.otros.iter().map(|(s, _)| s);
+            let grupo = x.grupo.iter().flat_map(|(g, _)| g);
+            let precios = c.por_minuto.entry(t).or_default();
+            for s in std::iter::once(s).chain(otros).chain(grupo) {
+                match precios.get(s) {
+                    None => {}
+                    Some(Cierre::Reintentar(u)) if ahora >= *u => {}
+                    _ => continue,
+                }
+                precios.insert(s.clone(), Cierre::Pendiente);
+                c.viajes.spawn(trae_cierre(b.clone(), s.clone(), t));
+            }
+        }
+    }
+
+    fn recibe_cierres(&mut self) {
+        while let Some(r) = self.cierres.viajes.try_join_next() {
+            let Ok((t, s, cierre)) = r else { continue };
+            if let Some(m) = self.cierres.por_minuto.get_mut(&t) {
+                m.insert(s, cierre);
+            }
+        }
+    }
+
     /// Cada cuánto se va a decidir. Si cambia, se empieza de nuevo.
     pub(super) fn a_ritmo(&mut self, cada: u64) {
         let veces = (MINUTO_MS / cada) as usize;
         if veces != self.veces {
             *self = Self {
                 veces,
+                cierres: std::mem::take(&mut self.cierres),
                 ..Default::default()
             };
         }
@@ -109,7 +195,7 @@ impl Minutero {
 
     /// Tira lo de antes de la víspera.
     fn al_dia(&mut self, ahora: u64) {
-        let desde = (ahora / MS_POR_DIA_UTC).saturating_sub(1) * MS_POR_DIA_UTC;
+        let desde = vispera(ahora);
         let sobran = (desde.saturating_sub(self.desde) / MINUTO_MS) as usize;
         for x in self.filas.values_mut().flat_map(|f| &mut f.minutos) {
             x.drain(..sobran.min(x.len()));
@@ -123,7 +209,8 @@ impl Minutero {
     }
 
     /// Apunta lo que valen ahora todos: es con lo que acaba el último rato.
-    fn apunta(&mut self, ahora: u64, precios: &Mapa<f64>, indices: &Mapa<f64>) {
+    pub(super) fn apunta(&mut self, ahora: u64, precios: &Mapa<f64>, indices: &Mapa<f64>) {
+        self.recibe_cierres();
         self.al_dia(ahora);
         let (veces, minuto) = (self.veces, regla::minutos(ahora));
         let van = (ahora / (MINUTO_MS / veces as u64)) as usize;
@@ -249,7 +336,15 @@ impl Minutero {
     fn movido(&self, s: &str, desde: u64, hasta: u64) -> Option<f64> {
         let precio = &self.filas.get(s)?.minutos[0];
         let vale = |t: u64| precio.get((t.checked_sub(self.desde)? / MINUTO_MS) as usize);
-        let x = vale(hasta.checked_sub(MINUTO_MS)?)? - vale(desde)?;
+        let inicial = if desde < self.desde {
+            let Cierre::Precio(p) = self.cierres.por_minuto.get(&desde)?.get(s)? else {
+                return None;
+            };
+            p
+        } else {
+            vale(desde)?
+        };
+        let x = vale(hasta.checked_sub(MINUTO_MS)?)? - inicial;
         x.is_finite().then_some(x)
     }
 
@@ -363,6 +458,11 @@ struct Apertura {
 }
 
 impl Apertura {
+    fn coincide(&self, abre: u64, desde: u64, hasta: u64) -> bool {
+        abre - self.antes * MINUTO_MS <= hasta
+            && desde < abre.saturating_add(self.llega * MINUTO_MS)
+    }
+
     fn llega() -> u64 {
         15
     }
@@ -380,13 +480,21 @@ impl Aperturas {
         let a: Self = serde_json::from_slice(bytes).ok()?;
         let peso = |x: f64| x.is_finite() && x.abs() <= 2.0;
         let bien = |(s, a): (&String, &Apertura)| {
-            let otros = (a.otros.iter()).all(|(o, x)| o.ends_with("USDT") && o != s && peso(*x));
+            let mut vistos = BTreeSet::from([s]);
+            let otros = a
+                .otros
+                .iter()
+                .all(|(o, x)| o.ends_with("USDT") && vistos.insert(o) && peso(*x));
+            // El propio contrato sí cuenta en la media de su grupo
+            let mut suyos = BTreeSet::new();
             let grupo = (a.grupo.as_ref()).is_none_or(|(g, x)| {
-                !g.is_empty() && g.iter().all(|o| o.ends_with("USDT")) && peso(*x)
+                !g.is_empty()
+                    && g.iter().all(|o| o.ends_with("USDT") && suyos.insert(o))
+                    && peso(*x)
             });
             let dura = |(cerro, abre): &(u64, u64)| {
                 let duerme = abre.saturating_sub(*cerro);
-                (6 * HORA_MS..=24 * HORA_MS).contains(&duerme) && a.antes < duerme / MINUTO_MS
+                (6 * HORA_MS..=5 * MS_POR_DIA_UTC).contains(&duerme) && a.antes < duerme / MINUTO_MS
             };
             s.ends_with("USDT")
                 && peso(a.propio)
@@ -399,21 +507,30 @@ impl Aperturas {
         (!a.0.is_empty() && a.0.iter().all(bien)).then_some(a)
     }
 
+    /// Sesiones que se mirarán entre ambos instantes y cuyo primer precio ya no cabe en el minutero.
+    pub(super) fn antiguas(&self, desde: u64, hasta: u64) -> impl Iterator<Item = (&String, u64)> {
+        let ayer = vispera(desde);
+        self.0.iter().flat_map(move |(s, a)| {
+            a.sesiones.iter().filter_map(move |&(cerro, abre)| {
+                let t = cerro + Self::CERRADA_MS;
+                (t < ayer && t >= HORA_MS && a.coincide(abre, desde, hasta)).then_some((s, t))
+            })
+        })
+    }
+
     /// Cuántos contratos, y hasta cuándo se sabe.
     pub(super) fn cuantos(&self) -> (usize, u64) {
         let abren = self.0.values().flat_map(|a| &a.sesiones).map(|s| s.1);
         (self.0.len(), abren.max().unwrap_or_default())
     }
 
-    /// Cambia la nota de los que están a punto de abrir, salvo si hay una noticia o no se sabe. Dice si ya ha abierto y sólo
-    /// se guarda lo que haya.
+    /// Cambia la nota de los que están a punto de abrir, salvo si hay una noticia o no se sabe. Dice si sólo se guarda lo que
+    /// haya, porque ya ha abierto o porque se espera poco.
     pub(super) fn mira(&self, s: &str, ahora: u64, nota: &mut Nota, minutos: &Minutero) -> bool {
         let Some(a) = self.0.get(s) else {
             return false;
         };
-        let toca = |(_, abre): &&(u64, u64)| {
-            (abre - a.antes * MINUTO_MS..abre + a.llega * MINUTO_MS).contains(&ahora)
-        };
+        let toca = |(_, abre): &&(u64, u64)| a.coincide(*abre, ahora, ahora);
         let Some((cerro, abre)) = a.sesiones.iter().find(toca) else {
             return false;
         };
@@ -439,13 +556,15 @@ impl Aperturas {
             }
             Some(x * 1e4)
         };
-        *nota = match puntos() {
+        let puntos = puntos();
+        let poco = puntos.is_some_and(|x| x.abs() < Self::MINIMO);
+        *nota = match puntos {
             None => Nota::NoSeSabe,
             // Con un cero no se abre, y lo que se lleva se queda aunque la previsión vaya en contra
-            Some(x) if x.abs() < Self::MINIMO => Nota::Puntos(0.0),
+            Some(_) if poco => Nota::Puntos(0.0),
             Some(x) => Nota::Sitio(x, x.abs()),
         };
-        ahora >= *abre
+        poco || ahora >= *abre
     }
 }
 
@@ -497,12 +616,17 @@ pub(super) struct Despertador<'a> {
 }
 
 impl<'a> Despertador<'a> {
-    fn vigente(&self, minuto: u64) -> bool {
-        matches!(&self.serie, Some((t, _, rx)) if *t == minuto && !rx.is_closed())
+    /// El rato en que se está: el minuto o, decidiendo más veces, la parte del minuto. En cada una la última hora se mira con
+    /// otros precios.
+    fn rato(v: &Vivo, ms: u64) -> u64 {
+        ms / v.cada().clamp(1, MINUTO_MS)
+    }
+    fn vigente(&self, rato: u64) -> bool {
+        matches!(&self.serie, Some((t, _, rx)) if *t == rato && !rx.is_closed())
     }
     pub(super) fn prepara(&mut self, c: &Canal, v: &Vivo, m: &Minutero, sabe: &'a DeSemana) {
-        let minuto = v.mirado / MINUTO_MS;
-        if self.fallo == Some(minuto) || self.vigente(minuto) {
+        let rato = Self::rato(v, v.mirado);
+        if self.fallo == Some(rato) || self.vigente(rato) {
             return;
         }
         let anterior = self.serie.take().map(|(_, _, rx)| rx);
@@ -529,9 +653,9 @@ impl<'a> Despertador<'a> {
                     self.cruza(s, vivo.nota(k));
                 }
             }
-            self.serie = Some((minuto, vivo, rx));
+            self.serie = Some((rato, vivo, rx));
         } else {
-            self.fallo = Some(minuto);
+            self.fallo = Some(rato);
             let hora = v.mirado / HORA_MS;
             una_vez(format!("BOLSA hora {hora} sin EnVivo, sigue el reloj"));
         }
@@ -578,7 +702,7 @@ impl<'a> Despertador<'a> {
             && !v.toca(ahora)
             && ahora >= v.mirado + 1_000
             && ahora % v.cada() + 1_000 <= v.cada()
-            && self.vigente(ahora / MINUTO_MS)
+            && self.vigente(Self::rato(v, ahora))
     }
     pub(super) fn decidio(&mut self, extra: bool) {
         (self.anterior, self.fue_extra) = (Some(Instant::now()), extra);
@@ -733,7 +857,7 @@ mod pruebas {
                     (0..n as u64)
                         .map(|k| desde + k * MINUTO_MS)
                         .filter(|x| *x <= t)
-                        .map(|x| json!([x, 0, 0, 0, vale((x + MINUTO_MS).min(t))]))
+                        .map(|x| json!([x, 0, 0, 0, vale((x + MINUTO_MS).min(t)), 0, 0, 0, 1]))
                         .collect()
                 }
                 _ => return Err("no se pide".into()),
@@ -1214,7 +1338,31 @@ mod pruebas {
         assert!(e.turno(&d, MINUTO_MS + 1_000));
     }
 
-    // 6. Rojo quitando «self.fallo = Some(minuto)». Sin base se decide igual y se reintenta al minuto siguiente.
+    /// El caso que debe fallar: decidiendo cada quince segundos, mirar los precios nuevos con la última hora del minuto en punto.
+    #[tokio::test(start_paused = true)]
+    async fn en_cada_parte_del_minuto_la_ultima_hora_es_otra() {
+        let mut e = Ensayo::nuevo().await;
+        let sabe = sabe();
+        let mut d = Despertador::default();
+        let v = e.objetivo.vivo.as_mut().unwrap();
+        v.ajustes.cada_semana = 15_000;
+        e.memoria.minutero.a_ritmo(15_000);
+        let b = Feria::nueva(T + 300);
+        let v = e.objetivo.vivo.as_ref().unwrap();
+        let nombres: Vec<&str> = v.nombres.iter().map(String::as_str).collect();
+        let llena = e.memoria.minutero.completa(&b, &nombres, || true);
+        llena.await.unwrap();
+        e.decide(300, &de_sobra());
+        e.prepara(&mut d, &sabe);
+        assert!(d.vigente(T / 15_000));
+        e.prepara(&mut d, &sabe);
+        assert!(d.vigente(T / 15_000), "en el mismo rato no se rehace");
+        e.decide(15_300, &de_sobra());
+        e.prepara(&mut d, &sabe);
+        assert!(!d.vigente(T / 15_000) && d.vigente(T / 15_000 + 1));
+    }
+
+    // 6. Rojo quitando «self.fallo = Some(rato)». Sin base se decide igual y se reintenta al minuto siguiente.
     #[tokio::test(start_paused = true)]
     async fn sin_en_vivo_sigue_el_reparto_normal() {
         let mut e = Ensayo::nuevo().await;
@@ -1508,6 +1656,7 @@ mod pruebas {
             ("propio", json!(0.1)),
             ("otros", json!([["EWYUSDT", 0.5], ["SMHUSDT", 0.4]])),
             ("llega", json!(60)),
+            ("sesiones", json!([[cerro, cerro + 120 * hora]])),
             grupo(&["XUSDT", "YUSDT"], -1.25),
         ] {
             assert!(lee(clave, valor.clone()), "{clave} {valor}");
@@ -1517,6 +1666,8 @@ mod pruebas {
             ("otros", json!([["EWYUSDT", 0.5], ["XUSDT", 0.5]])),
             ("otros", json!([["EWY", 0.5]])),
             ("otro", json!(["EWYUSDT", 0.5])),
+            ("otros", json!([["YUSDT", 0.5], ["YUSDT", 0.4]])),
+            grupo(&["YUSDT", "YUSDT"], -1.25),
             grupo(&[], 1.0),
             grupo(&["YUSDT", "Z"], 1.0),
             grupo(&["YUSDT"], 2.1),
@@ -1525,12 +1676,216 @@ mod pruebas {
             ("antes", json!(18 * 60)),
             ("antes", json!(u64::MAX)),
             ("sesiones", json!([[cerro, cerro]])),
-            ("sesiones", json!([[cerro, cerro + 25 * hora]])),
+            ("sesiones", json!([[cerro, cerro + 120 * hora + 1]])),
             ("sobra", json!(1)),
         ] {
             assert!(!lee(clave, valor.clone()), "{clave} {valor}");
         }
         assert!(Aperturas::lee(b"{}").is_none());
+    }
+
+    fn asia(cerro: u64, abre: u64) -> Aperturas {
+        let a = json!({"C03USDT":{"propio":-0.2049,"antes":35,"sesiones":[[cerro,abre]]}});
+        Aperturas::lee(a.to_string().as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn sin_tratos_se_retrocede_como_mucho_sesenta_minutos() {
+        let fila = |t, p, n| json!([t, 0, 0, 0, p, 0, 0, 0, n]);
+        let antes = fila(T - HORA_MS, 8, 1);
+        let sin = fila(T, 90, 0);
+        let ultima = fila(T - MINUTO_MS, 10, 2);
+        let tarde = fila(T + MINUTO_MS, 99, 1);
+        let precio = |v: Value| ultimo_cierre(&v, T).map(f64::exp);
+        assert!((precio(json!([ultima, antes, sin, tarde])).unwrap() - 10.).abs() < 1e-10);
+        assert!((precio(json!([antes])).unwrap() - 8.).abs() < 1e-10);
+        assert_eq!(
+            precio(json!([fila(T - HORA_MS - MINUTO_MS, 7, 1), sin, tarde])),
+            None
+        );
+        assert_eq!(precio(json!([fila(T, 0, 1), fila(T - 1, 12, 1)])), None);
+    }
+
+    #[tokio::test]
+    async fn lunes_entero_con_el_viernes_y_un_grupo_compartido() {
+        let lunes = T - 2 * HORA_MS;
+        let (cerro, abre) = (lunes - 65 * HORA_MS, lunes + 90 * MINUTO_MS);
+        let b = Arc::new(Feria::nueva(lunes));
+        let mut m = Minutero::default();
+        let mut lista = json!({});
+        let grupo: Vec<_> = (0..28).map(nombre).collect();
+        for s in &grupo[..27] {
+            lista[s] = json!({"propio":-0.2,"otros":[[nombre(28),0.5]],"grupo":[grupo,-1.0],
+                "antes":35,"sesiones":[[cerro,abre]]});
+        }
+        let a = Aperturas::lee(lista.to_string().as_bytes()).unwrap();
+        let precios: Mapa<_> = (0..29)
+            .map(|i| {
+                m.filas.entry(nombre(i)).or_default();
+                let sube: f64 = if i == 28 { 0.02 } else { 0.04 };
+                (nombre(i), precio(i, cerro + 6 * MINUTO_MS) * sube.exp())
+            })
+            .collect();
+        for min in 0..1440 {
+            m.pide_cierres(&b, &a);
+            tokio::task::yield_now().await;
+            m.apunta(b.ahora(), &precios, &precios);
+            let mut nota = Nota::Puntos(3.);
+            let ya = a.mira("C03USDT", b.ahora(), &mut nota, &m);
+            assert_eq!(ya, (90..105).contains(&min));
+            if (55..105).contains(&min) {
+                let Nota::Sitio(x, _) = nota else {
+                    panic!("{min} {nota:?}")
+                };
+                assert!((x + 380.).abs() < 1e-8, "{x}");
+            } else {
+                assert_eq!(nota, Nota::Puntos(3.));
+            }
+            b.pasa(1);
+        }
+        let mut pedidos = b.han_pedido();
+        pedidos.sort();
+        assert_eq!(
+            pedidos,
+            (0..29).map(|i| (nombre(i), 61, false)).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sin_respuesta_espera_un_minuto_y_acierta_a_la_segunda() {
+        let cerro = T - 67 * HORA_MS;
+        let a = asia(cerro, T + 25 * MINUTO_MS);
+        let mut b = Arc::new(Feria {
+            roto: Some(3),
+            ..Feria::nueva(T)
+        });
+        let mut m = Minutero::default();
+        m.filas.entry(nombre(3)).or_default();
+        let p = Mapa::from([(nombre(3), precio(3, cerro + 6 * MINUTO_MS) * 1.04)]);
+        for ms in [0, 59_999, 60_000, 120_000] {
+            b.ahora.store(T + ms, Ordering::Relaxed);
+            m.pide_cierres(&b, &a);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            m.apunta(b.ahora(), &p, &p);
+            let mut nota = Nota::Puntos(1.);
+            a.mira("C03USDT", b.ahora(), &mut nota, &m);
+            if ms < MINUTO_MS {
+                assert_eq!(nota, Nota::NoSeSabe);
+            } else {
+                assert!(matches!(nota, Nota::Sitio(x, _) if (x + 80.3632412510734).abs() < 1e-9));
+            }
+            assert_eq!(
+                b.han_pedido().len(),
+                usize::from(ms == 0 || ms == MINUTO_MS)
+            );
+            Arc::get_mut(&mut b).unwrap().roto = None;
+        }
+    }
+
+    #[tokio::test]
+    async fn de_martes_a_viernes_los_mismos_bits_y_ninguna_peticion() {
+        for dia in 1..=4 {
+            let ahora = T + dia * MS_POR_DIA_UTC;
+            let cerro = ahora - 19 * HORA_MS;
+            let a = asia(cerro, ahora + 30 * MINUTO_MS);
+            let b = Arc::new(Feria::nueva(ahora));
+            let mut m = Minutero::default();
+            m.filas.entry(nombre(3)).or_default();
+            for (t, p) in [(cerro + 6 * MINUTO_MS, 10.), (ahora, 10.4)] {
+                m.apunta(t, &Mapa::from([(nombre(3), p)]), &Mapa::new());
+            }
+            m.pide_cierres(&b, &a);
+            tokio::task::yield_now().await;
+            assert!(b.han_pedido().is_empty());
+            let mut nota = Nota::Puntos(0.);
+            a.mira("C03USDT", ahora, &mut nota, &m);
+            let Nota::Sitio(x, _) = nota else {
+                panic!("{nota:?}")
+            };
+            let antes = -0.2049 * (10.4_f64.ln() - 10_f64.ln()) * 1e4;
+            assert_eq!(x.to_bits(), antes.to_bits());
+        }
+    }
+
+    /// El 4 de enero a las 00:50 UTC y tantos minutos: en Nueva York es domingo, y a una de Asia se la mira desde las 00:55.
+    async fn domingo(ajustes: Ajustes, minutos: u64) -> Objetivo {
+        let lunes = 1_799_020_800_000;
+        let cerro = 1_798_700_400_000;
+        let b = Arc::new(Feria::nueva(lunes + 50 * MINUTO_MS));
+        let a = Arc::new(asia(cerro, lunes + 90 * MINUTO_MS));
+        let ajustes = Ajustes {
+            aperturas: Some(a.clone()),
+            cada_semana: 15_000,
+            ..ajustes
+        };
+        let (reglas, cuenta) = (cerrada::catalogo(&info()).unwrap(), de_sobra());
+        let mut m = Memoria::default();
+        m.minutero.pide_cierres(&b, &a);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let hora = lunes - HORA_MS;
+        let o = calcular(&*b, &reglas, hora, &ajustes, &cuenta, &mut m);
+        let mut o = o.await.unwrap();
+        let v = o.vivo.as_mut().unwrap();
+        assert!(!v.abierta());
+        assert_eq!(v.tope_asia("C03USDT"), None);
+        v.notas = Some(Mutex::default());
+        for _ in 0..minutos {
+            b.pasa(1);
+            let indice = o.vivo.as_ref().unwrap().con_indice();
+            let foto = Mirada::pide(&*b, indice).await.unwrap();
+            o.al_minuto(&foto, b.ahora(), &cuenta, &reglas, &mut m);
+        }
+        o
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ano_nuevo_a_las_0055_aun_es_domingo_en_nueva_york() {
+        let ajustes = Ajustes {
+            dolares: Some(100.),
+            ..con_semana()
+        };
+        let o = domingo(ajustes, 5).await;
+        let v = o.vivo.as_ref().unwrap();
+        let nota = v.notas.as_ref().unwrap().lock().unwrap()[3];
+        assert_eq!(v.tope_asia("C03USDT"), Some(100.));
+        assert_eq!(v.tope_asia("C04USDT"), None);
+        assert!(matches!(nota, Nota::Sitio(x, _) if (x - 30.6738555851643).abs() < 1e-8));
+        assert!(o.pesos["C03USDT"].0 > 0.);
+    }
+
+    /// A una la decide el reparto de Asia y a la otra el del cierre: el tope de la empresa es uno para las dos.
+    #[tokio::test(start_paused = true)]
+    async fn una_familia_con_una_de_asia_no_gasta_dos_topes() {
+        let con = |familias, minutos| {
+            let ajustes = Ajustes {
+                veces: 10.,
+                en_uno: Some(1.12),
+                familias,
+                ..con_semana()
+            };
+            domingo(ajustes, minutos)
+        };
+        let peso = |o: &Objetivo, s: &str| o.pesos[s].0;
+        let sin = con(None, 5).await;
+        let asia = peso(&sin, "C03USDT");
+        assert!(asia != 0.);
+        let mut vistas = 0;
+        let otras = sin.pesos.iter().filter(|(s, _)| *s != "C03USDT");
+        for (otra, p) in otras.filter(|(_, p)| p.0 != 0.) {
+            let f = json!({"familias":[{"nombre":"X","motivo":"la misma empresa",
+                "miembros":[["C03USDT",1],[otra,(asia * p.0).signum() as i8]]}]});
+            let f = Familias::lee(f.to_string().as_bytes()).unwrap();
+            let f = Some(Arc::new(f));
+            // Mientras decide sólo el reparto del cierre, el tope es para ella
+            if peso(&con(f.clone(), 0).await, otra) == 0. {
+                continue;
+            }
+            let juntas = con(f, 5).await;
+            assert!((peso(&juntas, "C03USDT") / asia - 1.).abs() < 1e-3);
+            assert_eq!(peso(&juntas, otra), 0., "{otra}");
+            vistas += 1;
+        }
+        assert!(vistas > 0);
     }
 
     #[test]
@@ -1580,7 +1935,7 @@ mod pruebas {
         for ahora in [abre - MINUTO_MS, abre, abre + 59 * MINUTO_MS] {
             let (ya, nota) = mira("EWYUSDT", ahora, siempre);
             let espera = if ahora < abre { 0.0 } else { -200.0 };
-            assert_eq!(ya, ahora >= abre);
+            assert!(ya, "con poco, o ya abierta, sólo se guarda lo que haya");
             match nota {
                 Nota::Sitio(x, vale) => assert!((x - espera).abs() < 1e-9 && vale == x.abs()),
                 _ => assert_eq!(nota, Nota::Puntos(espera)),
@@ -1684,6 +2039,7 @@ mod pruebas {
     #[tokio::test(start_paused = true)]
     async fn el_motor_mira_el_indice_cada_minuto_y_compra_en_el_que_toca() {
         let con_tope = Ajustes {
+            aperturas: Some(Arc::new(asia(T - 67 * HORA_MS, T + 90 * MINUTO_MS))),
             veces: 14.0,
             en_uno: Some(1.12),
             pierde: 0.18,
@@ -1742,6 +2098,11 @@ mod pruebas {
             let (fin, ()) = tokio::join!(lazo, enviar);
             std::fs::remove_dir_all(&carpeta).unwrap();
             fin.unwrap();
+            let pedidos = b.feria.han_pedido();
+            assert_eq!(
+                pedidos.iter().filter(|p| p.1 == 61).count(),
+                usize::from(tope.is_some())
+            );
             let minutos: BTreeSet<_> = (b.indices.lock().unwrap().iter())
                 .map(|t| (t - T) / MINUTO_MS)
                 .collect();

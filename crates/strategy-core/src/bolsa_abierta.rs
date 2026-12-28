@@ -779,8 +779,14 @@ impl Dia {
         let mut lados = [neto; 2];
         let mut orden = Vec::new();
         let mut queda = 1.0 - lleva.iter().map(|l| l.abs()).sum::<f64>();
+        // Todo lo que se lleva espera en el libro a venderse: lo que cubre a otro de su familia puede salir antes
+        let mut cupos = reparto.cupos(&self.contratos, lleva);
+        for (i, hay) in lleva.iter().enumerate() {
+            cupos.reserva(i, -hay);
+        }
         for (_, pide, c) in entran {
             let peso = pide.signum() * pide.abs().min(queda);
+            let peso = cupos.limita(c.i, peso, lleva[c.i]);
             let va = &mut lados[usize::from(pide < 0.0)];
             let iria: [f64; 2] = std::array::from_fn(|j| va[j] + peso * cuentas[j][c.i]);
             let inclina = |(antes, iria): (&f64, &f64)| {
@@ -793,6 +799,7 @@ impl Dia {
             {
                 continue;
             }
+            cupos.reserva(c.i, peso);
             salida[c.i].peso = lleva[c.i] + peso;
             orden.push(c.i);
             queda -= peso.abs();
@@ -976,8 +983,102 @@ mod pruebas {
         exige: 0.0,
         en_uno: 0.56,
         quita: 0.09,
+        familias: Vec::new(),
     };
     const SUYO: f64 = 0.09 / 0.21 / 7.0;
+
+    fn familia(signos: &[f64]) -> Reparto {
+        use crate::bolsa_cerrada::Miembro;
+        let grupo = signos.iter().enumerate().map(|(i, &signo)| Miembro {
+            i,
+            signo,
+            lote: 0.0,
+            minimo: ORDEN,
+        });
+        Reparto {
+            familias: vec![grupo.collect()],
+            ..REPARTO
+        }
+    }
+
+    fn reparte_grupo(d: &Dia, r: &Reparto, hay: &[f64], nota: &[f64]) -> (Vec<Quiero>, Vec<usize>) {
+        let mut lleva = [0.0; N];
+        lleva[..hay.len()].copy_from_slice(hay);
+        let mut notas = [Nota::NoSeSabe; N];
+        notas[..nota.len()].copy_from_slice(&puntos(nota));
+        d.pesos_por_riesgo(&notas, T, &lleva, &[true; N], &[false; N], r)
+            .unwrap()
+    }
+
+    #[test]
+    fn gemelos_empatados_y_el_siguiente() {
+        let d = sueltos();
+        let r = familia(&[1.0, 1.0]);
+        let (q, orden) = reparte_grupo(&d, &r, &[], &[9.0, 9.0, 8.0]);
+        assert_eq!(orden, [0, 2]);
+        assert_eq!([q[0].peso, q[1].peso, q[2].peso], [SUYO, 0.0, SUYO]);
+        let (sin, _) = reparte_grupo(&d, &REPARTO, &[], &[9.0, 9.0, 8.0]);
+        assert!(sin[..3].iter().all(|q| q.peso.to_bits() == SUYO.to_bits()));
+    }
+
+    #[test]
+    fn el_triple_usa_su_propio_tope_y_respeta_el_lote() {
+        let mut d = sueltos();
+        d.contratos[1].desvio = 0.02;
+        let mut r = familia(&[1.0, 1.0]);
+        let pide = |r: &Reparto| reparte_grupo(&d, r, &[SUYO / 2.0], &[0.0, 20.0, 8.0]);
+        let (q, _) = pide(&r);
+        assert!((q[1].peso - 0.15 / 7.0).abs() < 1e-12);
+        r.familias[0][1].lote = 0.008;
+        assert_eq!(pide(&r).0[1].peso, 0.016);
+        r.familias[0][1].minimo = 0.017;
+        assert_eq!(pide(&r).1, [2]);
+    }
+
+    #[test]
+    fn el_inverso_que_espera_venderse_no_deja_sitio() {
+        let d = sueltos();
+        let r = familia(&[1.0, -1.0, 1.0]);
+        let mitad = SUYO / 2.0;
+        let con = |x| reparte_grupo(&d, &r, &[mitad; 2], &[0.0, x, 9.0]).0[2].peso;
+        // Se quede o salga: si se llenan su venta y la entrada, la familia llevaría una vez y media su tope
+        assert_eq!(con(0.0), mitad);
+        assert_eq!(con(-9.0), mitad);
+        for lado in [-1.0, 1.0] {
+            // Comprar el directo y vender el inverso gastan el mismo lado.
+            let (_, orden) = reparte_grupo(&d, &r, &[], &[10.0 * lado, 9.0 * lado, 8.0 * lado]);
+            assert_eq!(orden, [0, 1]);
+            assert_eq!(
+                reparte_grupo(&d, &r, &[], &[10.0 * lado, -9.0 * lado]).1,
+                [0]
+            );
+        }
+    }
+
+    #[test]
+    fn la_familia_pasada_del_tope_no_crece_ni_se_liquida() {
+        let d = sueltos();
+        let r = familia(&[1.0; 3]);
+        for lado in [-1.0, 1.0] {
+            let hay = 0.65 * lado * SUYO;
+            let (q, orden) = reparte_grupo(&d, &r, &[hay, hay], &[9.0 * lado; 3]);
+            assert!(orden.is_empty());
+            assert_eq!([q[0].peso, q[1].peso, q[2].peso], [hay, hay, 0.0]);
+            assert!(q[0].gana > 0.0);
+        }
+    }
+
+    #[test]
+    fn el_que_no_se_opera_solo_frena_si_lleva_algo() {
+        let mut d = sueltos();
+        d.contratos[0].se_opera = false;
+        let r = familia(&[1.0; 2]);
+        let pide = |hay| reparte_grupo(&d, &r, &[hay], &[9.0, 9.0, 8.0]);
+        assert_eq!(pide(0.0).1, [1, 2]);
+        let (q, orden) = pide(-SUYO);
+        assert!(q[0].peso.is_nan());
+        assert_eq!(orden, [2]);
+    }
 
     #[test]
     fn cada_uno_lo_suyo_y_primero_el_que_mas_promete_por_lo_que_se_mueve() {

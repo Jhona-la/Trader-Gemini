@@ -328,7 +328,7 @@ pub struct Foto {
 }
 
 /// Con qué se reparte cuando cada contrato lleva lo suyo, y no todos lo mismo.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Reparto {
     /// Dólares de la cuenta.
     pub cuenta: f64,
@@ -343,6 +343,53 @@ pub struct Reparto {
     pub en_uno: f64,
     /// La parte de la cuenta que se puede llevar el peor salto de uno. Lo normal, [`QUITA`].
     pub quita: f64,
+    /// Grupos con los índices de esta foto.
+    pub familias: Vec<Vec<Miembro>>,
+}
+
+/// El lote y el mínimo de una orden, en partes del total. El signo es −1 para los inversos.
+#[derive(Clone, Copy, Debug)]
+pub struct Miembro {
+    pub i: usize,
+    pub signo: f64,
+    pub lote: f64,
+    pub minimo: f64,
+}
+
+#[derive(Default)]
+pub(crate) struct Cupos {
+    por_serie: Vec<Option<(Miembro, usize, f64)>>,
+    libres: Vec<[f64; 2]>,
+}
+
+impl Cupos {
+    fn lado(&self, i: usize, peso: f64) -> Option<(Miembro, usize, f64, usize)> {
+        let &(m, grupo, tope) = self.por_serie.get(i)?.as_ref()?;
+        let peso = peso * m.signo;
+        Some((m, grupo, tope, usize::from(peso < 0.0)))
+    }
+
+    pub(crate) fn limita(&self, i: usize, pide: f64, hay: f64) -> f64 {
+        let Some((m, grupo, tope, lado)) = self.lado(i, pide) else {
+            return pide;
+        };
+        // Al completar, la mesa descarta menos de lote y medio.
+        let mut cabe = pide.abs().min(self.libres[grupo][lado].max(0.0) * tope);
+        if m.lote > 0.0 {
+            cabe = cabe.min((cabe / m.lote + 1e-9).floor() * m.lote);
+        }
+        if cabe < m.minimo || (pide * hay > 0.0 && cabe < 1.5 * m.lote) {
+            return 0.0;
+        }
+        pide.signum() * cabe
+    }
+
+    // Una orden pendiente nunca libera cupo en el otro sentido.
+    pub(crate) fn reserva(&mut self, i: usize, peso: f64) {
+        if let Some((_, grupo, tope, lado)) = self.lado(i, peso) {
+            self.libres[grupo][lado] -= peso.abs() / tope;
+        }
+    }
 }
 
 impl Contado {
@@ -352,6 +399,69 @@ impl Contado {
 }
 
 impl Reparto {
+    pub(crate) fn cupos(&self, contratos: &[Contado], lleva: &[f64]) -> Cupos {
+        match self.familias.is_empty() {
+            true => Cupos::default(),
+            false => self.cupos_con(&self.topes(lleva.len(), contratos), lleva),
+        }
+    }
+
+    fn cupos_con(&self, topes: &[f64], lleva: &[f64]) -> Cupos {
+        let mut cupos = Cupos::default();
+        cupos.por_serie.resize(lleva.len(), None);
+        for (grupo, miembros) in self.familias.iter().enumerate() {
+            let mut neto = 0.0;
+            for &m in miembros {
+                let i = m.i;
+                let Some(&tope) = topes.get(i).filter(|t| t.is_finite() && **t > 0.0) else {
+                    if lleva.get(i) != Some(&0.0) {
+                        neto = f64::NAN;
+                    }
+                    continue;
+                };
+                neto += m.signo * lleva[i] / tope;
+                cupos.por_serie[i] = Some((m, grupo, tope));
+            }
+            cupos.libres.push(if neto.is_finite() {
+                [1.0 - neto, 1.0 + neto]
+            } else {
+                [0.0; 2]
+            });
+        }
+        cupos
+    }
+
+    /// Dos repartos hechos sobre lo mismo, ya juntos: lo de cada familia vuelve a caber en su cupo, que cada uno gastó
+    /// entero. `topes`, lo que puede llevar cada contrato, y `espera`, si lo que se lleva de él espera en el libro a
+    /// venderse. Lo que sale o puede salir cuenta, y lo que entra se recorta en ese `orden`.
+    pub fn en_familia(
+        &self,
+        topes: &[f64],
+        lleva: &[f64],
+        espera: &[bool],
+        pesos: &mut [f64],
+        orden: &[usize],
+    ) {
+        let queda = |hay: f64, p: f64| match p * hay > 0.0 {
+            true => hay.signum() * p.abs().min(hay.abs()),
+            false => 0.0,
+        };
+        let mut cupos = self.cupos_con(topes, lleva);
+        for (i, p) in pesos.iter().enumerate().filter(|(_, p)| p.is_finite()) {
+            let fin = if espera[i] { 0.0 } else { queda(lleva[i], *p) };
+            cupos.reserva(i, fin - lleva[i]);
+        }
+        for &i in orden {
+            let hay = queda(lleva[i], pesos[i]);
+            let entra = pesos[i] - hay;
+            if entra.is_finite() && entra != 0.0 {
+                let cabe = cupos.limita(i, entra, lleva[i]);
+                cupos.reserva(i, cabe);
+                pesos[i] = hay + cabe;
+            }
+        }
+    }
+
     /// La parte del total que puede llevar un contrato: la que en su peor salto quita `quita` de la cuenta, sin pasar de lo
     /// que se puede comprar y vender de él.
     pub(crate) fn tope(&self, c: &Contado) -> f64 {
@@ -710,9 +820,30 @@ impl Foto {
         }
         tramos.retain(|(certeza, ..)| *certeza > reparto.exige);
         tramos.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut cupos = reparto.cupos(&self.contratos, lleva);
+        if !reparto.familias.is_empty() {
+            // Reservar también las posibles salidas, incluso al dar la vuelta.
+            // Al recortar entradas sólo puede quedar más sitio para lo que ya se lleva.
+            let mut sigue = vec![0.0; self.series];
+            let mut resto = 1.0;
+            for &(_, i, pone, nuevo) in &tramos {
+                let parte = pone.abs().min(resto);
+                if !nuevo {
+                    sigue[i] = pone.signum() * parte;
+                }
+                resto -= parte;
+            }
+            for (i, p) in sigue.iter().enumerate() {
+                cupos.reserva(i, p - lleva[i]);
+            }
+        }
         let mut queda: f64 = 1.0;
-        for (_, i, pone, _) in &tramos {
-            let parte = pone.abs().min(queda);
+        for (_, i, pone, nuevo) in &tramos {
+            let mut parte = pone.abs().min(queda);
+            if *nuevo && !reparto.familias.is_empty() {
+                parte = cupos.limita(*i, pone.signum() * parte, lleva[*i]).abs();
+                cupos.reserva(*i, pone.signum() * parte);
+            }
             salida[*i] += pone.signum() * parte;
             queda -= parte;
         }
@@ -1344,6 +1475,7 @@ pub(crate) mod pruebas {
         exige: 0.0,
         en_uno: 0.56,
         quita: QUITA,
+        familias: Vec::new(),
     };
 
     /// Una foto con los que se mueven como un contrato corriente y con dinero de sobra.
@@ -1360,6 +1492,81 @@ pub(crate) mod pruebas {
         let mut todos = NADA;
         cuales.iter().for_each(|(i, x)| todos[*i] = *x);
         todos
+    }
+
+    #[test]
+    fn tencent_y_completar_comparten_los_seis_dolares() {
+        let f = corrientes();
+        let mut r = Reparto {
+            veces: 10.0,
+            en_uno: 1.12,
+            quita: 0.2,
+            ..PRUEBA
+        };
+        let hay = en(&[(0, 0.10)]);
+        let pide = |r: &Reparto, notas: &[(usize, f64)]| {
+            let (p, _) = f.reparte(&en(notas), &hay, &TODOS, r);
+            [(p[0] - hay[0]) * 500.0, p[1] * 500.0]
+        };
+        let primero = &[(0, -3.0), (1, -4.0)];
+        let tope = 1.12_f64 / 10.0;
+        let antes = [(tope - 0.10) * 500.0, tope * 500.0];
+        assert_eq!(pide(&r, primero).map(f64::to_bits), antes.map(f64::to_bits));
+        let hk = Miembro {
+            i: 0,
+            signo: 1.0,
+            lote: 0.0,
+            minimo: 0.0102,
+        };
+        r.familias.push(vec![hk, Miembro { i: 1, ..hk }]);
+        let [hk, alias] = pide(&r, primero);
+        assert!(hk == 0.0 && (alias - 6.0).abs() < 1e-10);
+        let [hk, alias] = pide(&r, &[(0, -4.0), (1, -3.0)]);
+        assert!((hk - 6.0).abs() < 1e-10 && alias == 0.0);
+    }
+
+    /// Cada reparto le dio a su miembro el cupo entero de la familia, y juntos llevarían el doble.
+    #[test]
+    fn dos_repartos_juntos_no_gastan_dos_veces_el_cupo() {
+        let m = |i, signo| Miembro {
+            i,
+            signo,
+            lote: 0.01,
+            minimo: 0.015,
+        };
+        let r = Reparto {
+            familias: vec![vec![m(0, 1.0), m(1, 1.0), m(2, -1.0)]],
+            ..PRUEBA
+        };
+        let topes = [0.2, 0.1, 0.1, 0.1];
+        let reparte = |lleva: [f64; 4], espera: [bool; 4], mut pesos: [f64; 4], orden: &[usize]| {
+            r.en_familia(&topes, &lleva, &espera, &mut pesos, orden);
+            pesos.map(|p| (p * 1e6).round() / 1e6)
+        };
+        let junta = |lleva, pesos, orden: &[usize]| reparte(lleva, [false; 4], pesos, orden);
+        let nada = [0.0; 4];
+        // Manda el orden, y el que no es de la familia ni se entera
+        let quieren = [0.2, 0.1, 0.0, 0.1];
+        assert_eq!(junta(nada, quieren, &[0, 1, 3]), [0.2, 0.0, 0.0, 0.1]);
+        assert_eq!(junta(nada, quieren, &[1, 0, 3]), [0.0, 0.1, 0.0, 0.1]);
+        // Con media familia llena cabe la mitad, y lo que ya se lleva se queda
+        let media = [0.0, 0.05, 0.0, 0.0];
+        let quiere = [0.2, 0.05, 0.0, 0.0];
+        assert_eq!(junta(media, quiere, &[0]), [0.1, 0.05, 0.0, 0.0]);
+        // El inverso compensa mientras se quede, y si sale a la vez no deja sitio
+        let inverso = [0.1, 0.05, 0.05, 0.0];
+        let sigue = [0.2, 0.05, 0.05, 0.0];
+        assert_eq!(junta(inverso, sigue, &[0]), sigue);
+        assert_eq!(junta(inverso, quiere, &[0]), [0.1, 0.05, 0.0, 0.0]);
+        let en_el_libro = [false, false, true, false];
+        assert_eq!(reparte(inverso, en_el_libro, sigue, &[0]), inverso);
+        // Al otro lado no suman: los dos caben enteros
+        let contrarios = [0.2, -0.1, 0.0, 0.0];
+        assert_eq!(junta(nada, contrarios, &[0, 1]), contrarios);
+        // Con los dos ya dentro no sale nadie, y sin precio no se inventa nada
+        assert_eq!(junta([0.2, 0.1, 0.0, 0.0], quieren, &[0, 1, 3]), quieren);
+        let vacio = junta(nada, [f64::NAN, 0.1, 0.0, 0.0], &[0, 1]);
+        assert!(vacio[0].is_nan() && vacio[1] == 0.1);
     }
 
     #[test]

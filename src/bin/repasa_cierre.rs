@@ -115,10 +115,13 @@ fn lee_aprendido(ruta: &Path) -> Resultado<Arc<Aprendido>> {
     })?))
 }
 
-fn lee_cierre(tratos: &Path, contratos: &Path) -> Resultado<Cierre> {
-    let abre = |ruta: &Path| fs::File::open(ruta).map_err(|e| format!("{}: {e}", ruta.display()));
-    let info = serde_json::from_reader(BufReader::new(abre(contratos)?))?;
-    Ok(Cierre::lee(BufReader::new(abre(tratos)?), &info)?)
+fn abre(ruta: &Path) -> Resultado<BufReader<fs::File>> {
+    let archivo = fs::File::open(ruta).map_err(|e| format!("{}: {e}", ruta.display()))?;
+    Ok(BufReader::new(archivo))
+}
+
+fn lee_contratos(ruta: &Path) -> Resultado<Value> {
+    Ok(serde_json::from_reader(abre(ruta)?).map_err(|e| format!("{}: {e}", ruta.display()))?)
 }
 
 /// Un guion de Python, sin ventana. Devuelve lo último que dijo.
@@ -462,7 +465,9 @@ fn repasa(
     corrida: Option<(&Path, bool)>,
 ) -> Resultado<()> {
     let tratos = c.de("cierres", dia, "tratos");
-    let cierre = lee_cierre(&tratos, &c.0.join("contratos.json")).inspect_err(|_| {
+    // Si lo que no se lee es la lista de contratos, lo negociado no tiene la culpa
+    let contratos = lee_contratos(&c.0.join("contratos.json"))?;
+    let cierre = Cierre::lee(abre(&tratos)?, &contratos).inspect_err(|_| {
         // Roto no sirve: la vez siguiente se baja otra vez
         let _ = fs::remove_file(&tratos);
     })?;
@@ -624,7 +629,7 @@ fn todos(carpeta: &Path, cuentas: &[[f64; 2]], corrida: Option<(&Path, bool)>) -
 
 fn simula(archivos: [&str; 3], cuenta: f64, veces: f64, pierde: Option<f64>) -> Resultado<()> {
     let [tratos, contratos, aprendido] = archivos.map(Path::new);
-    let cierre = lee_cierre(tratos, contratos)?;
+    let cierre = Cierre::lee(abre(tratos)?, &lee_contratos(contratos)?)?;
     let corrida = Corrida {
         cuenta,
         veces,

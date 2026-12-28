@@ -25,6 +25,8 @@
 //! rato, y `columnas` en eje.json lo dice: ahí una orden se llena sólo si se ha operado más allá de su precio, y no cuenta
 //! lo del segundo en que llegó. Con siete trae también lo vendido y lo comprado cruzando en ese segundo, en unidades: con
 //! TG_SIMULA_PARTE=0.3 una orden sólo se lleva esa parte, y lo que falte espera. Sirve para saber cuánto dinero cabe.
+//! Si además hay tratos/HORA.bin, filas de f32 [segundo, moneda, precio, cantidad, negativa si cruzó quien vendía] en ese
+//! orden, la parte es de lo que pasó de largo de su precio, y no de todo lo de ese segundo.
 //!
 //! Con cola/HORA.zip de ticks_a_simula.py se reproducen el libro y los tratos al ms. Un hueco impide
 //! ejecutar. TG_SIMULA_PARTE mantiene el reparto de las siete columnas.
@@ -185,6 +187,8 @@ struct Estado {
     libro: Option<Vec<f32>>,
     /// El índice de cada segundo de esa hora, si se grabó.
     indice: Option<Vec<f32>>,
+    /// A qué precios se negoció en cada segundo, si se sabe.
+    pasan: Option<Vec<f32>>,
     suma: Suma,
     /// Como los enseña `userTrades`: milisegundo, moneda y el resto ya en JSON.
     tratos: Vec<(u64, usize, Value)>,
@@ -230,10 +234,11 @@ impl Cola {
         use std::io::Read;
         self.cursor = Self::INICIO;
         self.datos.clear();
-        self.puntas.fill(None);
         if !hay_libro || !ruta.try_exists().unwrap() {
+            self.puntas.fill(None);
             return;
         }
+        // Cada hora empieza repitiendo el libro de la anterior: si no se olvida cuál era, lo repetido no pasa por nuevo
         let mut zip = zip::ZipArchive::new(std::fs::File::open(ruta).unwrap()).unwrap();
         let mut f = zip.by_name("cola.bin").unwrap();
         f.read_to_end(&mut self.datos).unwrap();
@@ -616,6 +621,7 @@ impl Grabada {
                 hora: if con_cola { u64::MAX } else { 0 },
                 libro: None,
                 indice: None,
+                pasan: None,
                 suma: Suma::default(),
                 tratos: Vec::new(),
             }),
@@ -721,13 +727,10 @@ impl Grabada {
                     );
                 }
                 e.indice = lee(self.carpeta.join(format!("indice/{hora}.bin")));
-                if let (Some(libro), Some((ms, parte))) = (&mut e.libro, self.golpe) {
-                    let n = self.propias * self.columnas;
-                    let paso = 3_600_000 / (libro.len() / n) as u64;
-                    let vale = |k: usize| hora * HORA_MS + k as u64 * paso >= ms;
-                    for (_, foto) in libro.chunks_exact_mut(n).enumerate().filter(|f| vale(f.0)) {
-                        foto.iter_mut().for_each(|p| *p *= parte as f32);
-                    }
+                e.pasan = lee(self.carpeta.join(format!("tratos/{hora}.bin")));
+                if let Some((ms, parte)) = self.golpe {
+                    let desde = ms.saturating_sub(hora * HORA_MS);
+                    e.golpea(desde, parte as f32, self.propias, self.columnas);
                 }
                 if e.segundo.is_multiple_of(3600) {
                     for (i, (q, _)) in e.posiciones.iter().enumerate() {
@@ -754,6 +757,10 @@ impl Grabada {
             if e.cola.is_some() {
                 continue;
             }
+            let suyos = e.pasan.as_ref().map(|t| {
+                let (t, u) = (t.as_chunks::<4>().0, (e.segundo % 3600) as f32);
+                &t[t.partition_point(|x| x[0] < u)..t.partition_point(|x| x[0] <= u)]
+            });
             let llegan: Vec<(u64, f64)> = (e.ordenes.iter_mut())
                 .filter(|(_, o)| {
                     let v = |k: usize| f64::from(foto[self.de[o.moneda] * n + k]);
@@ -776,7 +783,19 @@ impl Grabada {
                             "LOT_SIZE",
                             "stepSize",
                         );
-                        let suyo = f64::from(foto[self.de[o.moneda] * n + k]) * parte;
+                        let i = self.de[o.moneda];
+                        let pasa = |x: &&[f32; 4]| {
+                            let (precio, suyo) = (f64::from(x[2]), o.precio.unwrap());
+                            x[1] as usize == i
+                                && match o.lado {
+                                    Lado::Compra => x[3] < 0.0 && precio < suyo * (1.0 - 1e-7),
+                                    Lado::Venta => x[3] > 0.0 && precio > suyo * (1.0 + 1e-7),
+                                }
+                        };
+                        let hay = suyos.map_or(f64::from(foto[i * n + k]), |t| {
+                            t.iter().filter(pasa).map(|x| f64::from(x[3].abs())).sum()
+                        });
+                        let suyo = hay * parte;
                         let suyo = suyo - o.gasta_ajeno(unidades(suyo.max(0.0))) as f64 / 1e8;
                         ((suyo / lote).floor() * lote).max(0.0)
                     });
@@ -794,6 +813,22 @@ impl Grabada {
 }
 
 impl Estado {
+    /// Desde ese ms de la hora, los precios del libro y los de los tratos valen esa parte. Las cantidades, lo mismo.
+    fn golpea(&mut self, desde: u64, parte: f32, monedas: usize, columnas: usize) {
+        if let Some(libro) = &mut self.libro {
+            let paso = HORA_MS / (libro.len() / (monedas * columnas)) as u64;
+            for (k, suyo) in libro.chunks_exact_mut(columnas).enumerate() {
+                if (k / monedas) as u64 * paso >= desde {
+                    suyo.iter_mut().take(5).for_each(|p| *p *= parte);
+                }
+            }
+        }
+        let tratos = self.pasan.iter_mut().flat_map(|t| t.as_chunks_mut::<4>().0);
+        for x in tratos.filter(|x| x[0] as u64 * 1000 >= desde) {
+            x[2] *= parte;
+        }
+    }
+
     fn escribe_ordenes(&mut self, mut f: impl std::io::Write) {
         let m = &mut self.medidas;
         while let Some(&id) = m.diario.as_ref().unwrap().vivas.keys().next() {
@@ -822,18 +857,22 @@ impl Estado {
             }
             c.cursor += 40;
             let clase = u16::from_le_bytes([f[6], f[7]]);
-            if clase > 2 || !c.vale(ms / 1000) {
+            let vale = clase <= 2 && c.vale(ms / 1000);
+            // En un hueco no se llena nada, pero el libro que llega, aunque sea tarde, es el que habrá cuando acabe
+            if !vale && ![2, 6].contains(&clase) {
                 continue;
             }
             let i = u16::from_le_bytes([f[4], f[5]]) as usize;
             let valor = |k: usize| f64::from_le_bytes(f[k..k + 8].try_into().unwrap());
             let factor = golpe.filter(|g| ms >= g.0).map_or(1.0, |g| g.1);
             let (p, q) = (valor(8) * factor, valor(16));
-            if clase == 2 {
+            if clase & 2 != 0 {
                 self.medidas.valora(&c, ms.saturating_sub(1));
                 self.ms = ms;
                 let antes = c.puntas[i].replace([p, q, valor(24) * factor, valor(32)]);
-                c.toca(self, i, antes);
+                if vale {
+                    c.toca(self, i, antes);
+                }
             } else {
                 self.ms = ms;
                 c.trato(self, i, clase == 1, p, q);
@@ -1257,11 +1296,18 @@ impl Bolsa for Grabada {
                 n,
                 indice,
             } => {
-                let i = self.indice(simbolo);
+                let i = self
+                    .monedas
+                    .iter()
+                    .position(|s| s == simbolo)
+                    .ok_or("sin minutos")?;
                 (0..n as u64)
                     .map(|k| desde + k * MINUTO_MS)
                     .filter(|t| t + MINUTO_MS <= self.ahora())
-                    .filter_map(|t| Some(json!([t, 0, 0, 0, self.minuto(i, t, indice)?])))
+                    // minutos.bin no guarda recuentos. Un precio grabado indica presencia y NaN deja hueco.
+                    .filter_map(|t| {
+                        Some(json!([t, 0, 0, 0, self.minuto(i, t, indice)?, 0, 0, 0, 1]))
+                    })
                     .collect()
             }
             Dato::Libros | Dato::LibrosReales => {
@@ -1449,15 +1495,22 @@ async fn la_cartera_entera_contra_el_libro_grabado() {
     );
     let semana = semana.unwrap();
     let receta = if bolsa {
+        let en_uno = std::env::var("TG_CARTERA_BOLSA_EN_UNO")
+            .ok()
+            .map(|x| x.parse().unwrap());
         Receta::Bolsa(cerrada::Ajustes {
             veces: del_entorno("TG_CARTERA_TAMANO", 1.0),
             sabe: sabe.clone(),
             semana: semana.clone(),
             cada: ritmo(Some(del_entorno("TG_CARTERA_BOLSA_CADA", 60))).unwrap(),
             cada_semana: ritmo(Some(del_entorno("TG_CARTERA_BOLSA_SEMANA_CADA", 60))).unwrap(),
-            en_uno: std::env::var("TG_CARTERA_BOLSA_EN_UNO")
-                .ok()
-                .map(|x| x.parse().unwrap()),
+            en_uno,
+            familias: familias(
+                lee("TG_CARTERA_BOLSA_FAMILIAS"),
+                lee("TG_CARTERA_BOLSA_FAMILIAS_SHA256"),
+                en_uno,
+            )
+            .unwrap(),
             pierde: del_entorno("TG_CARTERA_BOLSA_PIERDE", 0.09),
             dolares: std::env::var("TG_CARTERA_BOLSA_SEMANA_DOLARES")
                 .ok()
@@ -1609,9 +1662,37 @@ pub(super) mod pruebas_cola {
                 // Extremos que llenarían las órdenes si entrara el modo antiguo.
                 libro: Some(vec![100.0, 103.0, 100.0, 90.0, 110.0]),
                 indice: None,
+                pasan: None,
                 suma: Suma::default(),
                 tratos: vec![],
             }),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unitree_el_cuatro_de_enero_y_tras_reiniciar_en_plena_espera() {
+        use strategy_core::bolsa_abierta::Nota;
+        let cerro = 1_798_700_400_000;
+        let lunes = 1_799_020_800_000;
+        let mut b = bolsa(&[]);
+        b.monedas[0] = "UNITREEUSDT".into();
+        b.t0 = lunes + 50 * MINUTO_MS;
+        b.minutos = (cerro + 5 * MINUTO_MS, vec![10., 99.]);
+        let b = Arc::new(b);
+        let v = json!({"UNITREEUSDT":{"propio":-0.2049,"antes":35,
+            "sesiones":[[cerro,lunes+90*MINUTO_MS]]}});
+        let a = Aperturas::lee(v.to_string().as_bytes()).unwrap();
+        let s = "UNITREEUSDT";
+        for _ in 0..2 {
+            let mut m = abierta::Minutero::default();
+            m.pide_cierres(&b, &a);
+            tokio::time::sleep(Duration::from_secs(300)).await;
+            m.completa(b.as_ref(), &[s], || true).await.unwrap();
+            let p = Mapa::from([(s.into(), 10.4)]);
+            m.apunta(b.ahora(), &p, &p);
+            let mut nota = Nota::Puntos(0.);
+            a.mira(s, b.ahora(), &mut nota, &m);
+            assert!(matches!(nota, Nota::Sitio(x, _) if (x + 80.3632412510734).abs() < 1e-9));
         }
     }
 
@@ -1951,6 +2032,61 @@ pub(super) mod pruebas_cola {
         assert_eq!(b.al_dia().tratos.len(), 1);
     }
 
+    /// El caso que debe fallar: volver de un hueco con el libro de antes, aunque el nuevo llegara en su último segundo.
+    #[tokio::test(start_paused = true)]
+    async fn el_libro_que_llega_en_un_hueco_es_el_que_hay_al_volver() {
+        for clase in [2, 6] {
+            let mut b = bolsa(&[
+                LIBRO,
+                (1_400, 1, [90.0, 9.0, 0.0, 0.0]),
+                (1_500, clase, [90.0, 5.0, 91.0, 7.0]),
+            ]);
+            let cola = b.estado.get_mut().unwrap().cola.as_mut().unwrap();
+            cola.datos[9] = 0;
+            b.orden(&pide(1, Compra, 100.0, 2.0)).await.unwrap();
+            hasta(&b, 1_600).await;
+            assert_eq!(b.al_dia().mejor(0, &b), None, "en el hueco no hay libro");
+            hasta(&b, 2_100).await;
+            let e = b.al_dia();
+            assert_eq!(e.mejor(0, &b), Some((90.0, 91.0)));
+            assert_eq!(e.ordenes[&1].llenado, 0.0);
+        }
+    }
+
+    /// El caso que debe fallar: que al cambiar de hora se vuelva a comprar lo que ya se había comprado.
+    #[tokio::test(start_paused = true)]
+    async fn lo_que_se_repite_al_empezar_la_hora_no_llena_otra_vez() {
+        use std::io::Write;
+        let mut b = bolsa(&[LIBRO, (50, 2, [98.0, 9.0, 99.0, 2.0])]);
+        b.carpeta = std::env::temp_dir().join(format!("tg_hora_{}", std::process::id()));
+        for d in ["cola", "libro"] {
+            std::fs::create_dir_all(b.carpeta.join(d)).unwrap();
+        }
+        let siguiente = bolsa(&[
+            (0, 2, [98.0, 9.0, 99.0, 2.0]),
+            (500, 2, [98.0, 9.0, 99.0, 3.0]),
+        ]);
+        let datos = siguiente.estado.into_inner().unwrap().cola.unwrap().datos;
+        let f = std::fs::File::create(b.carpeta.join("cola/1.zip")).unwrap();
+        let mut z = zip::ZipWriter::new(f);
+        z.start_file("cola.bin", zip::write::FileOptions::default())
+            .unwrap();
+        z.write_all(&datos).unwrap();
+        z.finish().unwrap();
+        std::fs::write(b.carpeta.join("libro/1.bin"), vec![0; 3600 * 20]).unwrap();
+        b.velas = vec![0.0; 16];
+        b.horas = 2;
+        b.orden(&pide(1, Compra, 100.0, 5.0)).await.unwrap();
+        hasta(&b, 60).await;
+        assert_eq!(b.al_dia().ordenes[&1].llenado, 2.0);
+        hasta(&b, HORA_MS + 400).await;
+        let lleno = b.al_dia().ordenes[&1].llenado;
+        hasta(&b, HORA_MS + 600).await;
+        let luego = b.al_dia().ordenes[&1].llenado;
+        std::fs::remove_dir_all(&b.carpeta).unwrap();
+        assert_eq!((lleno, luego), (2.0, 3.0));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn lejos_solo_llena_lo_que_pasa_de_largo() {
         let b = bolsa(&[LIBRO, venta(20, 99.0, 80.0), venta(30, 98.0, 1.5)]);
@@ -2126,11 +2262,26 @@ pub(super) mod pruebas_cola {
 
     #[tokio::test(start_paused = true)]
     async fn sin_cola_tres_cinco_siete_y_parte() {
-        for (n, parte, llenado) in [
-            (3, None, 4.0),
-            (5, None, 4.0),
-            (7, None, 4.0),
-            (7, Some(0.5), 1.0),
+        // De las 2,125 que se vendieron en ese segundo, por debajo de 100 sólo 0,6. Las de antes, las de otro y las compras no
+        // cuentan
+        let tratos = [
+            [1.0, 0.0, 99.0, -9.0],
+            [2.0, 0.0, 99.0, -0.4],
+            [2.0, 0.0, 99.5, -0.2],
+            [2.0, 0.0, 99.5, 9.0],
+            [2.0, 0.0, 100.0, -1.525],
+            [2.0, 1.0, 99.0, -9.0],
+            [3.0, 0.0, 99.0, -9.0],
+        ];
+        for (n, parte, tratos, vale, llenado) in [
+            (3, None, None, 1.0, 4.0),
+            (5, None, None, 1.0, 4.0),
+            (7, None, None, 1.0, 4.0),
+            (7, Some(0.5), None, 1.0, 1.0),
+            (7, Some(0.5), Some(tratos), 1.0, 0.3),
+            // Si todo pasa a valer la mitad, a mitad de precio se llena lo mismo
+            (7, Some(0.5), None, 0.5, 1.0),
+            (7, Some(0.5), Some(tratos), 0.5, 0.3),
         ] {
             let mut b = bolsa(&[]);
             b.columnas = n;
@@ -2141,10 +2292,13 @@ pub(super) mod pruebas_cola {
             {
                 let e = b.estado.get_mut().unwrap();
                 e.cola = None;
+                e.pasan = tratos.map(|t| t.as_flattened().to_vec());
                 e.libro = Some([100.0, 103.0, 100.0, 99.0, 104.0, 2.125, 0.0][..n].to_vec());
+                e.golpea(0, vale, 1, n);
             }
-            b.orden(&pide(1, Compra, 100.0, 4.0)).await.unwrap();
-            b.estado.lock().unwrap().libro.as_mut().unwrap()[1] = 100.0;
+            let precio = 100.0 * f64::from(vale);
+            b.orden(&pide(1, Compra, precio, 4.0)).await.unwrap();
+            b.estado.lock().unwrap().libro.as_mut().unwrap()[1] = precio as f32;
             hasta(&b, 2000).await;
             let e = b.al_dia();
             assert_eq!(e.ordenes[&1].llenado, llenado);
@@ -2204,6 +2358,7 @@ mod pruebas_movimiento {
                 hora: 0,
                 libro: Some(vec![100.0, 101.0, 100.0, 100.0, 101.0]),
                 indice: None,
+                pasan: None,
                 suma: Suma::default(),
                 tratos: vec![],
             }),

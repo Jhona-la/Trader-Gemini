@@ -73,12 +73,14 @@ pub fn mejor_manera(
         let sumas: Vec<f64> = m.cierres.iter().map(|c| c.iter().sum()).collect();
         let media = sumas.iter().sum::<f64>() / n as f64;
         let varia = sumas.iter().map(|s| (s - media).powi(2)).sum::<f64>() / (n as f64 - 1.0);
-        let quita = ((1.0 - cumple) * media + (varia / n as f64).sqrt()) / BLOQUE as f64;
+        // Si de media pierden no hay de qué desconfiar: quitar una parte de una pérdida la haría más pequeña
+        let quita = ((1.0 - cumple) * media.max(0.0) + (varia / n as f64).sqrt()) / BLOQUE as f64;
         // Tantas veces cada cierre como hagan falta para que el golpe pese lo suyo
         let veces = ((UN_GOLPE_CADA + n / 2) / n).max(1);
+        let golpes = ((n * veces + UN_GOLPE_CADA / 2) / UN_GOLPE_CADA).max(1);
         let bloques: Vec<_> = (m.cierres.iter())
             .flat_map(|c| std::iter::repeat_n(c, veces))
-            .chain([m.golpe])
+            .chain(std::iter::repeat_n(m.golpe, golpes))
             .map(|c| c.map(|r| r - quita))
             .collect();
         let peor = bloques.iter().flatten().copied().fold(0.0, f64::min);
@@ -480,6 +482,19 @@ mod pruebas {
         assert_eq!(elige(&[(Vec::new(), 0.2)], 0.5, 0.6), None);
     }
 
+    /// El caso que debe fallar: desconfiar de una pérdida hasta convertirla en ganancia. Lo vio el revisor de GitHub.
+    #[test]
+    fn con_cierres_que_pierden_no_pone_nada() {
+        let siempre = vec![[-0.01; BLOQUE]; 31];
+        for cumple in [0.0, 0.5, 1.0] {
+            assert_eq!(elige(&[(siempre.clone(), 0.1)], cumple, 0.6), None);
+            assert_eq!(
+                elige(&[(cierres(-0.05, 0.04, 0.02), 0.1)], cumple, 0.6),
+                None
+            );
+        }
+    }
+
     /// El caso que debe fallar: elegir siempre la misma y con todo, se cumpla lo que se cumpla.
     #[test]
     fn cuanto_menos_se_cumple_menos_arriesga() {
@@ -513,6 +528,12 @@ mod pruebas {
         let sola = [(cierres(0.2, 0.04, 0.03), 0.5)];
         let pone = |caida| elige(&sola, 0.5, caida).unwrap().1;
         assert!((0.4..0.62).contains(&pone(0.3)) && (0.9..1.0).contains(&pone(0.7)));
+        // Con muchos más cierres que ésos, el golpe sigue pesando lo mismo
+        let muchos: Vec<_> = (sola[0].0.iter().copied().cycle())
+            .take(3 * UN_GOLPE_CADA)
+            .collect();
+        let con_muchos = elige(&[(muchos, 0.5)], 0.5, 0.3).unwrap().1;
+        assert!((con_muchos / pone(0.3) - 1.0).abs() < 0.25, "{con_muchos}");
     }
 
     #[test]

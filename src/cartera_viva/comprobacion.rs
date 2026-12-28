@@ -246,7 +246,7 @@ async fn revisar(
     let mut tarifas = Mapa::new();
     // Las tarifas pesan 20 por símbolo. Pedirlas antes de tomar la foto que caduca al minuto.
     for (s, v) in universo(&inicial)? {
-        if v["status"] == "TRADING" {
+        if v["status"] == "TRADING" && !apartados.contains(&s) {
             let texto = l.privada(COMISION, format!("symbol={s}")).await?;
             if let Ok(par) = parse_commission_rates(&texto, &s) {
                 tarifas.insert(s, par);

@@ -15,7 +15,7 @@ const INTERRUPTORES: [&str; 7] = [
     "TG_CARTERA_RELEVO",
 ];
 /// Las que llevan un número, una lista o un archivo: su valor lo mira quien las usa.
-const OTRAS: [&str; 24] = [
+const OTRAS: [&str; 26] = [
     "TG_CARTERA_BOLSA_APERTURAS",
     "TG_CARTERA_BOLSA_APERTURAS_SHA256",
     "TG_CARTERA_BOLSA_APRENDIDO",
@@ -23,6 +23,8 @@ const OTRAS: [&str; 24] = [
     "TG_CARTERA_BOLSA_CADA",
     "TG_CARTERA_BOLSA_CONTRATOS",
     "TG_CARTERA_BOLSA_EN_UNO",
+    "TG_CARTERA_BOLSA_FAMILIAS",
+    "TG_CARTERA_BOLSA_FAMILIAS_SHA256",
     "TG_CARTERA_BOLSA_PIERDE",
     "TG_CARTERA_BOLSA_QUITA",
     "TG_CARTERA_BOLSA_RESULTADOS",
@@ -53,8 +55,6 @@ pub fn opciones(entorno: impl Iterator<Item = (OsString, OsString)>) -> Resultad
             continue;
         }
         let bien = match nombre.as_str() {
-            // Le faltan dos arreglos: si entre un programa y otro salta una parada, el que entra no arranca nunca
-            "TG_CARTERA_RELEVO" => ["", "0"].contains(&valor.as_ref()),
             n if INTERRUPTORES.contains(&n) => ["", "0", "1"].contains(&valor.as_ref()),
             "TG_CARTERA_BOLSA_VUELVE" => {
                 valor.is_empty() || espera_bolsa(true, Some(valor.as_ref())).is_some()
@@ -88,6 +88,7 @@ mod pruebas {
             ("TG_CARTERA_MUEVE", ""),
             ("TG_CARTERA_RELEVO", ""),
             ("TG_CARTERA_RELEVO", "0"),
+            ("TG_CARTERA_RELEVO", "1"),
             ("TG_CARTERA_BOLSA_VUELVE", "60"),
             ("TG_CARTERA_BOLSA_VUELVE", ""),
             ("TG_CARTERA_HASTA", "1"),
@@ -98,7 +99,6 @@ mod pruebas {
         }
         for mal in [
             ("TG_CARTERA_BOLSA", "true"),
-            ("TG_CARTERA_RELEVO", "1"),
             ("TG_CARTERA_RELEVO", "true"),
             ("TG_CARTERA_BOLSA_DELANTE", " 1"),
             ("TG_CARTERA_BOLSA_PARDA", "1"),

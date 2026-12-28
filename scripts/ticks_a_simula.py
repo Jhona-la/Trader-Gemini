@@ -11,6 +11,7 @@ campos a cero. Sumar 4 a la clase marca un lote tardío, que se guarda sin ejecu
 from array import array
 from datetime import datetime, timezone
 import gzip
+import json
 import math
 from pathlib import Path
 import re
@@ -96,8 +97,8 @@ def lee(rutas, clase, inicio, malos, abiertas):
         if abiertas or retraso > 2000:
             malos.add(seg)
         for t, s, v in fotos:
-            # La foto REST sólo se conoce al arrancar, aunque su T sea anterior.
-            yield t, s, v, max(ms, t), False
+            # La foto REST sólo se conoce al arrancar, aunque su T sea anterior. Un trato de entonces ya no llena a nadie.
+            yield t, s, v, max(ms, t), clase == "tratos"
         for t, s, v in filas:
             if s == b"!":
                 if t < inicio + HORA:
@@ -154,7 +155,7 @@ def hora(rutas, monedas, inicio, abiertas):
                 if 0 <= k < 3600:
                     libro[5*i+3] = min(p, libro[5*i+3])
                     libro[5*i+4] = max(p, libro[5*i+4])
-                if ms >= 0:
+                if 0 <= ms < HORA:
                     sucesos[ms // 1000].append(FILA.pack(ms, j, venta + 4*tarde, p, q, 0, 0))
                     cantidad += 1
             if actualiza:
@@ -190,6 +191,9 @@ def convierte(grabacion, destino, inicio, horas):
     rutas = sorted(archivos(grabacion))
     if not rutas:
         raise ValueError("No hay tramos cerrados")
+    eje = destino / "eje.json"
+    if eje.exists() and json.loads(eje.read_text(encoding="utf-8-sig")).get("columnas", 3) != 5:
+        raise ValueError("eje.json no dice 5 columnas, y este libro las tiene")
     for nombre in ("libro", "indice", "cola"):
         (destino / nombre).mkdir(exist_ok=True)
     abiertas = cortes_previos(rutas, inicio - 2 * HORA)

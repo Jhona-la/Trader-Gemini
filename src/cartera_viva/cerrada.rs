@@ -197,6 +197,7 @@ pub(super) struct Ajustes {
     pub(super) resultados: Option<Arc<Resultados>>,
     /// Lo que se espera que hagan las de Asia al abrir su bolsa.
     pub(super) aperturas: Option<Arc<Aperturas>>,
+    pub(super) familias: Option<Arc<Familias>>,
 }
 
 /// De cada contrato, los ratos en que no se le toca: cuándo puede dar resultados su empresa y cuándo abre su bolsa.
@@ -250,6 +251,7 @@ impl Ajustes {
             exige: 0.0,
             en_uno: en_uno.min(caben),
             quita: self.pierde,
+            familias: Vec::new(),
         })
     }
 }
@@ -270,6 +272,7 @@ impl Default for Ajustes {
             quita: BTreeSet::new(),
             resultados: None,
             aperturas: None,
+            familias: None,
         }
     }
 }
@@ -291,6 +294,8 @@ pub(super) struct Quieren {
 /// Lo que hace falta para rehacer los pesos con otro precio.
 pub(super) struct Vivo {
     pub(super) regla: Regla,
+    /// En invierno China se mira a las 00:55, pero la regla del domingo dura hasta la 01:00 UTC.
+    pub(super) asia: Option<bolsa_abierta::Dia>,
     pub(super) ajustes: Ajustes,
     /// En el orden de la foto.
     pub(super) nombres: Vec<String>,
@@ -332,9 +337,21 @@ impl Vivo {
         matches!(self.regla, Regla::Abierta(..))
     }
 
+    pub(super) fn con_indice(&self) -> bool {
+        self.abierta() || self.asia.is_some()
+    }
+
     /// Lo más que se pone en un contrato, en dólares, si ahora hay tope.
     pub(super) fn dolares(&self) -> Option<f64> {
         self.ajustes.dolares.filter(|_| self.abierta())
+    }
+
+    pub(super) fn tope_asia(&self, s: &str) -> Option<f64> {
+        self.asia.as_ref()?;
+        let a = self.ajustes.aperturas.as_ref()?;
+        self.ajustes
+            .dolares
+            .filter(|_| a.antiguas(self.mirado, self.mirado).any(|(k, _)| k == s))
     }
 
     /// Peso y precio de cada uno, también de los que ahora no se quieren. Los que no cuentan en este cierre no salen.
@@ -366,7 +383,7 @@ impl Vivo {
         if !(total > 0.0 && total.is_finite()) {
             return Err("sin dinero que repartir".into());
         }
-        let reparte = self.ajustes.reparto(capital, self.dolares());
+        let mut reparte = self.ajustes.reparto(capital, self.dolares());
         // Lo que ocupa lo que se lleva. Lo que espera entrar se decide ahora otra vez, y lo que ya no se quiera se retira: si
         // siguiera contando, con la cuenta casi llena cada cambio llegaría una decisión tarde
         let mut margen = cuenta.clone();
@@ -394,7 +411,7 @@ impl Vivo {
             (Some(r), Regla::Cerrada(foto)) => foto.topes(r),
             (Some(r), Regla::Abierta(dia, _)) => dia.topes(r),
         };
-        let llega: Vec<_> = (self.nombres.iter().zip(&precios).zip(&topes))
+        let mut llega: Vec<_> = (self.nombres.iter().zip(&precios).zip(&topes))
             .map(|((s, precio), tope)| {
                 reglas.get(s).is_some_and(|r| {
                     let minimo = (1.02 * r.limite.min_notional).max(r.limite.min_qty * precio);
@@ -411,6 +428,42 @@ impl Vivo {
                 _ => 0.0,
             })
             .collect();
+        let menor = minima(total, self.dolares());
+        if let (Some(f), Some(r)) = (&self.ajustes.familias, &mut reparte) {
+            let indices: BTreeMap<_, usize> = self.nombres.iter().zip(0..).collect();
+            for g in &f.familias {
+                // Una posición sin valorar no sirve de cobertura.
+                let incierta = g.miembros.iter().any(|(s, _)| {
+                    cuenta.posiciones.get(s).is_some_and(|q| *q != 0.0)
+                        && indices.get(s).is_none_or(|&i| {
+                            !precios[i].is_finite()
+                                || precios[i] <= 0.0
+                                || !topes[i].is_finite()
+                                || !reglas.contains_key(s)
+                        })
+                });
+                let mut grupo = Vec::new();
+                for (s, signo) in &g.miembros {
+                    let Some(&i) = indices.get(s) else { continue };
+                    if incierta {
+                        llega[i] = false;
+                        continue;
+                    }
+                    let Some(f) = reglas.get(s).map(|r| r.limite) else {
+                        continue;
+                    };
+                    let lote = f.step_size * precios[i];
+                    let minimo = menor.max(1.02 * f.min_notional).max(f.min_qty * precios[i]);
+                    grupo.push(regla::Miembro {
+                        i,
+                        signo: f64::from(*signo),
+                        lote: lote / total,
+                        minimo: minimo / total,
+                    });
+                }
+                r.familias.push(grupo);
+            }
+        }
         let desde = &mut memoria.desde;
         desde.retain(|s, (comprado, _)| {
             (cuenta.posiciones.get(s)).is_some_and(|q| (*q > 0.0) == *comprado)
@@ -419,8 +472,15 @@ impl Vivo {
             desde.entry(s.clone()).or_insert((*q > 0.0, ahora));
         }
         let mut gana = Mapa::new();
+        // Lo que calla el calendario de resultados: con la bolsa abierta y, el domingo, los de Asia que ya se miran
+        let calla = |s: &String, asia: &BTreeSet<&String>| {
+            (self.ajustes.resultados.as_ref())
+                .filter(|_| self.abierta() || asia.contains(s))
+                .and_then(|r| r.calla(s, ahora))
+        };
         let mut abiertas = BTreeSet::new();
-        let (mut pesos, orden) = match &self.regla {
+        let mut domingo = match &self.regla {
+            Regla::Abierta(..) => None,
             Regla::Cerrada(foto) => {
                 let vistos = &mut memoria.vistos;
                 vistos.retain(|(t, _)| *t < ahora && ahora - t <= VISTOS_MS);
@@ -437,11 +497,34 @@ impl Vivo {
                     Some(r) => foto.pesos_por_riesgo(&vistos, &lleva, &llega, r, sabe),
                 }
             }
-            Regla::Abierta(dia, sabe) => {
+        };
+        if self.asia.is_some() && domingo.is_none() {
+            return Err("sin reparto de cierre".into());
+        }
+        let semana = match &self.regla {
+            Regla::Abierta(dia, sabe) => Some((dia, sabe)),
+            Regla::Cerrada(_) => self.asia.as_ref().zip(self.ajustes.semana.as_ref()),
+        };
+        let mut asia: BTreeSet<&String> = BTreeSet::new();
+        let (mut pesos, mut orden) = match semana {
+            None => domingo.take(),
+            Some((dia, sabe)) => {
                 let minutero = &mut memoria.minutero;
-                let mut notas = notas(dia, sabe, &self.nombres, mirada, ahora, minutero)?;
+                let mut notas = match notas(dia, sabe, &self.nombres, mirada, ahora, minutero) {
+                    Err(_) if self.asia.is_some() => {
+                        vec![bolsa_abierta::Nota::NoSeSabe; self.nombres.len()]
+                    }
+                    r => r?,
+                };
                 if let Some(a) = &self.ajustes.aperturas {
+                    if self.asia.is_some() {
+                        asia.extend(a.antiguas(ahora, ahora).map(|(s, _)| s));
+                    }
                     for (s, nota) in self.nombres.iter().zip(&mut notas) {
+                        if self.asia.is_some() && !asia.contains(s) {
+                            *nota = bolsa_abierta::Nota::NoSeSabe;
+                            continue;
+                        }
                         if a.mira(s, ahora, nota, minutero) {
                             abiertas.insert(s.as_str());
                         }
@@ -451,9 +534,21 @@ impl Vivo {
                 if let Some(n) = &self.notas {
                     n.lock().unwrap().clone_from(&notas);
                 }
-                match &reparte {
+                let mut reparto = self.ajustes.reparto(capital, self.ajustes.dolares);
+                if let (Some(r), Some(suyo)) = (&mut reparto, &reparte) {
+                    r.familias.clone_from(&suyo.familias);
+                }
+                match &reparto {
                     None => dia.pesos(&notas, ahora, &lleva, &llega, tope),
                     Some(r) => {
+                        for m in r.familias.iter().flatten() {
+                            let s = &self.nombres[m.i];
+                            let veto = calla(s, &asia);
+                            llega[m.i] &= veto.is_none() && !abiertas.contains(s.as_str());
+                            if veto == Some(false) {
+                                notas[m.i] = bolsa_abierta::Nota::Fuera;
+                            }
+                        }
                         // La primera vez que se ve ya hace una decisión que entró
                         let hace = bolsa_abierta::AGUANTA_MS - self.ajustes.cada_semana;
                         let viejo = |s| {
@@ -474,10 +569,30 @@ impl Vivo {
             }
         }
         .ok_or("contratos insuficientes")?;
-        let resultados = self.ajustes.resultados.as_ref().filter(|_| self.abierta());
+        // Sólo se sustituye la decisión de esos contratos, antes del único control de margen y cupo.
+        if let Some((normal, turno)) = domingo {
+            let suyo = |i: &usize| asia.contains(&self.nombres[*i]);
+            orden.retain(suyo);
+            orden.extend(turno.into_iter().filter(|i| !suyo(i)));
+            for (i, p) in pesos.iter_mut().enumerate().filter(|(i, _)| !suyo(i)) {
+                *p = normal[i];
+                gana.remove(&self.nombres[i]);
+            }
+            // Cada reparto contó con el cupo entero de las familias que tienen de los dos
+            let r = reparte.as_ref().filter(|r| !r.familias.is_empty());
+            let otro = self.ajustes.reparto(capital, self.ajustes.dolares);
+            if let (Some(r), Some(otro), Some(dia)) = (r, otro, &self.asia) {
+                let mut topes = topes;
+                let de_asia = dia.topes(&otro).into_iter().enumerate();
+                for (i, tope) in de_asia.filter(|(i, _)| suyo(i)) {
+                    topes[i] = tope;
+                }
+                let espera: Vec<_> = self.nombres.iter().map(|s| gana.contains_key(s)).collect();
+                r.en_familia(&topes, &lleva, &espera, &mut pesos, &orden);
+            }
+        }
         for ((s, p), hay) in self.nombres.iter().zip(&mut pesos).zip(&lleva) {
-            let calla = resultados.and_then(|r| r.calla(s, ahora));
-            match calla.or(abiertas.contains(s.as_str()).then_some(true)) {
+            match calla(s, &asia).or(abiertas.contains(s.as_str()).then_some(true)) {
                 _ if !p.is_finite() => {}
                 None => {}
                 // Lo que se lleva se queda: ni se abre ni se completa
@@ -489,9 +604,14 @@ impl Vivo {
             }
         }
         // ¿Hace falta una orden para llegar a ese peso?
-        let minima = minima(total, self.dolares());
         let hace_falta = |i: usize, p: f64| {
             let (s, precio) = (&self.nombres[i], precios[i]);
+            let minima = minima(
+                total,
+                self.ajustes
+                    .dolares
+                    .filter(|_| self.abierta() || asia.contains(s)),
+            );
             let hay = cuenta.posiciones.get(s).copied().unwrap_or(0.0);
             let meta = |r: &Reglas| meta(r.limite, hay, p * total, precio, true, minima);
             precio > 0.0 && p.is_finite() && reglas.get(s).is_some_and(|r| meta(r) != hay)
@@ -713,13 +833,19 @@ pub(super) async fn calcular(
         }
     }
     // Una hora antes de que vuelva la bolsa ya se tiene casi todo, que al arrancar tarda minutos
-    if ajustes.semana.is_some() && !(cerrada && regla::cerrada(fin + HORA_MS)) {
+    let asia = cerrada
+        && ajustes.semana.is_some()
+        && ajustes
+            .aperturas
+            .as_ref()
+            .is_some_and(|a| a.antiguas(fin, fin + HORA_MS - 1).next().is_some());
+    if asia || ajustes.semana.is_some() && !(cerrada && regla::cerrada(fin + HORA_MS)) {
         let sigue = || corte_cada(HORA_MS, b.ahora()) == ultima;
         memoria.minutero.a_ritmo(ajustes.cada_semana);
         (memoria.minutero.completa(b, &nombres, sigue)).await?;
     }
     if let Some(canal) = b.canal() {
-        canal.escucha_a(if cerrada { &[] } else { &nombres });
+        canal.escucha_a(if cerrada && !asia { &[] } else { &nombres });
     }
     let libros = leer_libros(&b.datos(Dato::Libros).await?, b.ahora())?;
     let velas: Vec<_> = (memoria.velas.iter())
@@ -747,10 +873,15 @@ pub(super) async fn calcular(
         (false, Some(sabe)) => bolsa_abierta::dia(&series).map(|d| Regla::Abierta(d, sabe.clone())),
         _ => regla::foto(&series, ultima).map(Regla::Cerrada),
     };
-    let mirada = Mirada::pide(b, !cerrada).await?;
+    let mirada = Mirada::pide(b, !cerrada || asia).await?;
     let ahora = b.ahora();
     let vivo = Vivo {
         regla: regla.ok_or("contratos insuficientes")?,
+        asia: if asia {
+            Some(bolsa_abierta::dia(&series).ok_or("sin día de Asia")?)
+        } else {
+            None
+        },
         ajustes: ajustes.clone(),
         nombres: velas.iter().map(|(s, _)| (*s).clone()).collect(),
         mirado: ahora,
@@ -817,6 +948,7 @@ pub(super) mod pruebas {
             .collect();
         let vivo = Vivo {
             regla: Regla::Cerrada(regla::foto(&series, T - HORA_MS).unwrap()),
+            asia: None,
             ajustes: Ajustes {
                 veces: 7.0,
                 en_uno: Some(en_uno),
@@ -837,6 +969,28 @@ pub(super) mod pruebas {
             tramos: Arc::new(tramos_simulados(nombres, 20, techo).unwrap()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn familia_sin_precio_o_ausente_de_la_foto() {
+        let (mut v, mut mirada, reglas) = escenario(0.35);
+        let mut c = con_palanca(20, 1000.0);
+        let pesos = |v: &Vivo, c: &Cuenta, m: &Mirada| {
+            v.pesos(m, v.mirado, c, &reglas, &mut Memoria::default())
+                .unwrap()
+                .pesos
+        };
+        let datos = br#"{"familias":[{"nombre":"X","motivo":"mismo valor","miembros":[["C19USDT",1],["C00USDT",1],["OTRAUSDT",1]]}]}"#;
+        v.ajustes.familias = Some(Arc::new(Familias::lee(datos).unwrap()));
+        assert_ne!(pesos(&v, &c, &mirada)["C19USDT"].0, 0.0);
+        c.posiciones.insert("OTRAUSDT".into(), 0.01);
+        assert_eq!(pesos(&v, &c, &mirada)["C19USDT"].0, 0.0);
+        c.posiciones.clear();
+        c.posiciones.insert("C00USDT".into(), 0.01);
+        mirada.precios.remove("C00USDT");
+        let p = pesos(&v, &c, &mirada);
+        assert_eq!(p["C19USDT"].0, 0.0);
+        assert_ne!(p["C18USDT"].0, 0.0);
     }
 
     #[test]
@@ -1095,6 +1249,7 @@ pub(super) mod pruebas {
         quita: BTreeSet::new(),
         resultados: None,
         aperturas: None,
+        familias: None,
     };
 
     fn contrato(i: usize) -> Value {

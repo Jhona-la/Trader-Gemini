@@ -10,6 +10,9 @@
 //!       verdad cada archivo (comprimidos incluidos): tarda mucho más
 //!   cuida_disco barrer <reglas.json> [--de-verdad]
 //!       lo que sobra y se puede rehacer; sin --de-verdad sólo lo lista
+//!   cuida_disco unir <reglas.json> [--de-verdad]
+//!       los archivos idénticos de carpetas cerradas pasan a ocupar una sola vez; siguen todos
+//!       en su sitio. Sin --de-verdad sólo dice cuánto se libera
 //!
 //! Sólo borra dos cosas, y siempre con una línea antes y otra después en BARRIDO.jsonl:
 //! las piezas intermedias de una carpeta de cargo (la que lleva CACHEDIR.TAG; los programas
@@ -23,6 +26,8 @@ mod sin_ventana;
 #[allow(dead_code, unused_imports)]
 #[path = "../modo_fondo.rs"]
 mod modo_fondo;
+#[path = "../repetidos.rs"]
+mod repetidos;
 
 use modo_fondo::ModoFondo;
 use serde_json::{Value, json};
@@ -133,6 +138,7 @@ struct Reglas {
     topes: Vec<(String, u64)>,
     barrer: bool,
     reglas: Vec<Regla>,
+    repetidos: Option<repetidos::Regla>,
 }
 
 impl Reglas {
@@ -156,6 +162,14 @@ impl Reglas {
                 .map(PathBuf::from)
                 .collect()
         };
+        // Una suelta dependería de dónde se arranca, y en `salvo` no guardaría nada.
+        let enteras = |r: &Value| {
+            let (donde, salvo) = (rutas(&r["donde"]), rutas(&r["salvo"]));
+            match donde.iter().chain(&salvo).find(|p| !p.is_absolute()) {
+                Some(mala) => Err(error(format!("{} no es una ruta entera", mala.display()))),
+                None => Ok((donde, salvo)),
+            }
+        };
         let mut reglas = Vec::new();
         for r in v["barrido"].as_array().into_iter().flatten() {
             let que = match r["que"].as_str() {
@@ -163,7 +177,7 @@ impl Reglas {
                 Some("temporales") => Que::Temporales,
                 otro => return Err(error(format!("no sé barrer {otro:?}"))),
             };
-            let donde = rutas(&r["donde"]);
+            let (donde, salvo) = enteras(r)?;
             // Una errata en la ruta no puede vaciar otra carpeta.
             if que == Que::Temporales
                 && let Some(mala) = donde.iter().find(|d| {
@@ -176,7 +190,7 @@ impl Reglas {
             reglas.push(Regla {
                 que,
                 donde,
-                salvo: rutas(&r["salvo"]).iter().map(|p| clave(p)).collect(),
+                salvo: salvo.iter().map(|p| clave(p)).collect(),
                 sin_tocar_h: r["sin_tocar_h"]
                     .as_u64()
                     .filter(|h| *h > 0)
@@ -207,6 +221,22 @@ impl Reglas {
                 .collect(),
             barrer: v["barrer"].as_bool().unwrap_or(false),
             reglas,
+            repetidos: match &v["repetidos"] {
+                Value::Null => None,
+                x => {
+                    let (donde, salvo) = enteras(x)?;
+                    Some(repetidos::Regla {
+                        donde,
+                        salvo: salvo.iter().map(|p| clave(p)).collect(),
+                        sin_tocar_d: x["sin_tocar_d"]
+                            .as_u64()
+                            .filter(|d| *d > 0)
+                            .ok_or_else(|| error("repetidos necesita sin_tocar_d"))?,
+                        unir: x["unir"].as_bool().unwrap_or(false),
+                        cada_d: x["cada_d"].as_u64().unwrap_or(7).max(1),
+                    })
+                }
+            },
         };
         if r.raices.is_empty() {
             return Err(error("faltan raices"));
@@ -644,6 +674,11 @@ struct Sobra {
 }
 
 fn protegido(p: &Path) -> bool {
+    // Los recibos de una cinta también: sin su receta, la pequeña no vuelve a ser la grande
+    let nombre = p.file_name().map(|n| n.to_string_lossy().to_lowercase());
+    if nombre.is_some_and(|n| n.contains(".tgll") || n.ends_with(".recode.json")) {
+        return true;
+    }
     p.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| PROTEGIDOS.iter().any(|x| e.eq_ignore_ascii_case(x)))
@@ -669,10 +704,15 @@ fn es_cache(dir: &Path) -> bool {
 
 fn sobra_en(dir: &Path, r: &Regla, ahora: u64, sale: &mut Vec<Sobra>) {
     let viejo = |s: &Suma| s.nuevo + r.sin_tocar_h * HORA <= ahora;
-    if r.salvo.iter().any(|s| dentro(&clave(dir), s)) {
+    let suya = clave(dir);
+    if r.salvo.iter().any(|s| dentro(&suya, s)) {
         return;
     }
     if r.que == Que::Compilaciones && es_cache(dir) {
+        // Lo que hay que salvar está dentro: no se toca ninguna de sus piezas
+        if r.salvo.iter().any(|s| dentro(s, &suya)) {
+            return;
+        }
         let mut p = Vec::new();
         piezas(dir, 2, &mut p);
         let mut suma = Suma::default();
@@ -1009,6 +1049,9 @@ struct Vigia<'a> {
     hallazgo: Hallazgo,
     /// Cuándo se barrió por última vez.
     barrido: u64,
+    /// La última vez que se unieron repetidos, y la que esté en marcha.
+    unido: Value,
+    uniendo: Option<thread::JoinHandle<io::Result<repetidos::Union>>>,
     /// Lo que falló la última vez: nadie mira la salida de un programa sin ventana.
     aviso: Option<String>,
 }
@@ -1050,13 +1093,46 @@ impl Vigia<'_> {
             self.barrido = ahora;
             barre(r, &lo_que_sobra(r, ahora), r.comodo + 5 * GIB)?;
         }
-        self.escribe(total, antes)
+        let unido = self.une_repetidos(ahora);
+        self.escribe(total, antes)?;
+        unido
+    }
+
+    /// Cada varios días y en otro hilo: tarda, y mientras tanto hay que seguir mirando el disco.
+    fn une_repetidos(&mut self, ahora: u64) -> io::Result<()> {
+        if let Some(h) = self.uniendo.take_if(|h| h.is_finished()) {
+            let u = h
+                .join()
+                .unwrap_or_else(|_| Err(error("unir repetidos se cayó")));
+            self.unido = match &u {
+                Ok(u) => u.json(),
+                Err(e) => json!({"utc_ms": ahora, "fallo": e.to_string()}),
+            };
+            pon(
+                &self.r.carpeta.join("UNIDOS.json"),
+                &format!("{:#}\n", self.unido),
+            )?;
+            u?;
+        }
+        let Some(g) = self.r.repetidos.clone().filter(|g| g.unir) else {
+            return Ok(());
+        };
+        let ultima = self.unido["utc_ms"].as_u64().unwrap_or(0);
+        if self.uniendo.is_none() && ultima + g.cada_d * 24 * HORA <= ahora {
+            let (r, modo) = (self.r.clone(), self.modo.cloned());
+            self.uniendo =
+                Some(thread::Builder::new().spawn(move || {
+                    repetidos::unir(&r, &g, SystemTime::now(), true, modo.as_ref())
+                })?);
+        }
+        Ok(())
     }
 
     fn escribe(&mut self, total: u64, antes: Nivel) -> io::Result<()> {
         let (n, mut v) = estado(&self.r, &self.historia, total, antes, &self.hallazgo);
         self.nivel = n;
         v["aviso"] = json!(self.aviso);
+        v["unido"] = self.unido.clone();
         let texto = format!("{v:#}\n");
         if let Some(c) = &self.r.copia {
             // Es para mirar: si no se puede, lo demás sigue.
@@ -1101,6 +1177,11 @@ fn vigilar(reglas: &Path, r: Reglas, modo: Option<&ModoFondo>) -> io::Result<()>
             hallazgo(&r, de_un_dia_antes(&dir, &f).as_ref(), &f)
         }),
         barrido: 0,
+        unido: fs::read(r.carpeta.join("UNIDOS.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default(),
+        uniendo: None,
         aviso: None,
         r,
     };
@@ -1212,12 +1293,53 @@ fn barrer(r: &Reglas, de_verdad: bool) -> io::Result<()> {
     Ok(())
 }
 
+fn unir(r: &Reglas, de_verdad: bool, modo: Option<&ModoFondo>) -> io::Result<()> {
+    let g = r
+        .repetidos
+        .as_ref()
+        .ok_or_else(|| error("en las reglas falta «repetidos»"))?;
+    let antes = libre(&r.carpeta)?.0;
+    let t = Instant::now();
+    let u = repetidos::unir(r, g, SystemTime::now(), de_verdad, modo)?;
+    println!(
+        "He mirado {} archivos de {} carpetas en las que nadie toca nada desde hace {} días, en {:.0} min.",
+        u.mirados,
+        u.lotes,
+        g.sin_tocar_d,
+        t.elapsed().as_secs_f64() / 60.0
+    );
+    for (k, b) in &u.por_raiz {
+        println!("  {:>6} GB  {k}", gb(*b));
+    }
+    if de_verdad {
+        println!(
+            "{} archivos repetidos ocupan ahora una sola vez. Había {} GB libres y ahora hay {}.",
+            u.archivos,
+            gb(antes),
+            gb(libre(&r.carpeta)?.0)
+        );
+    } else {
+        println!(
+            "Hay {} archivos repetidos: unirlos libera {} GB.",
+            u.archivos,
+            gb(u.bytes)
+        );
+    }
+    if u.se_quedan > 0 {
+        println!(
+            "{} se quedan como están: en uso o sin permiso.",
+            u.se_quedan
+        );
+    }
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let tiene = |x: &str| a.iter().any(|y| y == x);
     let (Some(orden), Some(reglas)) = (a.first(), a.get(1)) else {
         eprintln!(
-            "uso: cuida_disco vigilar|mirar|barrer <reglas.json> [--contra <foto>] [--exacto] [--de-verdad]"
+            "uso: cuida_disco vigilar|mirar|barrer|unir <reglas.json> [--contra <foto>] [--exacto] [--de-verdad]"
         );
         std::process::exit(2);
     };
@@ -1234,6 +1356,7 @@ fn main() -> io::Result<()> {
             mirar(&r, contra.map(Path::new), tiene("--exacto"), modo.as_ref())
         }
         "barrer" => barrer(&r, tiene("--de-verdad")),
+        "unir" => unir(&r, tiene("--de-verdad"), modo.as_ref()),
         otra => Err(error(format!("no sé hacer {otra}"))),
     }
 }
