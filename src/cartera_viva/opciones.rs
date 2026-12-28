@@ -15,7 +15,8 @@ const INTERRUPTORES: [&str; 7] = [
     "TG_CARTERA_RELEVO",
 ];
 /// Las que llevan un número, una lista o un archivo: su valor lo mira quien las usa.
-const OTRAS: [&str; 36] = [
+const OTRAS: [&str; 37] = [
+    "TG_CARTERA_A_OSCURAS",
     "TG_CARTERA_BOLSA_APERTURAS",
     "TG_CARTERA_BOLSA_APERTURAS_SHA256",
     "TG_CARTERA_BOLSA_APRENDIDO",
@@ -95,6 +96,7 @@ mod pruebas {
         for bien in [
             ("TG_CARTERA_BOLSA", "1"),
             ("TG_CARTERA_BOLSA_PARADA", "0"),
+            ("TG_CARTERA_A_OSCURAS", "2"),
             ("TG_CARTERA_MUEVE", ""),
             ("TG_CARTERA_RELEVO", ""),
             ("TG_CARTERA_RELEVO", "0"),

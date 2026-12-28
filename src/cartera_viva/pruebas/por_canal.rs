@@ -1071,6 +1071,24 @@ fn un_acuse_anterior_no_retira_el_cupo_del_envio_actual() {
 }
 
 // Cada uno usa su propio diario. Los identificadores pueden coincidir.
+#[test]
+fn cien_repartidos_entre_motores_y_relectura() {
+    let (mut a, mut b) = dos_motores(Some(14.));
+    oido::abre(&a.comun).oscuras = Some(2.);
+    let c = cuenta(0., 50.);
+    let primero = decidir_en(&mut a, T, &c, &[(S, 0.6)]).remove(0);
+    let segundo = decidir_en(&mut b, T, &c, &[("X", 0.8)]).remove(0);
+    assert_eq!(primero.esperado, Some((Lado::Compra, 0.6)));
+    assert_eq!(segundo.esperado, Some((Lado::Compra, 0.4)));
+    assert!(segundo.consulta.contains("quantity=0.400&"));
+    let mut comun = oido::abre(&a.comun);
+    assert!(comun.respalda(&segundo, T));
+    comun.fotos[0].patrimonio = 49.;
+    assert!(!comun.respalda(&segundo, T));
+    let cierre = Pedido::cierre(S, 1., 99, Some(reglas_prueba())).unwrap();
+    assert!(comun.respalda(&cierre, T));
+}
+
 fn dos_motores(tope: Option<f64>) -> (Motor, Motor) {
     let (mut a, mut b) = (motor(), motor());
     b.indice = 1;
@@ -1087,14 +1105,39 @@ fn dos_motores(tope: Option<f64>) -> (Motor, Motor) {
     (a, b)
 }
 
+#[test]
+fn la_mejor_meta_gana_aunque_llegue_segunda() {
+    let (mut a, _) = dos_motores(Some(14.));
+    oido::abre(&a.comun).oscuras = Some(2.);
+    let pedidos = decidir_con_pesos(&mut a, T, &cuenta(0., 50.), &[("A", 1.), ("Z", 1.)], |s| {
+        if s == "Z" {
+            0.8
+        } else {
+            0.1
+        }
+    });
+    assert_eq!(pedidos.len(), 1);
+    assert_eq!(pedidos[0].simbolo, "Z");
+}
+
 fn decidir_en(m: &mut Motor, t: u64, c: &Cuenta, metas: &[(&str, f64)]) -> Vec<Pedido> {
+    decidir_con_pesos(m, t, c, metas, |_| 0.1)
+}
+
+fn decidir_con_pesos(
+    m: &mut Motor,
+    t: u64,
+    c: &Cuenta,
+    metas: &[(&str, f64)],
+    peso: impl Fn(&str) -> f64,
+) -> Vec<Pedido> {
     let nombres = || metas.iter().map(|&(s, _)| s.to_owned());
     let reglas = nombres().map(|s| (s, reglas_prueba())).collect();
     let libros = nombres().map(|s| (s, libro(t)[S])).collect();
     let mut o = objetivo();
     o.bolsa = m.indice == 1;
     o.ultima = corte_cada(periodo(o.bolsa), t);
-    o.pesos = nombres().map(|s| (s, (0.1, 100.0))).collect();
+    o.pesos = nombres().map(|s| (s.clone(), (peso(&s), 100.0))).collect();
     {
         let mut comun = oido::abre(&m.comun);
         comun.marcas.extend(nombres().map(|s| (s, (t, 100.0))));

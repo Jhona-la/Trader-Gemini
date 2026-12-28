@@ -69,6 +69,7 @@ mod guardado;
 mod mapa;
 mod oido;
 mod opciones;
+mod oscuras;
 mod parada;
 mod repartidor;
 pub mod repaso;
@@ -3787,6 +3788,9 @@ impl Comun {
             }
             libre /= 1. + factor(s)?;
         }
+        if self.oscuras.is_some() {
+            libre = libre.min(self.libre_oscuras(s, t)?);
+        }
         Some(libre)
     }
 
@@ -3895,6 +3899,13 @@ impl Comun {
         if cabe < q {
             let campo = |x| format!("quantity={}", f.format_qty(x).as_str());
             p.consulta = p.consulta.replace(&campo(q), &campo(cabe));
+            if self.oscuras.is_some() && !p.consulta.split('&').any(|x| x == campo(cabe)) {
+                self.reservas.remove(s);
+                if anterior > 0. {
+                    self.reservas.insert(s.clone(), (base, anterior));
+                }
+                return None;
+            }
             p.esperado = Some((lado, cabe));
             r.mesa.ajustar_alta(i, cabe);
         }
@@ -4580,7 +4591,14 @@ impl Motor {
             v.turno = ahora;
         }
         // Primero lo que cierra: si no, dieciséis entradas que se rechazan una y otra vez lo dejan sin turno
-        altas.sort_by_key(|(_, p, _)| !p.no_abre());
+        {
+            let c = oido::abre(&self.comun);
+            altas.sort_by(|(_, a, _), (_, b, _)| {
+                b.no_abre()
+                    .cmp(&a.no_abre())
+                    .then_with(|| c.valor(&b.simbolo).total_cmp(&c.valor(&a.simbolo)))
+            });
+        }
         let rapida = self.ronda.as_ref().filter(|r| r.al_segundo);
         let tope = rapida.and_then(|r| r.contratos);
         let mut comun = oido::abre(&self.comun);
@@ -4756,6 +4774,13 @@ impl Motor {
         {
             let mut comun = oido::abre(&self.comun);
             let limitada = comun.tope.is_some();
+            if comun.oscuras.is_some() {
+                if let Some(o) = objetivo {
+                    for (s, &(peso, _)) in &o.pesos {
+                        comun.valores.insert(s.clone(), peso);
+                    }
+                }
+            }
             if let Some(c) = cuenta {
                 self.registro.reconocer(c, &mut comun, self.ronda.as_ref());
             }
@@ -5261,6 +5286,17 @@ pub async fn ejecutar(
         oido::abre(&b.estado_api).revision.calendario = Some(calendario);
         oido::abre(&b.estado_api).empresas =
             Some(nombres.into_iter().map(|s| (s, false)).collect());
+    }
+    if let Some(v) = std::env::var_os("TG_CARTERA_A_OSCURAS") {
+        let veces = v
+            .to_str()
+            .and_then(|x| x.parse::<f64>().ok())
+            .filter(|x| x.is_finite() && *x > 0.)
+            .ok_or("A_OSCURAS requiere un número positivo")?;
+        config
+            .tope
+            .ok_or("A_OSCURAS necesita TOPE para compartir reservas y marcas")?;
+        oido::abre(&b.estado_api).oscuras = Some(veces);
     }
     if config.tope.is_some() {
         let mut comun = oido::abre(&b.estado_api);

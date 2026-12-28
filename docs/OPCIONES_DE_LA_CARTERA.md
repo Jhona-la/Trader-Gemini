@@ -57,6 +57,7 @@ Un nombre que empiece por TG_CARTERA_ y no esté aquí, o un interruptor que no 
 | Opción | Para qué sirve | Si no se pone | Valores que admite | Si se pone mal |
 |---|---|---|---|---|
 | TG_CARTERA_BOLSA_PARADA | Parada en Binance por cada posición de bolsa y temporizador si el programa calla | Off | `1` | Otro valor: no arranca |
+| TG_CARTERA_A_OSCURAS | Lo que puede quedar sin parada si se apaga todo, en veces la cuenta: lo que espera en el libro más lo ya lleno cuya parada no ha confirmado Binance. Con menos de veinte contratos, el temporizador baja a 60 segundos | Sin tope aparte, y 120 segundos | Un número mayor que cero, con TOPE. En 66 días de simulación, 2 no cuesta nada | No numérico, cero o sin TOPE: no arranca |
 | TG_CARTERA_FRENO | Lo que puede perder la cuenta en el día antes de cerrarlo todo, en partes de como empezó | 0,05 por cada vez el tamaño, y 0,10 como mucho | De 0.05 a 0.5 | Fuera de rango o no numérico: no arranca |
 | TG_CARTERA_BOLSA_VUELVE | Minutos de espera tras el freno del día antes de volver a entrar, una vez al día | Sin espera extra | Entero de 15 a 240, sólo con bolsa | Fuera de rango o no numérico: no arranca. El 27 de diciembre no pasó su examen: no se usa |
 | TG_CARTERA_MUEVE | Cambia la misma orden GTX con PUT en vez de quitar y poner | Off | `1` | Otro valor: no arranca |

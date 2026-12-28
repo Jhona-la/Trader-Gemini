@@ -27,6 +27,9 @@ pub(super) struct Estado {
     pub(super) desfasadas: BTreeSet<String>,
     pub(super) fotos: Vec<Cuenta>,
     pub(super) tope: Option<f64>,
+    pub(super) oscuras: Option<f64>,
+    pub(super) coberturas: Mapa<Mapa<(f64, u64)>>,
+    pub(super) valores: Mapa<f64>,
     // Lista del operador y confirmación de cada acción en el último catálogo de ejecución.
     pub(super) empresas: Option<Mapa<bool>>,
     pub(super) revision: RevisionOrdenes,

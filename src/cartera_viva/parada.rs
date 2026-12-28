@@ -104,6 +104,13 @@ impl Seguro {
         Some((Post, id, q))
     }
 }
+fn publicar(comun: &Mutex<Comun>, s: &str, a: &Seguro) {
+    let mut c = oido::abre(comun);
+    if c.oscuras.is_some() {
+        c.coberturas.insert(s.into(), a.vivas.clone());
+    }
+}
+
 impl Motor {
     pub(super) fn plazo_entrega(&mut self, t: u64, leida: bool) -> u64 {
         if !leida
@@ -230,6 +237,7 @@ impl Motor {
                 a.desde = t;
             }
             a.lado = lado;
+            publicar(&self.comun, s, a);
             if lado != 0.0 && t >= a.hasta && a.bloqueada(t) {
                 una_vez(format!("BOLSA {s} protección sin confirmar, se reintenta"));
             }
@@ -245,6 +253,12 @@ impl Motor {
                             .insert(orden.1.clone(), (s.clone(), Instant::now()));
                     }
                     comun.cupo.vivas[self.indice].insert(s.clone());
+                }
+                if orden.0 == Delete && oido::abre(&self.comun).oscuras.is_some() {
+                    if let Some(v) = a.vivas.get_mut(&orden.1) {
+                        v.1 = 0;
+                    }
+                    publicar(&self.comun, s, a);
                 }
                 a.intento = u64::MAX;
                 self.auxiliares.spawn(enviar(b.clone(), s.clone(), orden));
@@ -292,7 +306,12 @@ impl Motor {
             });
         }
     }
-    pub(super) fn acuse_parada(&mut self, (s, id, m, v): Acuse, t: u64) {
+    pub(super) fn acuse_parada(&mut self, acuse: Acuse, t: u64) {
+        let s = acuse.0.clone();
+        self.aplicar_acuse(acuse, t);
+        publicar(&self.comun, &s, &self.registro.diario.seguros[&s]);
+    }
+    fn aplicar_acuse(&mut self, (s, id, m, v): Acuse, t: u64) {
         let confirmar = self.espera.is_some() || self.entrega.is_some();
         let a = self.registro.diario.seguros.entry(s.clone()).or_default();
         let no = v["code"].as_i64().filter(|c| *c < 0);

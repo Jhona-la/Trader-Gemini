@@ -859,6 +859,27 @@ fn iniciar() -> (Arc<Simulada>, Motor) {
     (b, m)
 }
 
+#[tokio::test(start_paused = true)]
+async fn la_parada_rechazada_no_libera_el_contrato() {
+    for rechazo in [None, Some(-1111)] {
+        let (b, mut m) = iniciar();
+        b.plaza.lock().unwrap().niega = rechazo;
+        {
+            let mut c = oido::abre(&m.comun);
+            c.tope = Some(14.);
+            c.oscuras = Some(2.);
+            let mut foto = Cuenta::default();
+            foto.patrimonio = 50.;
+            foto.posiciones.insert(A.into(), 1.);
+            c.fotos.push(foto);
+            c.marcas.insert(A.into(), (T, 100.));
+        }
+        pulso(&b, &mut m, 0, 100., false).await;
+        let libre = oido::abre(&m.comun).libre_para("X", T);
+        assert_eq!(libre, Some(if rechazo.is_some() { 0. } else { 100. }));
+    }
+}
+
 async fn pulso(b: &Arc<Simulada>, m: &mut Motor, ms: u64, marca: f64, fin: bool) {
     b.plaza.lock().unwrap().avanzar(T + ms);
     let mut c = b.cuenta(false).await.unwrap();
