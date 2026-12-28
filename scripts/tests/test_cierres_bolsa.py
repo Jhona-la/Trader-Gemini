@@ -74,6 +74,28 @@ class Falta(unittest.TestCase):
         self.assertIn("20261219", avisa.getvalue())
         self.assertIn("20261226.pagos", avisa.getvalue())
 
+    def test_los_tratos_de_un_cierre_repasado_vuelven_si_se_piden(self):
+        with (
+            tempfile.TemporaryDirectory() as d,
+            mock.patch.object(cb.dias, "comprueba"),
+            mock.patch.object(cb, "contratos_de", return_value=[]),
+            mock.patch.object(cb, "cierres", return_value=[(EMPIEZA, VUELVE)]),
+            mock.patch.object(cb, "un_cierre", return_value=({"empieza": 1}, [b"tratos"])) as hace,
+            mock.patch.object(cb, "urlopen", side_effect=OSError("sin pagos")),
+            contextlib.redirect_stdout(io.StringIO()) as dice,
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            npz = Path(d) / "20261219.npz"
+            npz.write_bytes(b"hecho")
+            cb.main("x", d, "20261219")
+            self.assertFalse(hace.called)
+            for _ in range(2):
+                cb.main("x", d, "20261219", "20261219")
+            self.assertEqual(hace.call_count, 1)
+            self.assertEqual(npz.with_suffix(".tratos").read_bytes(), b"tratos")
+            self.assertEqual(npz.read_bytes(), b"hecho")
+        self.assertEqual(dice.getvalue(), "")
+
     def test_completa_un_cierre_hecho_sin_tocar_lo_demas(self):
         desde = EMPIEZA.value // 10**6
         hasta = desde + 49 * 3_600_000

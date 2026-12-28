@@ -219,6 +219,15 @@ fn lee_pagos(cierre: &mut Cierre, tratos: &Path) -> Resultado<bool> {
     Ok(true)
 }
 
+/// Unos pagos que no valen no detienen el repaso: se dice, se piden otra vez y mientras tanto se decide sin ellos.
+fn pagos_si_valen(cierre: &mut Cierre, tratos: &Path) -> Resultado<bool> {
+    lee_pagos(cierre, tratos).or_else(|e| {
+        eprintln!("{e}. Se piden otra vez.");
+        fs::remove_file(tratos.with_extension("pagos"))?;
+        Ok(false)
+    })
+}
+
 fn pagos_elegidos(visto: &Visto, maneras: &[Manera]) -> Value {
     let activas: Vec<_> = maneras.iter().copied().filter(|m| m[1] > 0.0).collect();
     let mut caminos = visto.caminos(&activas).into_iter();
@@ -551,7 +560,7 @@ fn repasa(
         // Roto no sirve: la vez siguiente se baja otra vez
         let _ = fs::remove_file(&tratos);
     })?;
-    let con_pagos = lee_pagos(&mut cierre, &tratos)?;
+    let con_pagos = pagos_si_valen(&mut cierre, &tratos)?;
     let mut informe = format!("# Repaso del cierre del {}\n", del_al(&cierre));
     // Lo que se sabía al llegar a él
     let mut dias = c.dias("aprendido", "bin", dia);
@@ -707,7 +716,7 @@ fn completa_caminos(c: &Carpeta, hasta: &str, cuentas: &[[f64; 2]]) -> Resultado
         };
         let tratos = c.de("cierres", &dia, "tratos");
         let mut cierre = Cierre::lee(abre(&tratos)?, &lee_contratos(&c.0.join("contratos.json"))?)?;
-        let con_pagos = lee_pagos(&mut cierre, &tratos)?;
+        let con_pagos = pagos_si_valen(&mut cierre, &tratos)?;
         let sabe = lee_aprendido(&c.de("aprendido", &antes, "bin"))?;
         let visto = cierre.mira(Some(&sabe))?;
         prueba(
@@ -720,6 +729,14 @@ fn completa_caminos(c: &Carpeta, hasta: &str, cuentas: &[[f64; 2]]) -> Resultado
         )?;
     }
     Ok(())
+}
+
+/// Un cierre repasado antes de tener sus pagos: hay que pedir otra vez sus tratos. Cada uno, una vez.
+fn sin_contar(c: &Carpeta, hasta: &str, vistos: &mut BTreeSet<String>) -> Option<String> {
+    (c.dias("caminos", "txt", hasta).into_iter())
+        .filter(|d| c.de("cierres", d, "pagos").is_file())
+        .filter(|d| !c.de("caminos_pagos", d, "txt").is_file())
+        .find(|d| vistos.insert(d.clone()))
 }
 
 fn todos(carpeta: &Path, cuentas: &[[f64; 2]], corrida: Option<(&Path, bool)>) -> Resultado<()> {
@@ -737,19 +754,29 @@ fn todos(carpeta: &Path, cuentas: &[[f64; 2]], corrida: Option<(&Path, bool)>) -
         da_por_vigente(&c, &ultimo)?;
         hecho = ultimo;
     }
+    let mut vistos = BTreeSet::new();
     loop {
-        // Conservar los tratos mientras falte calcular la segunda serie.
-        for d in c.dias("cierres", "tratos", &hecho) {
-            if !c.de("caminos", &d, "txt").is_file() || c.de("caminos_pagos", &d, "txt").is_file() {
-                fs::remove_file(c.de("cierres", &d, "tratos"))?;
+        // Conservar los tratos mientras falte calcular la segunda serie, y como mucho los de dos cierres.
+        let quedan = c.dias("cierres", "tratos", &hecho);
+        for (i, d) in quedan.iter().enumerate() {
+            if i + 2 < quedan.len()
+                || !c.de("caminos", d, "txt").is_file()
+                || c.de("caminos_pagos", d, "txt").is_file()
+            {
+                fs::remove_file(c.de("cierres", d, "tratos"))?;
             }
         }
+        let falta = sin_contar(&c, &hecho, &mut vistos).unwrap_or_default();
         let dia = guion(
             "cierres_bolsa.py",
-            &[&contratos, &cierres, Path::new(&hecho)],
+            &[&contratos, &cierres, Path::new(&hecho), Path::new(&falta)],
         )?;
         completa_caminos(&c, &hecho, cuentas)?;
         if dia.is_empty() {
+            // Con los pagos recién bajados puede quedar otro
+            if !falta.is_empty() || sin_contar(&c, &hecho, &mut vistos.clone()).is_some() {
+                continue;
+            }
             println!("nada nuevo que repasar");
             return Ok(());
         }
@@ -890,6 +917,44 @@ mod pruebas {
             }
         }
         texto
+    }
+
+    /// El caso que debe fallar: a un cierre le falta el pago de un contrato y el repaso se para ahí cada semana.
+    #[test]
+    fn unos_pagos_que_no_valen_se_quitan_y_se_sigue() {
+        let tratos = std::env::temp_dir().join(format!("pagos_{}.tratos", std::process::id()));
+        let pagos = tratos.with_extension("pagos");
+        fs::write(&pagos, r#"{"OTRO":[[0,0.0]]}"#).unwrap();
+        let mut cierre = vacio();
+        assert!(lee_pagos(&mut cierre, &tratos).is_err() && pagos.exists());
+        assert!(!pagos_si_valen(&mut cierre, &tratos).unwrap() && !pagos.exists());
+        assert!(!pagos_si_valen(&mut cierre, &tratos).unwrap());
+    }
+
+    /// El caso que debe fallar: los cierres repasados antes de contar los pagos dejan al programa sin contarlos nunca más.
+    #[test]
+    fn el_cierre_repasado_sin_pagos_se_pide_una_vez() {
+        let c = Carpeta(std::env::temp_dir().join(format!("sin_contar_{}", std::process::id())));
+        let pon = |que: &str, dia: &str, tipo: &str| {
+            let ruta = c.de(que, dia, tipo);
+            fs::create_dir_all(ruta.parent().unwrap()).unwrap();
+            fs::write(ruta, "x").unwrap();
+        };
+        for dia in ["20261205", "20261212", "20261219"] {
+            pon("caminos", dia, "txt");
+        }
+        let mut vistos = BTreeSet::new();
+        let mut pide = || sin_contar(&c, "20261219", &mut vistos);
+        // Sin sus pagos, los tratos no sirven de nada.
+        assert_eq!(pide(), None);
+        for dia in ["20261205", "20261212", "20261219"] {
+            pon("cierres", dia, "pagos");
+        }
+        pon("caminos_pagos", "20261212", "txt");
+        assert_eq!(pide().as_deref(), Some("20261205"));
+        assert_eq!(pide().as_deref(), Some("20261219"));
+        assert_eq!(pide(), None);
+        fs::remove_dir_all(&c.0).unwrap();
     }
 
     #[test]

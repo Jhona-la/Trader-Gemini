@@ -1,10 +1,11 @@
 """Hace los archivos del cierre de la bolsa que toca, con lo que publica Binance: de ellos aprende aprende_bolsa.py, y con ellos
 lo repite `repasa_cierre`.
 
-    python3 scripts/cierres_bolsa.py CONTRATOS.json CARPETA ULTIMO
+    python3 scripts/cierres_bolsa.py CONTRATOS.json CARPETA ULTIMO [OTRA_VEZ]
 
 Busca el primer cierre después de ULTIMO, lo hace y dice cuál es: AAAAMMDD, el día en que empieza en hora universal. Si no hay
-ninguno, o Binance no ha publicado todavía su último día, no dice nada. Lo demás sale de data.binance.vision.
+ninguno, o Binance no ha publicado todavía su último día, no dice nada. Lo demás sale de data.binance.vision. OTRA_VEZ es un
+cierre ya repasado del que hacen falta otra vez los tratos.
 
 CONTRATOS.json es lo que responde /fapi/v1/exchangeInfo. Si no está, o es de hace más de un día, se pide.
 
@@ -147,7 +148,7 @@ def un_cierre(empieza, vuelve, contratos, hilos, espera):
     return aprende, repite
 
 
-def main(contratos, carpeta, ultimo):
+def main(contratos, carpeta, ultimo, otra_vez=""):
     dias.comprueba()
     contratos, carpeta = contratos_de(Path(contratos)), Path(carpeta)
     carpeta.mkdir(parents=True, exist_ok=True)
@@ -157,7 +158,9 @@ def main(contratos, carpeta, ultimo):
         for empieza, vuelve in cierres(ahora):
             dia = f"{empieza:%Y%m%d}"
             npz, repite, toca = carpeta / f"{dia}.npz", carpeta / f"{dia}.tratos", dia > ultimo
-            if not npz.exists() or toca and not repite.exists():
+            # De un cierre ya repasado no quedan los tratos. Vuelven para contar lo que se pagó en él
+            vuelven = dia == otra_vez
+            if not npz.exists() or (toca or vuelven) and not repite.exists():
                 hay = [s["symbol"] for s in contratos if s["onboardDate"] < empieza.value // 10**6]
                 espera = ahora < vuelve.normalize() + PUBLICA + ESPERA
                 hechos = un_cierre(empieza, vuelve, hay, hilos, espera)
@@ -166,9 +169,10 @@ def main(contratos, carpeta, ultimo):
                 if not hechos:
                     print(f"{dia}: ningún contrato tiene todos sus días, los cierres de después no esperan", file=sys.stderr)
                     continue
-                if toca:
+                if toca or vuelven:
                     escribe(repite, lambda f, trozos=hechos[1]: junta(f, trozos))
-                escribe(npz, lambda f, datos=hechos[0]: np.savez_compressed(f, **datos))
+                if toca or not npz.exists():
+                    escribe(npz, lambda f, datos=hechos[0]: np.savez_compressed(f, **datos))
             pagos = carpeta / f"{dia}.pagos"
             if not pagos.exists():
                 pendientes.append((pagos, empieza.value // 10**6, vuelve.value // 10**6 + HORA_MS))
@@ -181,4 +185,4 @@ def main(contratos, carpeta, ultimo):
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:4])
+    main(*sys.argv[1:5])
