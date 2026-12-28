@@ -219,7 +219,7 @@ fn tres_idas_y_vueltas_reservan_siempre_la_retirada() {
         assert!(m
             .programar(t, vec![(0, nueva(20 + i), 100.)], true)
             .is_empty());
-        m.nueva_nota();
+        m.nueva_nota(|s| s == S);
         let mut altas = m.programar(t, vec![(0, nueva(30 + i), 100.)], true);
         if altas.is_empty() {
             break;

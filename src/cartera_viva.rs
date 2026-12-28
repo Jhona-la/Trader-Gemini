@@ -6119,7 +6119,13 @@ async fn vigilar<B: Bolsa>(
                     let leido = o.vivo.as_ref().is_some_and(|v| v.mirado == t);
                     camino.precio = aviso.causa.filter(|_| extra && leido);
                     if leido {
-                        motor.nueva_nota();
+                        // Una foto parcial de otros contratos no rehabilita la meta vieja.
+                        motor.nueva_nota(|s| {
+                            v.precios.contains_key(s)
+                                && v.indices.contains_key(s)
+                                && v.libros.contains_key(s)
+                                && o.pesos.contains_key(s)
+                        });
                     }
                     activo.inspect(|_| aviso.decidio(extra));
                 }

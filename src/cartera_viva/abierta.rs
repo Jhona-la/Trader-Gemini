@@ -669,10 +669,12 @@ impl Motor {
         true
     }
 
-    pub(super) fn nueva_nota(&mut self) {
+    pub(super) fn nueva_nota(&mut self, confirmada: impl Fn(&str) -> bool) {
         if let Some(m) = &mut self.por_nota {
-            for c in m.values_mut() {
-                c.vetada = false;
+            for (s, c) in m {
+                if c.vetada && confirmada(s) {
+                    c.vetada = false;
+                }
             }
         }
     }
@@ -1281,7 +1283,9 @@ mod pruebas {
         tokio::time::advance(Duration::from_millis(1001)).await;
         assert!(e.turno(&d, 2302));
         e.decide(2302, &c);
-        motor.nueva_nota();
+        motor.nueva_nota(|_| false);
+        assert!(motor.por_nota.as_ref().unwrap()[&nombre(3)].vetada);
+        motor.nueva_nota(|s| e.objetivo.pesos.contains_key(s));
         motor.resueltas.clear();
         let r = motor.ronda.as_mut().unwrap();
         r.mueve_con(
@@ -2495,6 +2499,34 @@ mod pruebas {
         tokio::join!(b.corre(con_semana(), false), mensajes);
         let puestas = b.puestas.lock().unwrap();
         assert!((corte..corte + 150).contains(&puestas[0].1), "{puestas:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn el_respaldo_no_pisa_el_indice_recibido_en_vuelo() {
+        let feria = Feria::nueva(T);
+        let foto = Mirada::pide(&feria, true).await.unwrap();
+        let c = Canal::falso(&foto);
+        let mut b = EnMarcha::nueva(Some(c), feria, 0..0);
+        b.red_ms = 230;
+        let canal = b.canal().unwrap();
+        tokio::time::advance(Duration::from_millis(2001)).await;
+        for i in 0..TODOS {
+            let s = nombre(i);
+            canal.inyecta(json!({"e":"aggTrade","s":s,"p":foto.precios[&s]}));
+        }
+        let (_, falta) = canal.reciente().unwrap();
+        assert_eq!(falta, [false, true, false]);
+        let llega = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            canal.inyecta(json!({"e":"markPriceUpdate","s":nombre(3),"i":777.125}));
+        };
+        let (fin, ()) = tokio::join!(canal.completar(&b, falta), llega);
+        fin.unwrap();
+        let (m, falta) = canal.reciente().unwrap();
+        assert_eq!(falta, [false; 3]);
+        assert_eq!(m.indices[&nombre(3)], 777.125);
+        assert_eq!(m.indices.len(), TODOS);
+        assert_eq!(b.indices.lock().unwrap().len(), 1);
     }
 
     #[tokio::test(start_paused = true)]
