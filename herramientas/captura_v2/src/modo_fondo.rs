@@ -485,8 +485,11 @@ mod pruebas {
 
     #[test]
     fn con_bandera_no_vuelve_hasta_que_otro_la_borra() {
-        let ruta = std::env::temp_dir().join("modo_fondo_prueba_pausa.flag");
+        let nombre = format!("modo_fondo_prueba_pausa_{}.flag", std::process::id());
+        let ruta = std::env::temp_dir().join(nombre);
         std::fs::write(&ruta, b"1").expect("crear bandera");
+        // Antes de que exista quien la borra: si el equipo se para un rato, los 600 ms ya cuentan
+        let inicio = Instant::now();
         let borrador = ruta.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(600));
@@ -498,7 +501,6 @@ mod pruebas {
             eco_qos: false,
             bandera_pausa: Some(ruta.clone()),
         };
-        let inicio = Instant::now();
         modo.esperar_si_pausa();
         let transcurrido = inicio.elapsed();
         // Cuánto tarda de más depende de lo cargado que esté el equipo
