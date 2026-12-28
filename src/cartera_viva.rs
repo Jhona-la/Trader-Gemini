@@ -2528,6 +2528,78 @@ struct Gobernador {
     pausa_hasta: u64,
 }
 
+#[derive(Default)]
+struct Costes {
+    turnos: Mapa<Instant>,
+    tarifas: Mapa<(Instant, f64)>,
+    pagos: Mapa<(u64, f64)>,
+    siguiente: Option<Instant>,
+}
+
+impl Costes {
+    fn elegir(&mut self, empresas: &Mapa<bool>) -> Option<String> {
+        let ahora = Instant::now();
+        if self.siguiente.is_some_and(|t| ahora < t) {
+            return None;
+        }
+        let s = empresas
+            .iter()
+            .filter(|(_, vale)| **vale)
+            .map(|(s, _)| s)
+            .filter(|s| {
+                self.tarifas
+                    .get(*s)
+                    .is_none_or(|(u, _)| u.elapsed().as_secs() >= 3000)
+            })
+            .min_by_key(|s| self.turnos.get(*s).copied())?
+            .clone();
+        self.turnos.insert(s.clone(), ahora);
+        self.siguiente = Some(ahora + Duration::from_secs(5));
+        Some(s)
+    }
+
+    // Dos cruces y un pago desfavorable, sin contar rebajas ni cobros futuros.
+    fn tasa(&self, s: &str, t: u64) -> Option<f64> {
+        let &(hora, cruce) = self.tarifas.get(s)?;
+        let &(cuando, pago) = self.pagos.get(s)?;
+        (hora.elapsed().as_secs() < 3600 && cuando > t).then_some(2. * cruce + pago.abs())
+    }
+}
+
+impl Testnet {
+    async fn leer_tarifa(&self) {
+        use execution_engine::execution_evidence::parse_commission_rates;
+        let s = {
+            let mut c = oido::abre(&self.estado_api);
+            let c = &mut *c;
+            let (Some(costes), Some(lista)) = (&mut c.costes, &c.empresas) else {
+                return;
+            };
+            let Some(s) = costes.elegir(lista) else {
+                return;
+            };
+            s
+        };
+        let Ok(mut p) = Peticion::privada(Metodo::Get, COMISION, format!("symbol={s}")) else {
+            return;
+        };
+        p.prioridad = CallPriority::Alta;
+        let valor = self
+            .leer(p)
+            .await
+            .ok()
+            .and_then(|v| parse_commission_rates(&v, &s).ok());
+        let mut c = oido::abre(&self.estado_api);
+        let Some(costes) = &mut c.costes else { return };
+        if let Some((_, cruce)) = valor.filter(|(e, x)| *e <= 0. && x.is_finite() && *x >= 0.) {
+            costes.tarifas.insert(s, (Instant::now(), cruce));
+        } else {
+            costes.tarifas.remove(&s);
+            eprintln!("Sin tarifa válida para {s}, se suspenden sus aperturas");
+        }
+    }
+}
+
 impl Gobernador {
     fn nuevo() -> Self {
         let limites = LimitesExchange::respaldo_lg12();
@@ -3060,6 +3132,10 @@ impl Bolsa for Testnet {
             let respuesta = self.privada(ESTADO_API).await;
             oido::abre(&self.estado_api).recibir(respuesta);
         }
+        drop(_turno);
+        if self.papel == Papel::Bolsa {
+            self.leer_tarifa().await;
+        }
     }
 
     async fn revisar_marcas(&self) {
@@ -3078,6 +3154,17 @@ impl Bolsa for Testnet {
                 let dato = (f["time"].as_u64()?, numero(&f["markPrice"]).ok()?);
                 Some((simbolo(f).ok()?.to_owned(), dato))
             };
+            if let Some(costes) = &mut oido::abre(&self.estado_api).costes {
+                costes.pagos = filas(&v)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|f| {
+                        let cuando = f["nextFundingTime"].as_u64()?;
+                        let tasa = numero(&f["lastFundingRate"]).ok()?;
+                        Some((simbolo(f).ok()?.to_owned(), (cuando, tasa)))
+                    })
+                    .collect();
+            }
             let marcas = filas(&v)
                 .unwrap_or_default()
                 .iter()
@@ -3117,6 +3204,16 @@ impl Bolsa for Testnet {
     }
 
     async fn apunta_comisiones(&self) {
+        let dedicada = oido::abre(&self.estado_api).empresas.is_some();
+        if dedicada {
+            if self.papel == Papel::Bolsa {
+                oido::abre(&self.estado_api)
+                    .costes
+                    .get_or_insert_with(Costes::default);
+                self.leer_tarifa().await;
+            }
+            return;
+        }
         let simbolo = match self.papel {
             Papel::Bolsa => "TSLAUSDT",
             _ => "BTCUSDT",
@@ -3488,6 +3585,19 @@ impl Comun {
         }
         for (k, &(antes, total)) in &self.reservas {
             libre -= (antes + if k == s { 0.0 } else { total }) * self.marca(k, t)?;
+        }
+        if let Some(costes) = &self.costes {
+            let factor = |k: &str| Some(self.tope? * costes.tasa(k, t)?);
+            for (k, q) in self.fotos.iter().flat_map(|c| &c.posiciones) {
+                if !self.reservas.contains_key(k) {
+                    libre -= q.abs() * self.marca(k, t)? * factor(k)?;
+                }
+            }
+            for (k, &(base, total)) in &self.reservas {
+                let q = base + if k == s { 0. } else { total };
+                libre -= q * self.marca(k, t)? * factor(k)?;
+            }
+            libre /= 1. + factor(s)?;
         }
         Some(libre)
     }

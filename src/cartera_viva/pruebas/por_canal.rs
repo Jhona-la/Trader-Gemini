@@ -1401,6 +1401,47 @@ fn el_get_temprano_deja_quitar_sin_prestar_el_aumento() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn la_empresa_necesita_tarifa_y_pago_vigentes_y_sitio_para_ambos() {
+    for (q, espera, tasa, vence, vale) in [
+        (0.49, "0", "0.0001", T + 1000, true),
+        (0.50, "0", "0.0001", T + 1000, false),
+        (0.49, "0.0001", "0.0001", T + 1000, false),
+        (0.49, "0", "-0.03", T + 1000, false),
+        (0.49, "0", "ilegible", T + 1000, false),
+        (0.49, "0", "0", T, false),
+    ] {
+        let (_, mut m) = dos_motores(Some(1.));
+        let mut b = plaza();
+        b.estado_api = m.comun.clone();
+        oido::abre(&m.comun).empresas = Some(Mapa::from([(S.into(), true)]));
+        let p = decidir_en(&mut m, T, &cuenta(0., 50.), &[(S, q)]).remove(0);
+        responder(
+            &b,
+            COMISION,
+            Ok(json!({"symbol":S,"makerCommissionRate":espera,
+            "takerCommissionRate":"0.0004"})
+            .to_string()),
+        );
+        b.apunta_comisiones().await;
+        b.papel = Papel::Monedas;
+        responder(
+            &b,
+            INDICES,
+            Ok(json!([{"symbol":S,"markPrice":"100","time":T,
+            "lastFundingRate":tasa,"nextFundingTime":vence}])
+            .to_string()),
+        );
+        responder(&b, ABIERTAS, Ok("[]".into()));
+        responder(&b, CONDICIONALES, Ok("[]".into()));
+        b.revisar_marcas().await;
+        let c = oido::abre(&m.comun);
+        assert_eq!(c.respalda(&p, T), vale);
+        assert!(!c.respalda(&p, T + 1000));
+        assert!(c.respalda(&Pedido::cierre(S, 0.1, 19, None).unwrap(), T + 1000));
+    }
+}
+
 // Sin invalidar la foto discordante, se prestan los 50 antes de releer los 30 ya comprados.
 #[test]
 fn una_foto_anterior_al_final_no_presta_lo_llenado() {

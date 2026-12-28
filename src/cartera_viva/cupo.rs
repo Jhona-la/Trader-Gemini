@@ -35,6 +35,7 @@ pub(super) struct Estado {
     pub(super) lectura_tramos: std::sync::Weak<tokio::sync::OnceCell<Resultado<String>>>,
     pub(super) saltos: Mapa<f64>,
     pub(super) hora: u64,
+    pub(super) costes: Option<Costes>,
     pub(super) aperturas: Option<Arc<Aperturas>>,
 }
 
