@@ -32,7 +32,9 @@ use quantum_engine::{
     },
     model_manifest::{sha256_hex, write_atomic},
 };
-use risk_engine::tamano_cartera::{lo_que_se_cumple, mejor_manera, Manera as Probada, BLOQUE};
+use risk_engine::tamano_cartera::{
+    lo_que_se_cumple, mejor_manera, Manera as Probada, BLOQUE, CIERRES_AL_ANO,
+};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeSet,
@@ -298,6 +300,7 @@ fn cuanto(dados: &[(Manera, Dado)], cumple: f64, cuentas: &[[f64; 2]]) -> Result
                 (hay == [suyas[0].1.cierres.len(); 2]).then_some(Probada {
                     cierres: &d.cierres,
                     golpe,
+                    al_ano: CIERRES_AL_ANO,
                 })
             })
             .collect::<Option<Vec<_>>>()

@@ -169,7 +169,8 @@ impl Cuenta {
 }
 
 fn valida(m: &Manera<'_>) -> bool {
-    m.cierres.len() > 1
+    m.al_ano > 0
+        && m.cierres.len() > 1
         && m.cierres
             .iter()
             .chain(std::iter::once(m.golpe))
@@ -197,9 +198,16 @@ pub struct Escala {
 
 impl Escala {
     /// Cada fila trae log(final/inicial) y mínimo simple, ambos en unidades.
-    /// Si hay veinte tramos reales, usar directamente Director::parte.
-    pub fn de_noches(capital: f64, noches: &[(f64, f64)], suerte: f64, caida: f64) -> Option<Self> {
+    /// Si hay veinte tramos reales, usar directamente Director::parte. `al_ano`, las sesiones de ese tipo que hay en un año.
+    pub fn de_noches(
+        capital: f64,
+        noches: &[(f64, f64)],
+        suerte: f64,
+        caida: f64,
+        al_ano: usize,
+    ) -> Option<Self> {
         if !(50.0..=CAPACIDAD).contains(&capital)
+            || al_ano == 0
             || !unidad(suerte)
             || !(caida > 0.0 && caida < 1.0)
             || noches.len() < 2
@@ -231,6 +239,7 @@ impl Escala {
         let manera = Manera {
             cierres: &cierres,
             golpe: &golpe,
+            al_ano,
         };
         let partes = std::array::from_fn(|j| tamano(&manera, j as f64 / NUDOS as f64, caida));
         Some(Self {
@@ -249,7 +258,7 @@ impl Director {
             || self.parado()
             || a.caida != cuenta.caida
             || b.caida != cuenta.caida
-            || !(a.capital < b.capital)
+            || a.capital.total_cmp(&b.capital).is_ge()
         {
             return 0.0;
         }
@@ -279,6 +288,7 @@ pub fn repartir(cuenta: Cuenta, noches: f64, monedas: f64) -> (f64, f64) {
 #[cfg(test)]
 mod pruebas {
     use super::*;
+    use crate::tamano_cartera::CIERRES_AL_ANO;
 
     fn cuenta(saldo: f64, pico: f64, anterior: f64) -> Cuenta {
         Cuenta {
@@ -326,6 +336,7 @@ mod pruebas {
             let manera = Manera {
                 cierres: &cierres,
                 golpe: &golpe,
+                al_ano: CIERRES_AL_ANO,
             };
             let mut director = Director::default();
             if c != 0.5 {
@@ -352,6 +363,7 @@ mod pruebas {
         let manera = Manera {
             cierres: &cierres,
             golpe: &golpe,
+            al_ano: CIERRES_AL_ANO,
         };
         for (r, n, anterior, saldo, pico, esperado) in [
             (0.1, 0, 0.0, 100.0, 100.0, 0.3333333333333333),
@@ -460,6 +472,7 @@ mod pruebas {
         let m = Manera {
             cierres: &cierres,
             golpe: &golpe,
+            al_ano: CIERRES_AL_ANO,
         };
         let d = Director::default();
         assert_eq!(perdida(&m), 0.2);
@@ -511,7 +524,8 @@ mod pruebas {
                 d.parte(
                     &Manera {
                         cierres: &cierres,
-                        golpe: &golpe
+                        golpe: &golpe,
+                        al_ano: CIERRES_AL_ANO,
                     },
                     hoy
                 ),
@@ -523,7 +537,8 @@ mod pruebas {
                 d.parte(
                     &Manera {
                         cierres: &cierres,
-                        golpe: &golpe
+                        golpe: &golpe,
+                        al_ano: CIERRES_AL_ANO,
                     },
                     hoy
                 ),
@@ -531,7 +546,7 @@ mod pruebas {
             );
             assert_eq!(repartir(hoy, x, 1.0), (0.0, 0.0));
             assert_eq!(repartir(hoy, 1.0, x), (0.0, 0.0));
-            assert!(Escala::de_noches(50.0, &[(x, 0.0), (0.1, 0.0)], 0.05, 0.5).is_none());
+            assert!(Escala::de_noches(50.0, &[(x, 0.0), (0.1, 0.0)], 0.05, 0.5, 260).is_none());
         }
     }
 }

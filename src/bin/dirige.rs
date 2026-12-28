@@ -3,6 +3,7 @@
 use chrono::NaiveDate;
 use quantum_engine::cartera_viva::Repartidor;
 use risk_engine::director::{repartir, Cuenta, Director, Escala, Par};
+use risk_engine::tamano_cartera::CIERRES_AL_ANO;
 use risk_engine::ville_e_process::VilleEProcess;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue, Value};
@@ -11,6 +12,8 @@ use std::{env, fs, io::Write, path::Path};
 type Resultado<T> = Result<T, Box<dyn std::error::Error>>;
 type Fila<'a> = [&'a str; 7];
 const TIPOS: [&str; 2] = ["noche", "cierre"];
+/// Las que hay al año de cada una: cinco por semana, y un cierre.
+const AL_ANO: [usize; 2] = [5 * CIERRES_AL_ANO, CIERRES_AL_ANO];
 const CABECERA: &str = "día;tipo;saldo;parte;regla;de_verdad;simulado";
 
 #[derive(Deserialize)]
@@ -57,8 +60,8 @@ struct Salida<'a> {
     pone: [f64; 2],
     caduca: i64,
     quita: &'a [String],
-    reglas: Vec<&'a RawValue>,
-    cierres: Vec<&'a RawValue>,
+    reglas: [Value; 1],
+    cierres: [Value; 1],
 }
 
 fn exige(vale: bool, motivo: &str) -> Resultado<()> {
@@ -105,10 +108,10 @@ impl Regla {
         (m + u * (n - m), d + u * (e - d))
     }
 
-    fn parte(&self, mut cuenta: Cuenta) -> Resultado<f64> {
+    fn parte(&self, mut cuenta: Cuenta, al_ano: usize) -> Resultado<f64> {
         let (a, b, _) = self.vecinos(cuenta.saldo);
         let curva = |p: &Punto| {
-            Escala::de_noches(p.saldo, &p.noches, self.suerte, cuenta.caida)
+            Escala::de_noches(p.saldo, &p.noches, self.suerte, cuenta.caida, al_ano)
                 .ok_or("no se pudo calcular la curva")
         };
         cuenta.anterior = (cuenta.anterior * (cuenta.saldo / 20_000.0).max(1.0)).min(1.0);
@@ -219,7 +222,11 @@ impl Escalon {
         }
         let todas: Option<Vec<_>> = datos.into_iter().collect();
         let sim = todas.ok_or("sesión incompleta")?;
-        exige(operada.is_some() == (parte > 0.0), "exposición incoherente")?;
+        // Parada no hay dinero puesto, y lo que se apunta es de papel: sin eso no podría volver nunca.
+        exige(
+            operada.is_some() || parte == 0.0,
+            "falta lo que dio de verdad",
+        )?;
         let mut observacion = Value::Null;
         if let Some((j, real)) = operada {
             let r = &mut self.reglas[j];
@@ -236,7 +243,7 @@ impl Escalon {
                 desvio,
             });
             exige(r.director.evidencia().is_finite(), "alarma fuera de rango")?;
-            observacion = json!({"operada":r.id,"real":real,"simulado":simulado,"media":media,
+            observacion = json!({"operada":r.id,"papel":parte == 0.0,"real":real,"simulado":simulado,"media":media,
                 "desvio":desvio,"suerte":r.suerte,"confianza":r.director.confianza(),
                 "alarma":r.director.evidencia(),"parado":r.director.parado()});
         }
@@ -346,13 +353,14 @@ fn ejecutar(args: &[String]) -> Resultado<()> {
     let mut nota = format!("# Decisión del {dia}\n\nCuenta de {saldo} USD, máximo de {pico} USD. Al vencer el {vence} a medianoche en Bogotá ({caduca} ms Unix), la cartera usa la mitad.\n");
     nota.push_str("\nLa bolsa abierta usa noche y la cerrada usa cierre. Para sustituir a la titular, una rival necesita reunir 20 veces el número de suplentes.\n");
     let mut pone = [0.0; 2];
-    let mut textos = [vec![], vec![]];
+    // Sale sólo la que manda, y desde cero: la cartera mira qué escalón toca con la parte que pone, y no con la cuenta entera,
+    // y con dos en el archivo podría operar otra distinta de la que se ha medido.
+    let mut textos = [Value::Null, Value::Null];
     for (i, lista) in [&l.noche, &l.cierre].into_iter().enumerate() {
         let tipo = TIPOS[i];
         let activo = lista.partition_point(|e| e.desde <= saldo) - 1;
         for (j, e) in lista.iter().enumerate() {
             let r = &e.reglas[e.titular];
-            textos[i].push(r.texto.as_ref());
             let d = &r.director;
             let cuenta = Cuenta {
                 saldo,
@@ -360,7 +368,10 @@ fn ejecutar(args: &[String]) -> Resultado<()> {
                 caida: l.caida,
                 anterior: partes[i],
             };
-            let f = if j == activo { r.parte(cuenta)? } else { 0.0 };
+            let f = match j == activo {
+                true => r.parte(cuenta, AL_ANO[i])?,
+                false => 0.0,
+            };
             let motivo = if j != activo {
                 "Ese escalón queda en espera."
             } else if d.parado() {
@@ -374,6 +385,8 @@ fn ejecutar(args: &[String]) -> Resultado<()> {
             };
             if j == activo {
                 pone[i] = if f < 0.05 { 0.0 } else { f };
+                textos[i] = serde_json::from_str(r.texto.get())?;
+                textos[i]["desde"] = json!(0);
             }
             let (media, desvio) = r.cifras(saldo);
             let otras = (0..e.reglas.len()).filter(|&k| k != e.titular);
@@ -402,7 +415,7 @@ fn ejecutar(args: &[String]) -> Resultado<()> {
         cambios.push_str("Ninguna suplente ha desplazado a la titular.\n");
     }
     nota.push_str(&format!("\n## Cambios del historial\n\n{cambios}"));
-    let [reglas, cierres] = textos;
+    let [reglas, cierres] = textos.map(|t| [t]);
     let regla = serde_json::to_vec(&Salida {
         pone,
         caduca,
@@ -665,6 +678,42 @@ mod pruebas {
         c.rechaza("sesión incompleta");
         fs::write(&c.args[1], SESIONES.replacen(";larga;;", ";larga;0.1;", 1)).unwrap();
         c.rechaza("dos reglas operadas");
+        // Con dinero puesto hay que decir qué dio
+        let real = SESIONES.lines().nth(1).unwrap().split(';').nth(5).unwrap();
+        fs::write(&c.args[1], SESIONES.replacen(&format!(";{real};"), ";;", 1)).unwrap();
+        c.rechaza("falta lo que dio de verdad");
+    }
+
+    /// La alarma la para, y con dinero parado sólo lo de papel puede devolverla. El caso que debe fallar: no admitirlo, y que
+    /// con una sola regla no vuelva nunca. Lo vio el revisor de GitHub.
+    #[test]
+    fn parada_se_sigue_en_papel_y_vuelve() {
+        let mut e = mesa(1);
+        let (media, _) = e.reglas[0].cifras(200.0);
+        let dia = |e: &mut Escalon, parte: &str, real: f64| {
+            let (real, simulado) = (real.to_string(), media.to_string());
+            let fila = [[
+                "2026-12-20",
+                "noche",
+                "200",
+                parte,
+                "breve",
+                real.as_str(),
+                simulado.as_str(),
+            ]];
+            let v = e.cerrar(&fila, 200.0, parte.parse().unwrap()).unwrap();
+            let o = &v["observacion"];
+            (o["papel"] == true, o["parado"] == true)
+        };
+        for _ in 0..30 {
+            dia(&mut e, "0.5", -media);
+        }
+        assert!(e.reglas[0].director.parado());
+        assert_eq!(dia(&mut e, "0", -media), (true, true));
+        let vuelve = (1..200).find(|_| !dia(&mut e, "0", media).1);
+        assert!(vuelve.is_some_and(|n| n > 1), "{vuelve:?}");
+        let sin_nada = [["2026-12-21", "noche", "200", "0", "breve", "", "0.1"]];
+        assert!(e.cerrar(&sin_nada, 200.0, 0.0).unwrap()["observacion"].is_null());
     }
 
     #[test]
@@ -722,11 +771,13 @@ mod pruebas {
         ejecutar(&c.args).unwrap();
         let primera = c.leer();
         let [texto, diario, nota] = &primera;
-        assert!(texto.contains(r#"{"desde":0, "dolares":400.00, "aguanta":120}"#));
         let regla: Value = serde_json::from_str(texto).unwrap();
+        // Sólo la que manda con 690 dólares, y desde cero: con la mitad puesta la cartera ve 345 y tiene que hacer la misma
+        let suya = json!({"desde": 0, "dolares": 400.0, "aguanta": 120});
+        assert_eq!(regla["reglas"], json!([suya]));
         assert_eq!(regla["caduca"], 1798779600000_i64);
         assert_eq!(regla["quita"], json!(["AUSDT"]));
-        assert_eq!(regla["reglas"][1]["desde"], 700);
+        assert_eq!(regla["cierres"].as_array().unwrap().len(), 1);
         assert_eq!(regla["cierres"][0]["veces"], 5.0);
         // vidas.py con la promesa del ejemplo. Si se mezclan los tipos intercambia los límites.
         cerca(regla["pone"][0].as_f64().unwrap(), 0.5833333333333333);

@@ -19,11 +19,14 @@ const UN_GOLPE_CADA: usize = 348;
 /// Los cierres de verdad que pesan tanto como suponer que se cumple la mitad de lo simulado.
 const CREE: f64 = 4.0;
 
-/// Cuántos bloques hay en un año: 18 y cinco días, o 52 cierres.
+/// Los cierres de la bolsa que hay en un año.
+pub const CIERRES_AL_ANO: usize = 52;
+
+/// Cuántos bloques hay en un año: 18 y cinco días, o las sesiones que digan.
 #[derive(Clone, Copy, PartialEq)]
 enum Anio {
     Dias,
-    Cierres,
+    Sesiones(usize),
 }
 
 /// Caída desde pico y probabilidad anual en (0, 1). El margen se expresa en g.
@@ -53,6 +56,8 @@ pub fn multiplicador(
 pub struct Manera<'a> {
     pub cierres: &'a [[f64; BLOQUE]],
     pub golpe: &'a [f64; BLOQUE],
+    /// Cuántas veces al año se lleva: cada una es otra ocasión de caer. [`CIERRES_AL_ANO`], o más si se opera más a menudo.
+    pub al_ano: usize,
 }
 
 /// De varias maneras, la que más hace crecer la cuenta a la larga, y qué parte de ella usar, de 0 a 1. `cumple`, la parte de
@@ -88,7 +93,7 @@ pub fn mejor_manera(
             &bloques,
             peor,
             [caida_maxima, ALFA_FALSACION, 1.0],
-            Anio::Cierres,
+            Anio::Sesiones(m.al_ano),
         )
     };
     (maneras.iter().enumerate())
@@ -291,7 +296,7 @@ fn frecuencia_de_caida(bloques: &[[f64; BLOQUE]], g: f64, caida: f64, anio: Anio
     let umbral = -(-caida).ln_1p();
     let caben = match anio {
         Anio::Dias => 18,
-        Anio::Cierres => 52,
+        Anio::Sesiones(n) => n,
     };
     let mut estado = SEMILLA;
     let mut casos = 0_usize;
@@ -434,7 +439,9 @@ mod pruebas {
         bloques[3][0] = -0.5;
         let cae = |anio| frecuencia_de_caida(&bloques, 1.0, 0.4, anio);
         assert!((cae(Anio::Dias) - 0.168).abs() < 0.01);
-        assert!((cae(Anio::Cierres) - 0.407).abs() < 0.01);
+        assert!((cae(Anio::Sesiones(CIERRES_AL_ANO)) - 0.407).abs() < 0.01);
+        // Con cinco por semana son 260: 93 de cada cien años
+        assert!((cae(Anio::Sesiones(260)) - 0.927).abs() < 0.01);
     }
 
     /// Treinta y un cierres que ganan de media `media`, unos más y otros menos, y que bajan `baja` a mitad de camino.
@@ -462,7 +469,11 @@ mod pruebas {
     ) -> Option<(usize, f64)> {
         let golpes: Vec<_> = maneras.iter().map(|(_, quita)| golpe(*quita)).collect();
         let maneras: Vec<_> = (maneras.iter().zip(&golpes))
-            .map(|((cierres, _), golpe)| Manera { cierres, golpe })
+            .map(|((cierres, _), golpe)| Manera {
+                cierres,
+                golpe,
+                al_ano: CIERRES_AL_ANO,
+            })
             .collect();
         mejor_manera(&maneras, cumple, caida)
     }
@@ -534,6 +545,23 @@ mod pruebas {
             .collect();
         let con_muchos = elige(&[(muchos, 0.5)], 0.5, 0.3).unwrap().1;
         assert!((con_muchos / pone(0.3) - 1.0).abs() < 0.25, "{con_muchos}");
+    }
+
+    /// Lo mismo cinco veces por semana tiene cinco veces más ocasiones de caer. El caso que debe fallar: ponerle lo que a uno
+    /// por semana. Lo vio el revisor de GitHub.
+    #[test]
+    fn cuantas_mas_veces_al_ano_menos_se_pone() {
+        let (cierres, golpe) = (cierres(0.2, 0.04, 0.03), golpe(0.5));
+        let pone = |al_ano| {
+            let m = Manera {
+                cierres: &cierres,
+                golpe: &golpe,
+                al_ano,
+            };
+            mejor_manera(&[m], 0.5, 0.3).unwrap().1
+        };
+        let [una, cinco] = [CIERRES_AL_ANO, 5 * CIERRES_AL_ANO].map(pone);
+        assert!(cinco > 0.0 && cinco < 0.9 * una, "{una} {cinco}");
     }
 
     #[test]
