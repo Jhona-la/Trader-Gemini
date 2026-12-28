@@ -593,6 +593,20 @@ mod pruebas {
     }
 
     #[test]
+    fn lo_que_se_imprime_no_lleva_la_clave_ni_el_canal() {
+        let d = Destinos {
+            canal: "CANAL".into(),
+            clave: "CLAVE".into(),
+            chat: "CHAT".into(),
+            tema: "TEMA".into(),
+            ..Destinos::default()
+        };
+        let sale = format!("{d:?}");
+        let secretos = ["CANAL", "CLAVE", "CHAT", "TEMA"];
+        assert!(secretos.iter().all(|x| !sale.contains(x)), "{sale}");
+    }
+
+    #[test]
     fn llega_por_los_dos_y_solo_suena_uno() {
         let (url, pedidos) = servidor(|que, _| {
             let r = if que.contains("createForumTopic") {

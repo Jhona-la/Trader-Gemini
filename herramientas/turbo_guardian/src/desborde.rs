@@ -4,7 +4,7 @@
 use crate::crecen::Crece;
 use crate::lista::Fila;
 use crate::memoria::GB;
-use crate::policy::{Process, Role, agent_group, below_exempt, role};
+use crate::policy::{Process, Role, agent_group, below_exempt, in_use, role};
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -69,6 +69,7 @@ pub fn a_cerrar(
             || !proceso.local
             || proceso.created != c.quien.1
             || (grupo.is_some() && grupo == activo)
+            || in_use(proceso, foco, &por_pid)
             // Ni los intocables ni lo que cuelga de ellos
             || below_exempt(proceso, &por_pid)
             || !matches!(role(proceso, grupo), Role::Agent | Role::Background)
@@ -166,6 +167,38 @@ mod pruebas {
             let c = a_cerrar(8 * GB, &crecen, &procesos, Some(10), &filas, Duration::ZERO);
             assert_eq!(c.is_some(), se_cierra, "{padre}");
         }
+    }
+
+    /// El caso que debe fallar: se cierra el codex en el que se está
+    /// escribiendo, porque la ventana es de la terminal y no suya.
+    #[test]
+    fn lo_que_se_usa_desde_una_terminal_o_un_editor_no_se_cierra() {
+        let filas = [fila(12, 5_000)];
+        let elige = |delante, procesos: &[Process]| {
+            let crecen = [crece(12, 5_000)];
+            a_cerrar(8 * GB, &crecen, procesos, Some(delante), &filas, Duration::ZERO).is_some()
+        };
+        for ventana in ["windowsterminal", "code", "pwsh"] {
+            let cuelga = [
+                proceso(10, 3, ventana),
+                proceso(11, 10, "pwsh"),
+                proceso(12, 11, "codex"),
+            ];
+            assert!(!elige(10, &cuelga), "{ventana}");
+        }
+        // Abierta desde el Explorador, la consola no cuelga de la terminal que la enseña
+        let suelta = |padre| {
+            [
+                proceso(3, 0, "explorer"),
+                proceso(4, 3, "pwsh"),
+                proceso(10, 3, "windowsterminal"),
+                proceso(12, padre, "codex"),
+            ]
+        };
+        assert!(!elige(10, &suelta(4)));
+        assert!(elige(10, &suelta(3)), "tiene su propia ventana");
+        // Con el escritorio delante no se está usando ninguna
+        assert!(elige(3, &suelta(4)) && elige(3, &suelta(3)));
     }
 
     #[test]

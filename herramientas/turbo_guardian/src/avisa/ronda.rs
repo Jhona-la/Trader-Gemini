@@ -1026,6 +1026,10 @@ mod pruebas {
         for hora in 7..=9 {
             fs::create_dir(raiz.join(format!("run-testnet-{hora}-99"))).unwrap();
         }
+        // Y un nombre que no dice la hora no estorba
+        for otra in ["run-", "run-mainnet", "run-mainnet-hoy-2", "zeta"] {
+            fs::create_dir(raiz.join(otra)).unwrap();
+        }
         assert_eq!(mas_nuevo(&raiz), Some(parcial));
         fs::remove_dir_all(raiz).unwrap();
     }

@@ -157,6 +157,8 @@ const BACKGROUND: &[&str] = &[
 const VIBE: &[&str] = &["vibe", "vibe-app-server", "vibe-acp"];
 /// A estos no se les toca, ni a lo que cuelga de ellos.
 const EXEMPT: &[&str] = &["claude", "god_engine", "hermes", "turbo_guardian"];
+/// Las ventanas en las que corre una consola.
+const CONSOLES: &[&str] = &["windowsterminal", "openconsole", "conhost"];
 
 /// Desde cuánta CPU se dice que un proceso está trabajando: un cuarto de
 /// núcleo. Por debajo da igual a qué velocidad vaya.
@@ -227,6 +229,27 @@ pub(crate) fn below_exempt(process: &Process, by_pid: &ByPid) -> bool {
     let mut node = process;
     for _ in 0..by_pid.len() {
         if exempt(node) {
+            return true;
+        }
+        let Some(parent) = parent_of(node, by_pid) else {
+            break;
+        };
+        node = parent;
+    }
+    false
+}
+
+fn console(process: &Process) -> bool {
+    listed(CONSOLES, process) || es_interprete(&process.name)
+}
+
+/// Si puede ser lo que se está usando: cuelga de la ventana de delante, o esa
+/// ventana es una consola y él vive en alguna, que no se sabe cuál es. Del
+/// Explorador cuelga todo lo que se abre con un doble clic: ése no cuenta.
+pub(crate) fn in_use(process: &Process, front: &Process, by_pid: &ByPid) -> bool {
+    let mut node = process;
+    for _ in 0..by_pid.len() {
+        if node.pid == front.pid && front.name != "explorer" || console(front) && console(node) {
             return true;
         }
         let Some(parent) = parent_of(node, by_pid) else {

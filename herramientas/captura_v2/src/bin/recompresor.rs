@@ -2196,6 +2196,18 @@ mod pruebas {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Entre la comprobación y el borrado se escribe en el libro: con el recibo de libro, cambia justo ahí.
+    #[test]
+    fn si_cambia_un_recibo_despues_de_comprobar_la_cinta_se_queda() {
+        for recibo in ["recode.json", "tgll2.json"] {
+            let dir = carpeta(&format!("cambia_{recibo}"));
+            let (tgll, original) = hora_con_gemelo(&dir, "hour-0-0001");
+            assert!(retiro::retirar(&tgll, &tgll.with_extension(recibo)).is_err());
+            assert_eq!(fs::read(&tgll).unwrap(), original, "{recibo}");
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     #[test]
     fn solo_vale_la_vuelta_con_la_misma_receta() {
         let dir = carpeta("receta_cambiada");
