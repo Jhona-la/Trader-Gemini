@@ -104,6 +104,8 @@ struct Linea {
     aparte: Option<f64>,
     /// Ese precio, desde que se vio el libro.
     gana_en: Option<f64>,
+    /// Lo que sobra sale ya, cruzando.
+    prisa: bool,
 }
 
 /// Un precio que se ha movido menos que esto no merece mover la orden que espera la ganancia.
@@ -217,8 +219,16 @@ impl Mesa {
         if meta.is_finite() {
             let l = &mut self.lineas[moneda];
             (l.meta, l.empezo_ms, l.enviada_ms) = (meta, None, None);
-            (l.aparte, l.gana_en) = (None, None);
+            (l.aparte, l.gana_en, l.prisa) = (None, None, false);
         }
+    }
+
+    /// Lo que sobra para llegar a lo último que se quiso sale ya, cruzando el libro. Entrar, no: eso espera como siempre. Vale
+    /// hasta el siguiente [`Mesa::quiero`]. Devuelve en cuánto se va a quedar.
+    pub fn ya(&mut self, moneda: usize) -> f64 {
+        let l = &mut self.lineas[moneda];
+        l.prisa = true;
+        l.meta
     }
 
     /// Lo que se lleva se queda como está, y espera en el libro a venderse entero con esta ganancia desde el precio medio de
@@ -330,7 +340,10 @@ impl Mesa {
             let quiere = match lado {
                 Some(lado) if !freno => {
                     let empezo = *l.empezo_ms.get_or_insert(ahora_ms);
-                    let lleva = ahora_ms.saturating_sub(empezo) + ya_llevaba;
+                    let lleva = match l.prisa && cierra {
+                        true => VENTANA_MS,
+                        false => ahora_ms.saturating_sub(empezo) + ya_llevaba,
+                    };
                     let q = quiere(lado, lleva, ahora_ms, libro, nota);
                     if q == Quiere::Soltar {
                         l.empezo_ms = None;
@@ -1202,6 +1215,52 @@ mod tests {
             let v = m.segundo(1000, &libro(1000), &[1.0], false);
             let quita = [Mandato::Quitar { moneda: 0, id: 7 }];
             assert_eq!(v, if mandato { &quita[..] } else { &[] }, "meta {meta}");
+        }
+    }
+
+    /// El caso que debe fallar: todo cae, lo que se lleva de más espera en el libro a que se lo compren, y no se lo compran.
+    #[test]
+    fn con_prisa_lo_que_sobra_sale_cruzando_y_lo_que_entra_espera() {
+        let sale = |v: &[Mandato], cual: u64, cuanto: f64| {
+            assert!(
+                matches!(v, [Mandato::Cruzar { id, lado: Lado::Venta, cantidad, solo_reduce: true, .. }]
+                    if *id == cual && (cantidad - cuanto).abs() < 1e-9),
+                "{v:?}"
+            );
+        };
+        let mut m = una(2.0);
+        m.quiero(0, 1.5);
+        assert_eq!(m.ya(0), 1.5);
+        sale(&m.segundo(0, &libro(0), &[f64::NAN], false), 7, 0.5);
+        m.parte(0, 7, 0.5, false);
+        assert!(m.segundo(5000, &libro(5000), &[f64::NAN], false).is_empty());
+        // La que ya esperaba se retira, y lo que falta cruza
+        m.quiero(0, 1.0);
+        let v = m.segundo(10_000, &libro(10_000), &[f64::NAN], false);
+        assert!(matches!(v[..], [Mandato::Poner { id: 8, .. }]), "{v:?}");
+        m.parte(0, 8, 0.1, true);
+        m.quiero(0, 0.8);
+        m.ya(0);
+        let v = m.segundo(25_000, &libro(25_000), &[f64::NAN], false);
+        assert_eq!(v, [Mandato::Quitar { moneda: 0, id: 8 }]);
+        m.parte(0, 8, 0.1, false);
+        sale(
+            &m.segundo(26_000, &libro(26_000), &[f64::NAN], false),
+            9,
+            0.6,
+        );
+        m.parte(0, 9, 0.6, false);
+        // Lo siguiente que se quiera, con calma otra vez. Y entrar nunca tiene prisa
+        for (t, meta, prisa) in [(40_000, 0.3, false), (60_000, 2.0, true)] {
+            m.quiero(0, meta);
+            if prisa {
+                m.ya(0);
+            }
+            let v = m.segundo(t, &libro(t), &[f64::NAN], false);
+            let [Mandato::Poner { id, .. }] = v[..] else {
+                panic!("{meta}: {v:?}")
+            };
+            m.parte(0, id, 0.0, false);
         }
     }
 

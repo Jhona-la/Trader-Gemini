@@ -1508,9 +1508,8 @@ async fn la_cartera_entera_contra_el_libro_grabado() {
             lee("TG_CARTERA_BOLSA_SEMANA_REGLA_SHA256"),
         );
         let manda = manda.unwrap();
-        let en_uno = std::env::var("TG_CARTERA_BOLSA_EN_UNO")
-            .ok()
-            .map(|x| x.parse().unwrap());
+        let numero = |k: &str| std::env::var(k).ok().map(|x| x.parse().unwrap());
+        let en_uno = numero("TG_CARTERA_BOLSA_EN_UNO");
         Receta::Bolsa(cerrada::Ajustes {
             veces: del_entorno("TG_CARTERA_TAMANO", 1.0),
             sabe: sabe.clone(),
@@ -1525,6 +1524,8 @@ async fn la_cartera_entera_contra_el_libro_grabado() {
             )
             .unwrap(),
             pierde: del_entorno("TG_CARTERA_BOLSA_PIERDE", 0.09),
+            suelta: numero("TG_CARTERA_BOLSA_SUELTA"),
+            aversion: numero("TG_CARTERA_BOLSA_AVERSION"),
             dolares: std::env::var("TG_CARTERA_BOLSA_SEMANA_DOLARES")
                 .ok()
                 .map(|x| x.parse().unwrap()),

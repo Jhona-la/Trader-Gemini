@@ -164,6 +164,12 @@ pub struct Configuracion<'a> {
     pub cada_precio: bool,
     /// La parte de la cuenta que se puede llevar ese salto, de 0,01 a 0,2. Si no se dice, 0,09.
     pub pierde_bolsa: Option<f64>,
+    /// Con la bolsa cerrada, la parte de la cuenta que se puede llevar en una hora que todo se mueva a la vez, de 0,02 a 0,2.
+    /// Lo que se lleva de más a un lado se suelta cruzando el libro antes de que quite tanto. Hace falta `en_uno`.
+    pub suelta_bolsa: Option<f64>,
+    /// Con la bolsa cerrada, cuánto llevar de cada contrato sale de mirarlos todos a la vez, y la palanca, de sumarlos. Es lo
+    /// que pesa el riesgo contra la ganancia, de 5 a 1000. Hacen falta `en_uno`, `suelta_bolsa` y lo aprendido.
+    pub aversion_bolsa: Option<f64>,
     /// Entre semana, lo más que se pone en un contrato de bolsa, en dólares, de 10 en adelante. Hace falta `en_uno`.
     pub dolares_semana: Option<f64>,
     /// Entre semana, las órdenes de los contratos de bolsa se ponen un escalón por delante del mejor precio si hay sitio.
@@ -213,6 +219,8 @@ impl Default for Configuracion<'_> {
             en_uno: None,
             cada_precio: false,
             pierde_bolsa: None,
+            suelta_bolsa: None,
+            aversion_bolsa: None,
             dolares_semana: None,
             delante_bolsa: false,
             contratos_bolsa: None,
@@ -261,6 +269,20 @@ impl Configuracion<'_> {
         if (self.pierde_bolsa).is_some_and(|x| self.en_uno.is_none() || !(0.01..=0.2).contains(&x))
         {
             return Err("un salto se puede llevar de 0,01 a 0,2 de la cuenta, y sólo si cada contrato lleva lo suyo".into());
+        }
+        if (self.suelta_bolsa).is_some_and(|x| self.en_uno.is_none() || !(0.02..=0.2).contains(&x))
+        {
+            return Err("si todo se mueve a la vez se suelta con 0,02 a 0,2 de la cuenta, y sólo si cada contrato lleva lo suyo".into());
+        }
+        if let Some(x) = self.aversion_bolsa {
+            if !(5.0..=1000.0).contains(&x) {
+                return Err("la aversión de la bolsa va de 5 a 1000".into());
+            }
+            if self.suelta_bolsa.is_none() || self.aprendido.is_none() {
+                return Err(
+                    "mirar todos los contratos a la vez necesita soltar lo que sobra y lo aprendido".into(),
+                );
+            }
         }
         if (self.dolares_semana)
             .is_some_and(|x| self.en_uno.is_none() || !x.is_finite() || x < 10.0)
@@ -346,6 +368,8 @@ fn ajustes(config: &Configuracion<'_>) -> Resultado<cerrada::Ajustes> {
         cada_semana: ritmo(config.cada_semana)?,
         en_uno: config.en_uno,
         pierde: config.pierde_bolsa.unwrap_or(QUITA),
+        suelta: config.suelta_bolsa,
+        aversion: config.aversion_bolsa,
         dolares: config.dolares_semana,
         delante: config.delante_bolsa,
         contratos: config.contratos_bolsa,
@@ -957,6 +981,8 @@ struct Objetivo {
     saltos: Mapa<f64>,
     /// A qué distancia del precio medio se vende con ganancia lo que se lleva de cada uno.
     gana: Mapa<f64>,
+    /// Los que bajan hasta su peso ya, cruzando el libro.
+    ya: BTreeSet<String>,
     /// Las órdenes se ponen un escalón por delante del mejor precio, si hay sitio.
     delante: bool,
     /// La corrida se acaba: no se quiere nada, y lo que hay sale esperando en el libro.
@@ -992,7 +1018,7 @@ impl Objetivo {
     ) {
         let Some(v) = &mut self.vivo else { return };
         match v.pesos_de_ahora(mirada, ahora, cuenta, reglas, memoria) {
-            Ok(q) => (self.pesos, self.gana, v.mirado) = (q.pesos, q.gana, ahora),
+            Ok(q) => (self.pesos, self.gana, self.ya, v.mirado) = (q.pesos, q.gana, q.ya, ahora),
             Err(e) => eprintln!("BOLSA {e}"),
         }
     }
@@ -1903,6 +1929,22 @@ impl Ronda {
             if let Some(aparte) = gana.get(s) {
                 self.mesa.gana(i, *aparte);
             }
+        }
+    }
+
+    /// Lo que sobra de éstos sale ahora, sin esperar en el libro. Va después de [`Ronda::mueve`].
+    fn suelta_ya(&mut self, ya: &BTreeSet<String>) {
+        for (i, s) in self
+            .nombres
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| ya.contains(*s))
+        {
+            println!(
+                "BOLSA SALE YA {s}: de {} a {}",
+                self.mesa.posicion(i),
+                self.mesa.ya(i)
+            );
         }
     }
 
@@ -4129,6 +4171,7 @@ impl Motor {
                                 let abre = o.abre(ahora);
                                 r.mueve_con(&o.pesos, capital * self.tamano, abre, o.vivo.as_ref());
                                 r.espera_ganar(&o.gana);
+                                r.suelta_ya(&o.ya);
                             }
                             self.ronda = Some(r);
                         }
@@ -4567,6 +4610,14 @@ pub async fn ejecutar(
             "BOLSA EN UNO {x} PIERDE {}: cada contrato, lo suyo",
             ajustes.pierde
         );
+    }
+    if let Some(x) = ajustes.suelta {
+        println!(
+            "BOLSA SUELTA {x}: si todo se mueve a la vez, lo que sobra a un lado sale cruzando"
+        );
+    }
+    if let Some(x) = ajustes.aversion {
+        println!("BOLSA AVERSION {x}: todos a la vez, y la palanca sale sola");
     }
     if !ajustes.quita.is_empty() {
         println!("BOLSA SIN {:?}", ajustes.quita);
@@ -5346,6 +5397,7 @@ async fn vigilar<B: Bolsa>(
                 }
                 r.mueve_con(&o.pesos, capital * motor.tamano, abre, o.vivo.as_ref());
                 r.espera_ganar(&o.gana);
+                r.suelta_ya(&o.ya);
                 metas = va;
             }
         }
@@ -6894,6 +6946,40 @@ mod pruebas {
             let a = ajustes(&c).unwrap();
             assert_eq!(a.en_uno.is_some(), en_uno.is_some());
             assert_eq!(a.pierde, pierde_bolsa.unwrap_or(0.09));
+        }
+        // Soltar lo que sobra, sólo si cada uno lleva lo suyo. Mirarlos todos a la vez, además, con eso y con lo aprendido
+        let sabe = cerrada::pruebas::nada_vuelve();
+        for (en_uno, suelta_bolsa, aversion_bolsa, sabe, vale) in [
+            (Some(1.12), Some(0.05), None, None, true),
+            (Some(1.12), Some(0.05), Some(12.0), Some(&sabe), true),
+            (Some(1.12), Some(0.05), Some(12.0), None, false),
+            (Some(1.12), None, Some(12.0), Some(&sabe), false),
+            (None, Some(0.05), None, None, false),
+            (Some(1.12), Some(0.019), None, None, false),
+            (Some(1.12), Some(0.21), None, None, false),
+            (Some(1.12), Some(f64::NAN), None, None, false),
+            (Some(1.12), Some(0.05), Some(4.9), Some(&sabe), false),
+            (Some(1.12), Some(0.05), Some(1001.0), Some(&sabe), false),
+            (Some(1.12), Some(0.05), Some(f64::NAN), Some(&sabe), false),
+        ] {
+            let c = Configuracion {
+                en_uno,
+                suelta_bolsa,
+                aversion_bolsa,
+                aprendido: sabe,
+                ..Default::default()
+            };
+            assert_eq!(
+                c.comprobar().is_ok(),
+                vale,
+                "{en_uno:?} {suelta_bolsa:?} {aversion_bolsa:?}"
+            );
+            let a = ajustes(&c).unwrap();
+            let llegan = [a.suelta, a.aversion].map(|x| x.map(f64::to_bits));
+            assert_eq!(
+                llegan,
+                [suelta_bolsa, aversion_bolsa].map(|x| x.map(f64::to_bits))
+            );
         }
         for (en_uno, dolares_semana, vale) in [
             (Some(1.12), Some(10.0), true),

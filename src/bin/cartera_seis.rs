@@ -29,6 +29,10 @@
 //! TG_CARTERA_BOLSA_CADA_PRECIO=1 despierta el reparto entre decisiones, sólo con EN_UNO y la bolsa abierta.
 //! TG_CARTERA_BOLSA_PIERDE, de 0.01 a 0.2, la parte de la cuenta que se puede llevar ese salto: 0.09 si no se dice
 //! (PREREGISTRO_HASTA_DONDE_ARRIESGAR_ENTRE_SEMANA.md).
+//! TG_CARTERA_BOLSA_SUELTA, de 0.02 a 0.2: con la bolsa cerrada, la parte de la cuenta que se puede llevar en una hora que todo se
+//! mueva a la vez. Cuanto más se mueve el conjunto, menos se deja inclinar la cartera, y lo que sobra se suelta cruzando.
+//! TG_CARTERA_BOLSA_AVERSION, de 5 a 1000, con SUELTA, EN_UNO y APRENDIDO: cuánto llevar de cada contrato sale de mirarlos todos a
+//! la vez, y la palanca, de sumarlos. Cuanto más alta, menos se mueve la cuenta (PALANCA_QUE_SALE_SOLA_20261228.md).
 //! TG_CARTERA_BOLSA_SEMANA_DOLARES, de 10 en adelante: con la bolsa abierta, lo más que se pone en un contrato, en dólares. Lo
 //! que se gana entre semana está en contratos pequeños, y con órdenes grandes se pierde (PREREGISTRO_CUANTO_DINERO_CABE.md).
 //! TG_CARTERA_BOLSA_DELANTE=1: entre semana, las órdenes de bolsa se ponen un escalón por delante del mejor precio si hay sitio
@@ -208,6 +212,8 @@ fn arrancar() -> Result<(), String> {
         familias: familias.as_ref(),
         cada_precio: std::env::var("TG_CARTERA_BOLSA_CADA_PRECIO").as_deref() == Ok("1"),
         pierde_bolsa: numero("TG_CARTERA_BOLSA_PIERDE")?,
+        suelta_bolsa: numero("TG_CARTERA_BOLSA_SUELTA")?,
+        aversion_bolsa: numero("TG_CARTERA_BOLSA_AVERSION")?,
         dolares_semana: numero("TG_CARTERA_BOLSA_SEMANA_DOLARES")?,
         delante_bolsa: std::env::var("TG_CARTERA_BOLSA_DELANTE").as_deref() == Ok("1"),
         contratos_bolsa: numero("TG_CARTERA_BOLSA_CONTRATOS")?,
