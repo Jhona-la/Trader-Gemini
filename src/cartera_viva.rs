@@ -2479,7 +2479,7 @@ enum Respuesta {
 const CRUZARIA: i64 = -5022;
 /// Con estos códigos la orden pudo entrar: fallo interno, desconexión, respuesta inesperada, tiempo
 /// agotado e identificador repetido.
-const DUDOSOS: [i64; 5] = [-1000, -1001, -1006, -1007, -4116];
+const DUDOSOS: [i64; 6] = [-1003, -1000, -1001, -1006, -1007, -4116];
 /// Lo que descansa una moneda tras un rechazo, para no repetirlo cada cinco segundos. Si le rechazan
 /// también la siguiente, el doble, y así hasta media hora: Testnet no admite más XPL y se le pedía cada minuto.
 const CASTIGO_MS: u64 = 60_000;
@@ -2716,6 +2716,7 @@ struct Gobernador {
     /// Los de Binance, que cuentan lo que gasta todo el PC.
     topes: [usize; 3],
     pagos: VentanaUso,
+    revision_pendiente: bool,
     pausa_hasta: u64,
     archivo: Option<PathBuf>,
 }
@@ -2803,6 +2804,7 @@ impl Gobernador {
                 ventana_ms: 300_000,
                 origen: OrigenLimite::RespaldoLg12,
             }),
+            revision_pendiente: false,
             pausa_hasta: 0,
             archivo: None,
         }
@@ -2826,6 +2828,7 @@ impl Gobernador {
             }
         };
         self.pausa_hasta = ahora.saturating_add(resta).max(self.pausa_hasta);
+        self.revision_pendiente |= resta > 0;
         self.archivo = Some(ruta);
     }
 
@@ -2892,6 +2895,28 @@ impl Gobernador {
         Some(r)
     }
 
+    fn frenar(&mut self, ahora: u64, espera: u64) {
+        self.pausa_hasta = self.pausa_hasta.max(ahora.saturating_add(espera));
+        self.revision_pendiente = true;
+    }
+
+    fn exceso(cuerpo: &str, utc: u64, respaldo: u64) -> Option<u64> {
+        let v: Value = serde_json::from_str(cuerpo).ok()?;
+        if v["code"].as_i64() != Some(-1003) {
+            return None;
+        }
+        let fin = v["msg"]
+            .as_str()
+            .and_then(|s| s.split_once("banned until "))
+            .and_then(|(_, s)| {
+                s.split(|c: char| !c.is_ascii_digit())
+                    .next()?
+                    .parse::<u64>()
+                    .ok()
+            });
+        Some(respaldo.max(fin.unwrap_or(0).saturating_sub(utc)))
+    }
+
     fn cabeceras(
         &mut self,
         estado: u16,
@@ -2899,16 +2924,18 @@ impl Gobernador {
         ruta: &str,
         ahora: u64,
     ) -> Desenlace {
-        if classify_rate_limit_or_ban(estado, h).is_some() {
+        if estado == 503 || classify_rate_limit_or_ban(estado, h).is_some() {
             let espera = h
                 .get("Retry-After")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.parse::<u64>().ok())
                 .filter(|n| *n > 0)
-                .unwrap_or(if estado == 418 { 1_800 } else { 60 });
-            self.pausa_hasta = self
-                .pausa_hasta
-                .max(ahora.saturating_add(espera.saturating_mul(1000)));
+                .unwrap_or(match estado {
+                    418 => 1_800,
+                    503 => 1,
+                    _ => 60,
+                });
+            self.frenar(ahora, espera.saturating_mul(1000));
             return Desenlace::LimiteExchange;
         }
         let leer = |clave: &str| h.get(clave)?.to_str().ok()?.parse::<usize>().ok();
@@ -3087,6 +3114,12 @@ impl Testnet {
     fn reservar_conjunto(&self, p: &Peticion, ahora: u64) -> Resultado<Option<Reserva>> {
         let mut mesa = self.presupuesto(TESTNET)?;
         let mut senal = self.presupuesto(MERCADO)?;
+        if p.ruta == ORDEN
+            && p.prioridad == CallPriority::Alta
+            && (mesa.revision_pendiente || senal.revision_pendiente)
+        {
+            return Ok(None);
+        }
         let peso = mesa.puerta.uso_local(ahora)[0] + senal.puerta.uso_local(ahora)[0];
         let tope = if p.prioridad == CallPriority::Critica {
             PESO
@@ -3217,7 +3250,31 @@ impl Testnet {
         }
         let r = respuesta.map_err(|_| format!("sin respuesta de {}", p.ruta))?;
         let estado = r.status().as_u16();
+        let espera = r
+            .headers()
+            .get("Retry-After")
+            .and_then(|h| h.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|s| *s > 0);
         let cuerpo = r.text().await.map_err(|_| "cuerpo de respuesta perdido")?;
+        if cuerpo.contains("-1003") {
+            let utc = Gobernador::pared()?;
+            let respaldo = if matches!(estado, 418 | 429 | 503) {
+                0
+            } else {
+                espera.unwrap_or(60).saturating_mul(1000)
+            };
+            if let Some(ms) = Gobernador::exceso(&cuerpo, utc, respaldo) {
+                let mut g = self.presupuesto(p.origen())?;
+                let t = self.transcurrido();
+                // Con cabeceras de veto ya se registró el plazo. El cuerpo puede ampliarlo.
+                if ms > 0 {
+                    g.frenar(t, ms);
+                    g.guardar_pausa(t, utc)?;
+                }
+                return Err("límite de Binance -1003".into());
+            }
+        }
         let _ = RED.try_with(|r| *r.borrow_mut()[3].get_or_insert_with(Instant::now));
         Ok(Some((estado, cuerpo)))
     }
@@ -3707,6 +3764,12 @@ impl Bolsa for Testnet {
     async fn cuenta(&self, contrastar: bool) -> Resultado<Cuenta> {
         let canal = self.canal().filter(|c| !c.solo_senal);
         let privada = || canal.map(|c| oido::abre(&c.privada));
+        // Una lectura empezada antes de que acabe la espera no la levanta
+        let revisiones = [TESTNET, MERCADO].map(|origen| {
+            let g = oido::abre(&self.gobernador[usize::from(origen == MERCADO)]);
+            (g.revision_pendiente && self.transcurrido() >= g.pausa_hasta).then_some(g.pausa_hasta)
+        });
+        let contrastar = contrastar || revisiones.iter().any(Option::is_some);
         if let Some(mut c) = privada().and_then(|mut p| p.cuenta(contrastar, self.ahora())) {
             c.patrimonio -= self.sobra;
             return Ok(c);
@@ -3774,6 +3837,14 @@ impl Bolsa for Testnet {
         cuenta.palancas = anteriores.clone();
         if let Some(mut p) = privada() {
             p.comparar(&cuenta, &texto, en_usdc.solo_usdt())?;
+        }
+        for (i, vencimiento) in revisiones.into_iter().enumerate() {
+            if let Some(fin) = vencimiento {
+                let mut g = oido::abre(&self.gobernador[i]);
+                if g.pausa_hasta == fin {
+                    g.revision_pendiente = false;
+                }
+            }
         }
         cuenta.patrimonio -= self.sobra;
         Ok(cuenta)
@@ -5017,7 +5088,7 @@ impl Motor {
                     && (v.quitar || v.paso == Paso::Preguntar || v.cambio.is_some())
             })
             .collect();
-        cola.sort_by_key(|(_, v)| v.turno);
+        cola.sort_by_key(|(_, v)| (!(v.quitar && v.paso == Paso::Esperar), v.turno));
         for (&id, v) in cola.into_iter().take(maximo) {
             let s = &self.registro.pendientes[&id];
             // Si Mesa pide GET y DELETE juntos, sólo se quita tras confirmar que sigue viva.
@@ -5404,13 +5475,18 @@ impl Motor {
             }
         }
         let parada = libros.is_empty() || self.revisar_abiertas() || self.contrastar_cuenta;
-        let mut salida = self.gestionar(ahora, libros, parada, None)?;
+        // Reservar primero los huecos de las posiciones libres de órdenes pendientes.
+        let mut salida = Vec::new();
         if self.registro.diario.liquidando {
             if let Some(c) = cuenta {
                 self.liquidar(ahora, c, reglas, &mut salida)?;
             }
         }
-        Ok(salida)
+        if salida.is_empty() {
+            self.gestionar(ahora, libros, parada, None)
+        } else {
+            Ok(salida)
+        }
     }
 }
 
@@ -7641,6 +7717,51 @@ mod pruebas {
     }
 
     #[test]
+    fn cuarenta_cierres_antes_de_las_consultas() {
+        let mut m = motor();
+        m.registro.diario.dia = Some(dia_utc(T));
+        m.registro.diario.frenada = true;
+        m.registro.diario.liquidando = true;
+        let mut c = cuenta(0., INICIO);
+        let mut reglas = contratos();
+        for i in 0..40 {
+            let s = format!("X{i:02}USDT");
+            c.posiciones.insert(s.clone(), 0.5);
+            reglas.insert(s, reglas_prueba());
+        }
+        for id in 100..116 {
+            m.registro.pendientes.insert(id, format!("Y{id}USDT"));
+            m.seguimiento.insert(id, Seguimiento::nuevo(T, false, None));
+        }
+        let mut vistos = BTreeSet::new();
+        for n in [0, 16, 16, 8] {
+            let pedidos = m
+                .decidir(Foto {
+                    ahora: T + 5000,
+                    cuenta: Some(&c),
+                    objetivo: None,
+                    reglas: &reglas,
+                    libros: &libro(T + 5000),
+                    referencia: Some((dia_utc(T), INICIO)),
+                    confiable: true,
+                })
+                .unwrap();
+            assert_eq!(pedidos.len(), n);
+            for p in pedidos.iter().take(n) {
+                assert_eq!(p.metodo, Metodo::Post);
+                assert!(p.no_abre() && vistos.insert(p.simbolo.clone()));
+                c.posiciones.remove(&p.simbolo);
+                m.olvidar(p.id);
+            }
+            if n == 0 {
+                assert!(pedidos.is_empty());
+                m.preguntar_todo(5000);
+            }
+        }
+        assert_eq!(vistos.len(), 40);
+    }
+
+    #[test]
     fn sin_sitio_para_enviar_el_cambio_conserva_la_orden_y_su_cupo() {
         let mut m = motor();
         let alta = primero(&mut m);
@@ -9420,6 +9541,38 @@ mod pruebas {
     }
 
     #[test]
+    fn al_volver_solo_reducir_hasta_contrastar() {
+        for estado in [429, 418, 503, 400] {
+            let b = Testnet::nueva("simulada", "simulado").unwrap();
+            let mut h = reqwest::header::HeaderMap::new();
+            h.insert("retry-after", "7".parse().unwrap());
+            let mut g = b.presupuesto(TESTNET).unwrap();
+            if estado == 400 {
+                let cuerpo = r#"{"code":-1003,"msg":"IP banned until 8000."}"#;
+                let ms = Gobernador::exceso(cuerpo, 1000, 0).unwrap();
+                g.frenar(100, ms);
+                assert!(interpretar(&primero(&mut motor()), estado, cuerpo).is_err());
+            } else {
+                let _ = g.cabeceras(estado, &h, ORDEN, 100);
+            }
+            drop(g);
+            let alta =
+                Peticion::privada(Metodo::Post, ORDEN, primero(&mut motor()).consulta).unwrap();
+            let cierre = Peticion::privada(
+                Metodo::Post,
+                ORDEN,
+                Pedido::cierre(S, 0.25, 18, Some(reglas_prueba()))
+                    .unwrap()
+                    .consulta,
+            )
+            .unwrap();
+            assert!(b.reservar_conjunto(&cierre, 7099).unwrap().is_none());
+            assert!(b.reservar_conjunto(&alta, 7100).unwrap().is_none());
+            assert!(b.reservar_conjunto(&cierre, 7100).unwrap().is_some());
+        }
+    }
+
+    #[test]
     fn el_veto_alcanza_al_cierre_y_no_se_acorta_con_otra_respuesta() {
         for (estado, valor, segundos) in [
             (418, None, 1_800_u64),
@@ -9971,6 +10124,22 @@ mod pruebas {
             let p = &primera[0];
             assert!(p.no_abre() && p.simbolo == S);
             m.respuesta(p, interpretar(p, estado, r#"{"code":-2019}"#), 100);
+            // El único hueco va primero a las doce posiciones sin orden.
+            for ms in 1..=12 {
+                let v = decidir(&mut m, T + ms * 500, &c);
+                assert_eq!(v.len(), 1);
+                let otra = &v[0];
+                assert!(otra.metodo == Metodo::Post && otra.no_abre() && otra.simbolo != S);
+                assert!(c.posiciones.remove(&otra.simbolo).is_some());
+                m.respuesta(
+                    otra,
+                    Ok(Respuesta::Parte {
+                        llenado: 0.25,
+                        sigue: false,
+                    }),
+                    ms * 500,
+                );
+            }
             // Las otras 15 siguen en vuelo. El gobernador se prueba aparte.
             for ms in [10_099, 10_100] {
                 let v = decidir(&mut m, T + ms, &c);
