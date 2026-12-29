@@ -183,6 +183,23 @@ fn quien_recibe_un_relevo_empieza_con_lo_suyo_y_no_repite_el_cambio() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn el_segundo_sondeo_vuelve_a_pedir_la_hora() {
+    let c = Cambios::nuevo(ruta());
+    let (avisa, mut veces) = tokio::sync::mpsc::unbounded_channel();
+    let _tarea = c
+        .iniciar(&base(), &motor().registro, None, move || {
+            let _ = avisa.send(());
+            T
+        })
+        .unwrap();
+    assert_eq!(veces.try_recv(), Ok(()));
+    tokio::task::yield_now().await;
+    tokio::time::advance(std::time::Duration::from_secs(5)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(veces.try_recv(), Ok(()));
+}
+
+#[tokio::test(start_paused = true)]
 async fn el_sondeo_usa_la_hora_de_la_cartera() {
     let c = Cambios::nuevo(ruta());
     escribir(1, T, json!({"TG_CARTERA_HASTA":(T+60_000).to_string()}));

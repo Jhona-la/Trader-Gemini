@@ -88,22 +88,22 @@ impl Comun {
         }
     }
 
-    pub(super) fn confirmadas_antes(&self) -> BTreeSet<String> {
+    pub(super) fn confirmadas_antes(&self) -> BTreeSet<(String, u64)> {
         self.coberturas
             .values()
             .flat_map(|v| v.iter())
             .filter(|(_, dato)| dato.1 > 0)
-            .map(|(id, _)| id.clone())
+            .map(|(id, dato)| (id.clone(), dato.1))
             .collect()
     }
 
-    pub(super) fn contrastar_previas(&mut self, lista: &[Value], ids: &BTreeSet<String>) {
+    pub(super) fn contrastar_previas(&mut self, lista: &[Value], ids: &BTreeSet<(String, u64)>) {
         if self.oscuras.is_none() {
             return;
         }
         for (s, v) in &self.coberturas {
-            for id in v.keys() {
-                if ids.contains(id)
+            for (id, dato) in v {
+                if ids.contains(&(id.clone(), dato.1))
                     && !lista.iter().any(|f| {
                         f["algoStatus"] == "NEW"
                             && leer(f).is_some_and(|(k, i, _)| k == s.as_str() && i == id.as_str())
@@ -670,6 +670,21 @@ async fn enviar<B: Bolsa>(b: Arc<B>, s: String, (m, id, q): Orden) -> Acuse {
     p.prioridad = CallPriority::Alta;
     let v = b.auxiliar(&s, p).await.unwrap_or_default();
     (s, id, m, v)
+}
+
+#[test]
+fn lista_anterior_a_la_reconfirmacion_del_mismo_id() {
+    let mut c = Comun::default();
+    c.oscuras = Some(2.);
+    c.coberturas
+        .insert("A".into(), Mapa::from([("id".into(), (95., 10))]));
+    let antes = c.confirmadas_antes();
+    c.coberturas.get_mut("A").unwrap().get_mut("id").unwrap().1 = 61_010;
+    c.contrastar_previas(&[], &antes);
+    assert!(c.cubierta("A", 1., 61_011));
+    let despues = c.confirmadas_antes();
+    c.contrastar_previas(&[], &despues);
+    assert!(!c.cubierta("A", 1., 61_012));
 }
 
 #[test]

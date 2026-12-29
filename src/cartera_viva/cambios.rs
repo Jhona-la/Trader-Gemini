@@ -82,6 +82,8 @@ pub(super) struct Lector {
     base: Configuracion<'static>,
     inicial: Mapa<String>,
     piso: u64,
+    /// Cuándo se rechazó el archivo que hay sólo por la hora: si el reloj vuelve atrás, se mira otra vez.
+    rechazo_desde: Option<u64>,
     visto: Option<Resultado<Vec<u8>>>,
 }
 
@@ -125,6 +127,7 @@ impl Cambios {
             base,
             inicial,
             piso: ultimo.as_ref().map_or(0, |h| h.numero),
+            rechazo_desde: None,
             visto: None,
         };
         let mut cola = oido::abre(&self.cola);
@@ -226,9 +229,11 @@ impl Lector {
             }
             r => r.map_err(|e| e.to_string()),
         };
-        if self.visto.as_ref() == Some(&lectura) {
+        let atras = self.rechazo_desde.is_some_and(|h| t < h);
+        if self.visto.as_ref() == Some(&lectura) && !atras {
             return Ok(());
         }
+        self.rechazo_desde = None;
         let bytes = self.visto.insert(lectura).as_ref().map_err(Clone::clone)?;
         let orden: Orden =
             serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
@@ -276,9 +281,8 @@ impl Lector {
         let mut p = self.cargar(Arc::new(Hecho { numero, entorno }), desde)?;
         p.solo_hora = solo_hora.then(|| vigente.as_ref().map_or(0, |v| v.hecho.numero));
         if let Err(error) = plazo(anterior, p.hasta, t.max(desde)) {
-            // Sólo volver a leer si el rechazo depende de la muestra del reloj.
             if plazo(anterior, p.hasta, desde).is_ok() {
-                self.visto = None;
+                self.rechazo_desde = Some(t);
             }
             return Err(error);
         }

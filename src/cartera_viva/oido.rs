@@ -212,8 +212,10 @@ impl Oido {
         if cambia && self.vale() {
             let mut cambios = abre(&self.cambios);
             if let Some(tx) = cambios.as_ref() {
-                let [p, i, c, v] =
-                    [PRECIO, INDICE, COMPRA, VENTA].map(|k| ficha.lee(k).unwrap_or(f64::NAN));
+                let [p, i, c, v] = [PRECIO, INDICE, COMPRA, VENTA].map(|k| {
+                    let x = ficha.lee(k).filter(|_| k != INDICE || self.al_dia(ficha));
+                    x.unwrap_or(f64::NAN)
+                });
                 // Si no da tiempo a mirarlos no se deja de escuchar: se corta la serie, y se rehace con la foto entera.
                 if tx.try_send((llego, s.clone(), p, i, (c, v))).is_err() {
                     *cambios = None;
@@ -248,6 +250,12 @@ impl Oido {
 
     fn vale(&self) -> bool {
         self.completo.load(Relaxed) && self.hablan_las_dos()
+    }
+
+    /// ¿Es de hace dos segundos como mucho el índice de ese contrato?
+    fn al_dia(&self, f: &Ficha) -> bool {
+        let t = f.1[INDICE].load(Relaxed);
+        t != 0 && self.hora().saturating_sub(t) <= 2_000
     }
 
     fn mirada(&self) -> Option<Mirada> {
@@ -431,10 +439,8 @@ impl Canal {
         let mut salida = abre(&o.cambios);
         let mut m = o.mirada()?;
         // El índice llega cada segundo: con más de dos no vale tampoco aquí.
-        let ahora = o.hora();
-        let nuevo = |t: u64| t != 0 && ahora.saturating_sub(t) <= 2_000;
         m.indices
-            .retain(|s, _| (o.fichas.get(s)).is_some_and(|f| nuevo(f.1[INDICE].load(Relaxed))));
+            .retain(|s, _| (o.fichas.get(s)).is_some_and(|f| o.al_dia(f)));
         if let Some(rx) = anterior.filter(|rx| !rx.is_closed()) {
             return Some((m, rx));
         }
@@ -1102,10 +1108,13 @@ mod pruebas {
     async fn quien_sigue_los_precios_tampoco_usa_un_indice_viejo() {
         let c = Canal::falso(&mirada(7., 8., (9., 10.)));
         tokio::time::advance(Duration::from_millis(2_000)).await;
-        assert_eq!(c.sigue_precios(None).unwrap().0.indices[T], 8.);
+        let (m, mut cola) = c.sigue_precios(None).unwrap();
+        assert_eq!(m.indices[T], 8.);
         tokio::time::advance(Duration::from_millis(1)).await;
+        c.inyecta(json!({"e":"aggTrade","s":T,"a":10,"p":"9"}));
+        assert!(cola.try_recv().unwrap().3.is_nan());
         let (m, _) = c.sigue_precios(None).unwrap();
-        assert!(m.indices.is_empty() && m.precios[T] == 7.);
+        assert!(m.indices.is_empty() && m.precios[T] == 9.);
     }
 
     #[tokio::test(start_paused = true)]

@@ -2636,6 +2636,22 @@ async fn unidad_tras_dos_procesos() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn la_lista_real_contradice_una_confirmacion_previa() {
+    let b = plaza();
+    {
+        let mut comun = oido::abre(&b.estado_api);
+        comun.oscuras = Some(2.);
+        comun
+            .coberturas
+            .insert(S.into(), Mapa::from([("id".into(), (95., 10))]));
+        assert!(comun.cubierta(S, 1., 11));
+    }
+    responder(&b, CONDICIONALES, Ok("[]".into()));
+    b.privada(CONDICIONALES).await.unwrap();
+    assert!(!oido::abre(&b.estado_api).cubierta(S, 1., 12));
+}
+
+#[tokio::test(start_paused = true)]
 async fn cero_usdt_por_canal_impide_abrir_con_usdc() {
     let b = plaza_con_catalogo(json!({"symbols":[{"symbol":"ETHUSDT"},{"symbol":"ETHUSDC"}]}));
     let mut foto: Value = serde_json::from_str(&red("0.3", "1").unwrap()).unwrap();
