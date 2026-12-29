@@ -412,6 +412,8 @@ struct Cuenta {
     solo_cierre: bool,
     posiciones: Mapa<f64>,
     marcas: Mapa<f64>,
+    // Contrato de plaza y lado, antes de repartir la cuenta entre motores.
+    riesgo_diario: BTreeMap<(String, String), (f64, f64)>,
     tramos: Arc<Tablas>,
     palancas: Mapa<u8>,
     techos: Mapa<f64>,
@@ -1360,6 +1362,35 @@ fn queda(tamano: f64) -> f64 {
     1.0 - (0.05 * tamano).min(0.10)
 }
 
+impl Cuenta {
+    fn actualizar_riesgo(
+        &mut self,
+        s: &str,
+        lado: &Value,
+        cantidad: &Value,
+        entrada: &Value,
+        pnl: &Value,
+        nominal: &Value,
+    ) {
+        let Some(lado) = lado.as_str() else { return };
+        let clave = (s.to_owned(), lado.to_owned());
+        self.riesgo_diario.remove(&clave);
+        let Ok(q) = numero(cantidad) else { return };
+        if q == 0. {
+            return;
+        }
+        let base = numero(entrada)
+            .ok()
+            .zip(numero(pnl).ok())
+            .filter(|(e, _)| *e > 0.)
+            .map(|(e, p)| e + p / q)
+            .or_else(|| numero(nominal).ok().map(|n| (n / q).abs()));
+        if let Some(p) = base.filter(|p| p.is_finite() && *p > 0.) {
+            self.riesgo_diario.insert(clave, (q, p));
+        }
+    }
+}
+
 // Esta rama de join3 no espera ni libros ni señales. Soltar el estado antes de la red.
 async fn cuenta_con_marcas(
     b: &impl Bolsa,
@@ -1372,6 +1403,9 @@ async fn cuenta_con_marcas(
         let c = foto.as_ref().ok()?;
         let ahora = b.ahora();
         let comun = oido::abre(estado);
+        if !c.riesgo_diario.is_empty() {
+            return comun.contraste_diario(c, ahora, limite);
+        }
         comun.alerta_diaria(c, ahora, limite).then_some(())?;
         c.posiciones
             .keys()
@@ -3159,6 +3193,8 @@ impl Testnet {
                 en_diario.iter().any(|d| d.contains(id))
                     || inicio.duration_since(*t).as_secs() < 120
             });
+            r.nativas.retain(|id, _| r.propias.contains_key(id));
+            r.finales.retain(|id, _| r.propias.contains_key(id));
         }
         for (ruta, campo) in [(ABIERTAS, "clientOrderId"), (CONDICIONALES, "clientAlgoId")] {
             let lista = self
@@ -3179,7 +3215,15 @@ impl Testnet {
                 return;
             };
             for f in filas {
-                let propia = f[campo].as_str().and_then(|id| r.propias.get_mut(id));
+                let Some(id) = f[campo].as_str() else {
+                    r.detener();
+                    return;
+                };
+                if ruta == ABIERTAS && !r.misma_orden(id, &f["orderId"]) {
+                    r.detener();
+                    return;
+                }
+                let propia = r.propias.get_mut(id);
                 let Some((_, visto)) = propia.filter(|(s, _)| {
                     f["symbol"].as_str() == Some(s.as_str())
                         && (ruta == ABIERTAS || parada::leer(f).is_some())
@@ -3306,7 +3350,7 @@ impl Bolsa for Testnet {
     }
 
     async fn revisar_marcas(&self) {
-        if self.papel == Papel::Bolsa || oido::abre(&self.estado_api).tope.is_none() {
+        if self.papel == Papel::Bolsa {
             return;
         }
         let Ok(contratos) = self.en_usdc() else {
@@ -3316,11 +3360,23 @@ impl Bolsa for Testnet {
         p.real = false;
         let texto = self.leer(p).await.unwrap_or_default();
         let mut v = serde_json::from_str(&texto).unwrap_or_default();
+        let marca = |f: &Value| {
+            let dato = (f["time"].as_u64()?, numero(&f["markPrice"]).ok()?);
+            Some((simbolo(f).ok()?.to_owned(), dato))
+        };
+        let precios = filas(&v)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(marca)
+            .collect();
+        {
+            let mut comun = oido::abre(&self.estado_api);
+            comun.revision.precios_diarios = precios;
+            if comun.tope.is_none() {
+                return;
+            }
+        }
         if contratos.traducir(&mut v, |_| Ok(false)).is_ok() {
-            let marca = |f: &Value| {
-                let dato = (f["time"].as_u64()?, numero(&f["markPrice"]).ok()?);
-                Some((simbolo(f).ok()?.to_owned(), dato))
-            };
             if let Some(costes) = &mut oido::abre(&self.estado_api).costes {
                 costes.pagos = filas(&v)
                     .unwrap_or_default()
@@ -3516,9 +3572,26 @@ impl Bolsa for Testnet {
             .filter(|(t, ..)| !contrastar && t.elapsed().as_secs() < 600);
         let ruta = if condiciones.is_some() { BREVE } else { CUENTA };
         let texto = self.privada(ruta).await?;
+        let entera: Value = serde_json::from_str(&texto).map_err(|_| "cuenta ilegible")?;
+        let mut riesgo = Cuenta::default();
+        for f in filas(&entera["positions"])? {
+            let s = simbolo(f)?;
+            if s.ends_with("USDT") || (!en_usdc.solo_usdt() && s.ends_with("USDC")) {
+                riesgo.actualizar_riesgo(
+                    s,
+                    &f["positionSide"],
+                    &f["positionAmt"],
+                    &f["entryPrice"],
+                    &f["unrealizedProfit"],
+                    &f["notional"],
+                );
+            }
+        }
+        drop(entera);
         let mut foto = self.separa(ruta, &texto)?;
         en_usdc.traducir(&mut foto["positions"], |_| Ok(false))?;
         let mut cuenta = leer_cuenta(&foto.to_string(), &reserva, ruta == BREVE)?;
+        cuenta.riesgo_diario = riesgo.riesgo_diario;
         cuenta.patrimonio += en_usdc.dinero(&foto)?;
         let mut nuevos = if contrastar {
             let mut foto = self.filas_de(POSICIONES).await?;
@@ -3692,10 +3765,12 @@ impl Seguimiento {
 use cupo::Estado as Comun;
 #[derive(Default)]
 struct RevisionOrdenes {
-    unidades: Mapa<Value>,
+    precios_diarios: Mapa<(u64, f64)>,
     bajas: Mapa<u64>,
     calendario: Option<Value>,
     propias: Mapa<(String, Instant)>,
+    nativas: Mapa<u64>,
+    finales: Mapa<(String, f64, f64)>,
     /// Las que siguen en el diario de cada motor. Ésas no caducan aunque Binance pase minutos sin contestar.
     en_diario: [BTreeSet<String>; 2],
     proxima: Option<Instant>,
@@ -3704,6 +3779,41 @@ struct RevisionOrdenes {
 }
 
 impl RevisionOrdenes {
+    fn misma_orden(&mut self, id: &str, nativa: &Value) -> bool {
+        let Some(n) = nativa.as_u64().filter(|n| *n > 0) else {
+            return false;
+        };
+        if let Some(anterior) = self.nativas.get(id) {
+            return *anterior == n;
+        }
+        if !self.en_diario.iter().any(|d| d.contains(id)) {
+            return false;
+        }
+        self.nativas.insert(id.into(), n);
+        true
+    }
+
+    fn coincide(&mut self, orden: &Value) -> Option<()> {
+        let id = orden["c"].as_str()?;
+        if self.propias.get(id)?.0 != orden["s"].as_str()? || !self.misma_orden(id, &orden["i"]) {
+            return None;
+        }
+        let estado = orden["X"].as_str()?;
+        let q = numero(&orden["q"]).ok()?;
+        let z = numero(&orden["z"]).ok()?;
+        if let Some((fin, cantidad, lleno)) = self.finales.get(id) {
+            return (fin == estado && *cantidad == q && *lleno == z).then_some(());
+        }
+        // Un PUT legítimo puede cambiar la cantidad antes del final.
+        if matches!(
+            estado,
+            "FILLED" | "CANCELED" | "EXPIRED" | "EXPIRED_IN_MATCH" | "REJECTED"
+        ) {
+            self.finales.insert(id.into(), (estado.into(), q, z));
+        }
+        Some(())
+    }
+
     fn detener(&mut self) {
         if !self.ajena {
             eprintln!("Orden fuera de los diarios, se suspenden las aperturas");
@@ -3735,15 +3845,24 @@ impl RevisionOrdenes {
     }
 }
 
+fn unidad_empresa(f: &Value) -> Value {
+    let lote = f["filters"]
+        .as_array()
+        .and_then(|a| a.iter().find(|x| x["filterType"] == "LOT_SIZE"));
+    serde_json::json!([
+        f["baseAsset"],
+        f["contractSize"],
+        f["quantityPrecision"],
+        lote.map(|x| &x["stepSize"])
+    ])
+}
+
 impl Comun {
     fn observar_orden(&mut self, orden: &Value) {
         if self.empresas.is_none() {
             return;
         }
-        let conocida = orden["c"]
-            .as_str()
-            .and_then(|id| self.revision.propias.get(id));
-        if !conocida.is_some_and(|(s, _)| orden["s"].as_str() == Some(s.as_str())) {
+        if self.revision.coincide(orden).is_none() {
             self.revision.detener();
         }
     }
@@ -3754,15 +3873,7 @@ impl Comun {
             for f in filas(&info["symbols"])? {
                 if let Some(vale) = lista.get_mut(simbolo(f)?) {
                     let s = simbolo(f)?.to_owned();
-                    let lote = f["filters"]
-                        .as_array()
-                        .and_then(|a| a.iter().find(|x| x["filterType"] == "LOT_SIZE"));
-                    let unidad = serde_json::json!([
-                        f["baseAsset"],
-                        f["contractSize"],
-                        f["quantityPrecision"],
-                        lote.map(|x| &x["stepSize"])
-                    ]);
+                    let unidad = unidad_empresa(f);
                     let mut baja = f["deliveryDate"].as_u64().unwrap_or(0);
                     if let Some(a) = &self.revision.calendario {
                         for campo in ["division_ms", "suspension_ms", "baja_ms"] {
@@ -3772,12 +3883,11 @@ impl Comun {
                         }
                     }
                     self.revision.bajas.insert(s.clone(), baja);
-                    let original = self
+                    *vale = self
                         .revision
-                        .unidades
-                        .entry(s)
-                        .or_insert_with(|| unidad.clone());
-                    *vale = *original == unidad
+                        .calendario
+                        .as_ref()
+                        .is_some_and(|a| a[s.as_str()]["unidad"] == unidad)
                         && baja > 0
                         && cerrada::es_suyo(f)
                         && f["underlyingType"] == "EQUITY"
@@ -3820,6 +3930,30 @@ impl Comun {
     }
 
     // Sólo adelanta la consulta. La orden de cierre exige patrimonio confirmado.
+    fn contraste_diario(&self, c: &Cuenta, ahora: u64, piso: f64) -> Option<u64> {
+        let mut estimado = c.patrimonio;
+        let mut caidas = 0;
+        let mut sello = 0;
+        for ((s, _), &(q, base)) in &c.riesgo_diario {
+            let Some(&(t, p)) = self.revision.precios_diarios.get(s) else {
+                continue;
+            };
+            if !(p.is_finite()
+                && p > 0.
+                && ahora.checked_sub(t).is_some_and(|edad| edad <= MINUTO_MS))
+            {
+                continue;
+            }
+            let cambio = q * (p - base);
+            estimado += cambio;
+            if cambio < -1e-8 {
+                caidas += 1;
+                sello = sello.max(t);
+            }
+        }
+        (caidas >= 2 && estimado < piso).then_some(sello)
+    }
+
     fn alerta_diaria(&self, c: &Cuenta, ahora: u64, piso: f64) -> bool {
         let mut estimado = c.patrimonio;
         let mut caidas = 0;
@@ -6172,14 +6306,14 @@ async fn vigilar<B: Bolsa>(
         }
 
         let _ = marcas.try_join_next();
-        if config.tope.is_some()
-            && !receta.es_bolsa()
+        if !receta.es_bolsa()
             && hora_valida
             && catalogo_valido
             && marcas.is_empty()
             && Instant::now() >= actualizar
         {
-            actualizar = Instant::now() + Duration::from_secs(15);
+            actualizar =
+                Instant::now() + Duration::from_secs(if config.tope.is_some() { 15 } else { 30 });
             let bolsa = Arc::clone(&b);
             marcas.spawn(async move { bolsa.revisar_marcas().await });
         }
@@ -6246,7 +6380,7 @@ async fn vigilar<B: Bolsa>(
             .inicio
             .filter(|_| !diario.frenada)
             .map(|base| base * motor.freno.map_or_else(|| queda(motor.tamano), |x| 1. - x));
-        let estado = Arc::clone(&motor.comun);
+        let estado = b.comun();
         let lectura = futures_util::future::join3(
             cuenta_con_marcas(b.as_ref(), &estado, contrastar, piso),
             async {

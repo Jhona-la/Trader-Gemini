@@ -716,6 +716,7 @@ impl Testnet {
             let s = f["s"].as_str().ok_or("sin símbolo")?;
             if s.ends_with("USDT") || (s.ends_with("USDC") && e.importes.contains_key("USDC")) {
                 let clave = format!("{}{}", f["s"], f["ps"]);
+                c.actualizar_riesgo(s, &f["ps"], &f["pa"], &f["ep"], &f["up"], &Value::Null);
                 let up = numero(&f["up"])?;
                 c.patrimonio += up - e.importes.insert(clave, up).unwrap_or_default();
             }
@@ -803,6 +804,65 @@ impl Motor {
 mod pruebas_privadas {
     use super::*;
     use tokio_tungstenite::tungstenite::protocol::Role;
+
+    #[tokio::test(start_paused = true)]
+    async fn repetida_por_el_canal_privado() {
+        let (a, b) = tokio::io::duplex(8192);
+        let cliente = WebSocketStream::from_raw_socket(a, Role::Client, None).await;
+        let mut servidor = WebSocketStream::from_raw_socket(b, Role::Server, None).await;
+        let mut bolsa = Testnet::nueva("simulada", "simulado").unwrap();
+        bolsa.canal = Some(Canal::default());
+        let mut registro = Registro {
+            cuenta: "simulada".into(),
+            diario: Diario::default(),
+            siguiente: 8,
+            pendientes: Abiertas::from([(7, "BTCUSDT".into())]),
+        };
+        {
+            let mut c = abre(&bolsa.estado_api);
+            c.empresas = Some(Mapa::new());
+            c.revision.recordar(&registro, 1);
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let prueba = async {
+            let mut aviso = serde_json::json!({"e":"ORDER_TRADE_UPDATE","E":102,"T":101,
+                "o":{"s":"BTCUSDT","c":"bolsa-v1-7","i":12,"X":"FILLED","S":"BUY","z":"0.1","q":"0.1"}});
+            for paso in 0..3 {
+                if paso == 1 {
+                    registro.pendientes.clear();
+                    abre(&bolsa.estado_api).revision.recordar(&registro, 1);
+                    for _ in 0..10 {
+                        tokio::time::advance(Duration::from_secs(1)).await;
+                        assert!(matches!(servidor.next().await, Some(Ok(Message::Ping(_)))));
+                        servidor.flush().await.unwrap();
+                    }
+                }
+                if paso == 2 {
+                    aviso["o"]["i"] = 13.into();
+                    aviso["o"]["q"] = "2".into();
+                    aviso["o"]["z"] = "2".into();
+                    aviso["T"] = 10101.into();
+                    aviso["E"] = 10102.into();
+                }
+                servidor
+                    .send(Message::Text(aviso.to_string()))
+                    .await
+                    .unwrap();
+                rx.recv().await.unwrap();
+                assert_eq!(
+                    abre(&bolsa.estado_api).revision.bloquea(),
+                    paso == 2,
+                    "identidad incorrecta en aviso {paso}"
+                );
+            }
+            servidor
+                .send(Message::Text(r#"{"e":"listenKeyExpired"}"#.into()))
+                .await
+                .unwrap();
+        };
+        let mut espera = EsperaReconexion::usuario();
+        tokio::join!(bolsa.recibir(cliente, &tx, &mut espera), prueba);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn la_conexion_quieta_se_sondea_y_la_caducada_se_cierra() {

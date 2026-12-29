@@ -1180,7 +1180,11 @@ fn solo_empresas_no_presta_un_turno_a_monedas_ni_a_otro_subyacente() {
                 .map(|s| (s, false))
                 .collect(),
         );
+        comun.revision.calendario =
+            Some(json!({"C00USDT":{"unidad":unidad_empresa(&info["symbols"][0])}}));
         comun.confirmar_empresas(&info).unwrap();
+        // Ya se sabe cuáles valen. Los festivos de cada plaza se miran en otra prueba
+        comun.revision.calendario = None;
         assert!(!comun.permitida("AUSDT"));
     }
     let metas = [
@@ -2017,7 +2021,7 @@ async fn la_nuestra_que_sigue_puesta_sin_cambiar_no_se_toma_por_ajena() {
         advance(Duration::from_secs(31)).await;
         let marca = json!([{"symbol":S,"markPrice":"100","time":T}]);
         responder(&b, INDICES, Ok(marca.to_string()));
-        let puesta = json!([{"symbol": S, "clientOrderId": id}]);
+        let puesta = json!([{"symbol": S, "clientOrderId": id, "orderId":12}]);
         responder(&b, ABIERTAS, Ok(puesta.to_string()));
         responder(&b, CONDICIONALES, Ok("[]".into()));
         b.revisar_marcas().await;
@@ -2039,7 +2043,7 @@ async fn la_nuestra_sigue_siendo_nuestra_tras_un_corte_de_las_listas() {
         .revision
         .recordar(&bolsa.registro, 1);
     let id = format!("{}{}", oido::PREFIJO_BOLSA, p.id);
-    let puesta = json!([{"symbol": S, "clientOrderId": id}]).to_string();
+    let puesta = json!([{"symbol": S, "clientOrderId": id, "orderId":12}]).to_string();
     let mira = async |ordenes: Resultado<String>| {
         advance(Duration::from_secs(31)).await;
         let marca = json!([{"symbol":S,"markPrice":"100","time":T}]);
@@ -2102,26 +2106,45 @@ fn con_empresas_no_se_adopta_una_orden_de_otro_diario() {
     assert!(decidir_en(&mut m, T, &cuenta(0., 50.), &[(S, 0.1)]).is_empty());
 }
 
-// Sin las dos guardas de revisar_marcas se consume la respuesta del motor de monedas.
 #[tokio::test(start_paused = true)]
-async fn solo_el_motor_de_monedas_con_tope_actualiza_marcas() {
-    let mut b = plaza();
-    responder(
-        &b,
-        INDICES,
-        Ok(json!([{"symbol":S,"markPrice":"101","time":T}]).to_string()),
-    );
-    b.papel = Papel::Monedas;
-    b.revisar_marcas().await;
-    assert!(oido::abre(&b.estado_api).marcas.is_empty());
-    b.papel = Papel::Bolsa;
-    oido::abre(&b.estado_api).tope = Some(2.);
-    b.revisar_marcas().await;
-    assert!(oido::abre(&b.estado_api).marcas.is_empty());
-    b.papel = Papel::Monedas;
-    b.revisar_marcas().await;
-    assert_eq!(oido::abre(&b.estado_api).marca(S, T), Some(101.));
-    assert!(oido::abre(b.respuestas.as_ref().unwrap()).is_empty());
+async fn dos_caidas_desde_la_primera_foto() {
+    for (tope, otro) in [
+        (Some(2.), "FIJAUSDT"),
+        (None, "FIJAUSDT"),
+        (None, "ETHUSDT"),
+    ] {
+        let (monedas, bolsa) = dos_plazas(json!({"symbols":[{"symbol":S},{"symbol":otro}]}));
+        oido::abre(&bolsa.estado_api).tope = tope;
+        let mut foto: Value = serde_json::from_str(&red("1", "100").unwrap()).unwrap();
+        foto["positions"][1]["symbol"] = json!(otro);
+        for fila in foto["positions"].as_array_mut().unwrap() {
+            fila["entryPrice"] = json!("100");
+        }
+        responder(&bolsa, CUENTA, Ok(foto.to_string()));
+        let inicial = bolsa.cuenta(false).await.unwrap();
+        assert_eq!(
+            inicial.posiciones.len(),
+            if otro == "ETHUSDT" { 1 } else { 2 }
+        );
+        advance(Duration::from_secs(1)).await;
+        let t = bolsa.ahora();
+        responder(
+            &monedas,
+            INDICES,
+            Ok(json!([
+                {"symbol":S,"markPrice":"89","time":t},{"symbol":otro,"markPrice":"106","time":t}
+            ])
+            .to_string()),
+        );
+        bolsa.revisar_marcas().await;
+        monedas.revisar_marcas().await;
+        // La respuesta centinela prueba la petición incluso si falla la red.
+        responder(&bolsa, CUENTA, Err("contraste solicitado".into()));
+        let (respuesta, aviso) = cuenta_con_marcas(&bolsa, &bolsa.comun(), false, Some(80.)).await;
+        assert_eq!(aviso, Some(t), "faltó contraste con {otro} y TOPE {tope:?}");
+        assert_eq!(respuesta.unwrap_err(), "contraste solicitado");
+        assert!(oido::abre(bolsa.respuestas.as_ref().unwrap()).is_empty());
+    }
 }
 
 // Rojo quitando el paso libre de lo que cierra sin precio de marca.
@@ -2310,17 +2333,19 @@ fn flex_se_retira_antes_del_29_y_no_reabre_tras_division() {
     comun.empresas = Some(Mapa::from([("FLEXUSDT".into(), true)]));
     info["symbols"][0]["symbol"] = json!("FLEXUSDT");
     info["symbols"][0]["deliveryDate"] = json!(baja);
+    let aprobada = unidad_empresa(&info["symbols"][0]);
+    comun.revision.calendario = Some(json!({"FLEXUSDT":{"unidad":aprobada}}));
     comun.confirmar_empresas(&info).unwrap();
     assert!(!comun.retirar_empresa("FLEXUSDT", baja - RETIRADA_MS));
     assert!(comun.retirar_empresa("FLEXUSDT", baja - RETIRADA_MS + 1));
     for evento in ["division_ms", "suspension_ms", "baja_ms"] {
-        let mut a = json!({"FLEXUSDT":{}});
+        let mut a = json!({"FLEXUSDT":{"unidad":aprobada}});
         a["FLEXUSDT"][evento] = json!(baja - 2 * MS_POR_DIA_UTC);
         comun.revision.calendario = Some(a);
         comun.confirmar_empresas(&info).unwrap();
         assert!(comun.retirar_empresa("FLEXUSDT", baja - 4 * MS_POR_DIA_UTC));
     }
-    comun.revision.calendario = None;
+    comun.revision.calendario = Some(json!({"FLEXUSDT":{"unidad":aprobada}}));
     info["symbols"][0]["status"] = json!("HALT");
     comun.confirmar_empresas(&info).unwrap();
     assert!(comun.retirar_empresa("FLEXUSDT", baja - 4 * MS_POR_DIA_UTC));
@@ -2337,7 +2362,8 @@ fn una_ida_y_vuelta_entre_dos_listas_deja_aviso() {
     c.revision
         .propias
         .insert("propia".into(), (S.into(), Instant::now()));
-    c.observar_orden(&json!({"c":"propia","s":S}));
+    c.revision.en_diario[1].insert("propia".into());
+    c.observar_orden(&json!({"c":"propia","s":S,"i":12,"q":"1","X":"NEW","z":"0"}));
     assert!(!c.revision.bloquea());
     c.observar_orden(&json!({"c":"otra","s":S,"X":"FILLED"}));
     assert!(c.revision.bloquea());
@@ -2395,4 +2421,63 @@ pub(super) async fn alto_no_espera_la_consulta_ajena() {
     .unwrap();
     assert_eq!(pedidos[0].simbolo, "B");
     assert_eq!(inicio.elapsed(), Duration::ZERO);
+}
+
+#[tokio::test]
+async fn unidad_tras_dos_procesos() {
+    let mut info = cerrada::pruebas::info();
+    info["rateLimits"] = json!([]);
+    info["symbols"][0]["symbol"] = json!(S);
+    info["symbols"][0]["baseAsset"] = json!("BTC");
+    info["symbols"][0]["quantityPrecision"] = json!(2);
+    info["symbols"][0]["contractSize"] = json!("1");
+    if let Ok(tamano) = std::env::var("PRUEBA_TAMANO_103") {
+        info["symbols"][0]["contractSize"] = json!(tamano);
+        let b = plaza();
+        {
+            let mut c = oido::abre(&b.estado_api);
+            c.empresas = Some(Mapa::from([(S.into(), false)]));
+            c.revision.calendario = Some(comprobacion::calendario_firmado().unwrap_or(Value::Null));
+        }
+        responder(&b, INFO, Ok(info.to_string()));
+        b.contratos().await.unwrap();
+        let esperado = tamano == "1" && std::env::var_os("TG_CARTERA_CALENDARIO").is_some();
+        assert_eq!(
+            oido::abre(&b.estado_api).permitida(S),
+            esperado,
+            "unidad sin aprobar tras reinicio"
+        );
+        return;
+    }
+    let ruta = std::env::temp_dir().join(format!(
+        "prueba-unidad-{}-{:?}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let datos = json!({(S):{"unidad":unidad_empresa(&info["symbols"][0])}}).to_string();
+    std::io::Write::write_all(
+        &mut std::fs::File::create_new(&ruta).unwrap(),
+        datos.as_bytes(),
+    )
+    .unwrap();
+    for (tamano, firmado) in [("1", false), ("1", true), ("2", true)] {
+        let mut hijo = std::process::Command::new(std::env::current_exe().unwrap());
+        hijo.args(["unidad_tras_dos_procesos", "--test-threads=1"])
+            .env("PRUEBA_TAMANO_103", tamano)
+            .env_remove("TG_CARTERA_CALENDARIO")
+            .env_remove("TG_CARTERA_CALENDARIO_SHA256");
+        if firmado {
+            hijo.env("TG_CARTERA_CALENDARIO", &ruta).env(
+                "TG_CARTERA_CALENDARIO_SHA256",
+                crate::model_manifest::sha256_hex(datos.as_bytes()),
+            );
+        }
+        assert!(
+            hijo.status().unwrap().success(),
+            "falló el proceso con tamaño {tamano}"
+        );
+    }
 }
