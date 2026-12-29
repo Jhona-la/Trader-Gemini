@@ -613,11 +613,14 @@ impl Vivo {
         for (s, q) in &cuenta.posiciones {
             let i = self.nombres.iter().position(|x| x == s);
             if i.is_none() && *q != 0.0 {
-                fuera += valen
-                    .get(s)
-                    .or_else(|| cuenta.marcas.get(s))
-                    .filter(|p| p.is_finite() && **p > 0.0)
-                    .map_or(total * 1.05, |p| q.abs() * p);
+                // Sin precio ni marca, lo que dice Binance que ocupa; y si tampoco, todo
+                let precio = valen.get(s).or_else(|| cuenta.marcas.get(s));
+                let ocupa = cuenta.iniciales.get(s).copied().unwrap_or_default();
+                let vale = match precio.filter(|p| p.is_finite() && **p > 0.0) {
+                    Some(p) => q.abs() * p,
+                    None => ocupa * cuenta.palanca(s, 0.0),
+                };
+                fuera += if vale > 0.0 { vale } else { total * 1.05 };
             }
             let i = i.unwrap_or(self.nombres.len());
             let Some(precio) = valen.get(s) else {

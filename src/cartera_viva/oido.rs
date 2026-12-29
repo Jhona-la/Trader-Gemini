@@ -111,6 +111,14 @@ impl Oido {
             let _turno = abre(&f.2);
             TRAE[ruta].iter().for_each(|c| f.1[*c].store(0, Relaxed));
             TRAE[ruta].iter().for_each(|c| f.0[*c].store(0, Relaxed));
+            if ruta == 1 {
+                f.0[SECUENCIA_LIBRO].store(0, Relaxed);
+            }
+        }
+        // Lo que venga ahora vale aunque Binance haya vuelto a empezar la cuenta
+        if ruta == 0 {
+            let e = self.eventos_indice.values();
+            e.for_each(|x| x.store(0, Relaxed));
         }
         self.hablan[ruta].store(self.hora(), Relaxed);
     }
@@ -1194,6 +1202,18 @@ mod pruebas {
             .replace("400900217", "400900218")
             .replace("401.20", "405.20");
         assert!(o.recibe(1, &nuevo) && o.recibe(1, LIBRO));
+        assert_eq!(o.mirada().unwrap().libros[T], (401., 405.20));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tras_un_corte_el_libro_puede_volver_a_empezar_su_cuenta() {
+        let o = abierto();
+        o.rellena(&mirada(7., 8., (9., 10.)));
+        assert!(o.recibe(1, LIBRO));
+        o.abre(1);
+        o.rellena(&mirada(7., 8., (9., 10.)));
+        let otro = LIBRO.replace("400900217", "5").replace("401.20", "405.20");
+        assert!(o.recibe(1, &otro));
         assert_eq!(o.mirada().unwrap().libros[T], (401., 405.20));
     }
 
