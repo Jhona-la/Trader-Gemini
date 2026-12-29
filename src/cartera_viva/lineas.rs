@@ -39,6 +39,8 @@ pub(super) struct Acta {
     canal: bool,
     /// La última vez que se miró la cuenta no contestó: lo que se apunte de ella es de antes.
     muda: bool,
+    #[cfg(test)]
+    ultimo_cuadre: Option<bool>,
 }
 impl Acta {
     pub(super) fn iniciar(&mut self, t: u64, dos: bool) {
@@ -120,6 +122,10 @@ impl Acta {
         if let (Some((i, p)), Some((f, u))) = (self.inicial, self.cierre) {
             let falta = i + d.realizado - d.comisiones - d.pagos + u - p - f;
             let bien = self.cuadra(&d, falta);
+            #[cfg(test)]
+            {
+                self.ultimo_cuadre = Some(bien);
+            }
             println!("CIERRE {a} {t} inicial={i:.8} realizado={:.8} comisiones={:.8} pagos={:.8} previo={p:.8} abierto={u:.8} final={f:.8} falta={falta:.8} completo={bien}",d.realizado,d.comisiones,d.pagos);
         } else {
             println!("CIERRE {a} {t} completo=false")
@@ -194,11 +200,16 @@ impl Acta {
 }
 impl Comun {
     pub(super) fn muestra(&mut self, t: u64, j: usize, foto: Option<&Cuenta>, privado: bool) {
-        if j + 1 == self.acta.motores {
-            self.acta.muda = foto.is_none();
+        let principal = j + 1 == self.acta.motores;
+        // Si no contesta, el día que se cierre ahora no cuadra. Que vuelva a contestar sólo vale de ahí en adelante.
+        if principal && foto.is_none() {
+            self.acta.muda = true;
         }
         self.acta.avanzar(t, false);
         let Some(c) = foto else { return };
+        if principal {
+            self.acta.muda = true;
+        }
         let (mut bruto, mut libre) = (0., 0.);
         if c.dobles || !c.patrimonio.is_finite() || c.patrimonio <= 0. {
             self.acta.hora.incompleta = true;
@@ -217,6 +228,7 @@ impl Comun {
         let a = &mut self.acta;
         a.partes[j] = (a.ultimo, c.patrimonio, bruto, libre);
         if j + 1 == a.motores {
+            a.muda = false;
             a.canal |= privado;
             a.cierre = Some((c.patrimonio, c.flotante));
             a.inicial = a.inicial.or(a.cierre);
@@ -245,6 +257,24 @@ mod pruebas {
         ] {
             estado.muestra(2000, j, foto, true);
             assert_eq!(estado.acta.cuadra(&Dinero::default(), 0.), cuadra);
+        }
+    }
+    #[test]
+    fn recuperar_despues_no_certifica_ayer() {
+        for corte in [MS_POR_DIA_UTC, 5 * HORA_MS] {
+            for (antes, ahora) in [(false, true), (true, false), (true, true)] {
+                let mut e = Comun::default();
+                let c = Cuenta {
+                    patrimonio: 50.,
+                    ..Default::default()
+                };
+                e.acta.iniciar(corte - 3000, true);
+                e.muestra(corte - 3000, 1, Some(&c), true);
+                e.muestra(corte - 1000, 1, antes.then_some(&c), true);
+                e.muestra(corte + 1, 1, ahora.then_some(&c), true);
+                assert_eq!(e.acta.ultimo_cuadre, Some(antes && ahora));
+                assert_eq!(e.acta.muda, !ahora);
+            }
         }
     }
     #[test]
