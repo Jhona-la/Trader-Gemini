@@ -411,13 +411,13 @@ impl Cierre {
                 .get(nombre)
                 .filter(|v| !v.is_empty())
                 .ok_or_else(mal)?;
-            // Si consta un intervalo de cuatro horas, ocho podrían ocultar un pago.
-            let cuatro = filas
-                .windows(2)
-                .any(|v| v[1].0.abs_diff(v[0].0).abs_diff(4 * HORA_MS) <= 1000);
-            let maximo = (if cuatro { 4 } else { 8 }) * HORA_MS + 1000;
-            let mut previo = None;
+            // El primer par de cuatro horas acorta el plazo desde ese pago en adelante.
+            let mut maximo = 8 * HORA_MS + 1000;
+            let mut previo: Option<u64> = None;
             for &(ms, tipo, marca) in filas {
+                if previo.is_some_and(|t| ms.abs_diff(t).abs_diff(4 * HORA_MS) <= 1000) {
+                    maximo = 4 * HORA_MS + 1000;
+                }
                 if !tipo.is_finite()
                     || marca.is_some_and(|x| !x.is_finite() || x <= 0.0)
                     || ms > fin
@@ -1311,6 +1311,36 @@ mod pruebas {
         assert!((se_parece(1.0) - 1.0).abs() < 1e-9 && (se_parece(-1.0) + 1.0).abs() < 1e-9);
         // El que no dice nada no se parece a nada
         assert!(se_parece(0.0).is_nan());
+    }
+
+    #[test]
+    fn pagos_de_ocho_a_cuatro_horas() {
+        let mut c = lee(&inventa(48, precio)).unwrap();
+        let mut pagos: Mapa<Vec<UnPago>> = c
+            .nombres()
+            .map(|s| {
+                let horas = [8, 16, 20, 24, 28, 32, 36, 40, 44, 48];
+                (
+                    s.to_owned(),
+                    horas
+                        .into_iter()
+                        .map(|h| (h * HORA_MS, 0.0, None))
+                        .collect(),
+                )
+            })
+            .collect();
+        let carga = |c: &mut Cierre, p: &Mapa<Vec<UnPago>>| {
+            c.lee_pagos(serde_json::to_vec(p).unwrap().as_slice())
+        };
+        assert!(
+            carga(&mut c, &pagos).is_ok(),
+            "se perdió el tramo de ocho horas"
+        );
+        pagos.get_mut("C05USDT").unwrap().remove(4);
+        assert!(
+            carga(&mut c, &pagos).is_err(),
+            "se aceptó un hueco tras el cambio"
+        );
     }
 
     #[test]
