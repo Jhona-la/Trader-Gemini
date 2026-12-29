@@ -664,7 +664,7 @@ impl Privada {
         }
         self.voz = Some(Instant::now());
     }
-    fn vigente(&self) -> bool {
+    pub(super) fn vigente(&self) -> bool {
         self.voz.is_some_and(|t| t.elapsed() < SILENCIO)
             && self.foto.as_ref().is_some_and(|(_, c)| !c.dobles)
     }
@@ -782,6 +782,9 @@ impl Testnet {
                 m = canal.next() => match m?.ok()? {
                     Message::Text(texto) => {
                         let mut v: Value = serde_json::from_str(&texto).ok()?;
+                        if self.papel == Papel::Bolsa && matches!(v["e"].as_str(),Some("ORDER_TRADE_UPDATE"|"ACCOUNT_UPDATE")) {
+                            abre(&self.estado_api).acta.aviso(&v);
+                        }
                         match v["e"].as_str()? {
                             "ORDER_TRADE_UPDATE" => {
                                 // Antes de filtrar por motor, incluso si ya se ejecutó entera.
@@ -843,7 +846,9 @@ impl Testnet {
                 let clave = format!("{}{}", f["s"], f["ps"]);
                 c.actualizar_riesgo(s, &f["ps"], &f["pa"], &f["ep"], &f["up"], &Value::Null);
                 let up = numero(&f["up"])?;
-                c.patrimonio += up - e.importes.insert(clave, up).unwrap_or_default();
+                let cambio = up - e.importes.insert(clave, up).unwrap_or_default();
+                c.patrimonio += cambio;
+                c.flotante += cambio;
             }
             if !self.es_suyo(s)? {
                 continue;

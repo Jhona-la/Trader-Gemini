@@ -67,6 +67,7 @@ mod ensayo;
 mod fuera;
 mod gemelos;
 mod guardado;
+mod lineas;
 mod mapa;
 mod oido;
 mod opciones;
@@ -421,6 +422,7 @@ fn publicar_direccion(ruta: &Path, linea: &str) -> std::io::Result<()> {
 
 #[derive(Clone, Debug, Default)]
 struct Cuenta {
+    flotante: f64,
     patrimonio: f64,
     solo_cierre: bool,
     posiciones: Mapa<f64>,
@@ -3638,6 +3640,9 @@ impl Bolsa for Testnet {
         loop {
             quantum_arena::freno_binance::esperar(oido::PLAZA).await;
             self.sesion(&tx, &mut espera).await;
+            if self.papel == Papel::Bolsa {
+                oido::abre(&self.estado_api).acta.corte();
+            }
             *oido::abre(&self.canal().unwrap().privada) = Default::default();
             eprintln!("BOLSA canal de cuenta interrumpido, se consulta por red");
             tokio::time::sleep(espera.fallo(None)).await;
@@ -3822,6 +3827,13 @@ impl Bolsa for Testnet {
         en_usdc.traducir(&mut foto["positions"], |_| Ok(false))?;
         let mut cuenta = leer_cuenta(&foto.to_string(), &reserva, ruta == BREVE)?;
         cuenta.riesgo_diario = riesgo.riesgo_diario;
+        cuenta.flotante = foto["assets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|f| f["asset"] == "USDT" || (!en_usdc.solo_usdt() && f["asset"] == "USDC"))
+            .map(|f| numero(&f["unrealizedProfit"]).unwrap_or(f64::NAN))
+            .sum();
         cuenta.patrimonio += en_usdc.dinero(&foto)?;
         let mut nuevos = if contrastar {
             let mut foto = self.filas_de(POSICIONES).await?;
@@ -6049,7 +6061,9 @@ pub async fn ejecutar(
                 c.iniciar(&config, &registro, None, move || reloj.ahora())
             })
             .transpose()?;
-        return llevar(b, seis, registro, retoma, config).await;
+        let resultado = llevar(b.clone(), seis, registro, retoma, config).await;
+        oido::abre(&b.estado_api).acta.avanzar(b.ahora(), true);
+        return resultado;
     };
     // Los dos a la vez en la misma cuenta, cada uno con sus contratos y su diario. Paran con el mismo aviso.
     let ajustes = ajustes(&config)?;
@@ -6117,7 +6131,8 @@ pub async fn ejecutar(
         }
         fin
     };
-    let (fin, aparte) = tokio::join!(llevar(b, seis, registro, retoma, config), aparte);
+    let (fin, aparte) = tokio::join!(llevar(b.clone(), seis, registro, retoma, config), aparte);
+    oido::abre(&b.estado_api).acta.avanzar(b.ahora(), true);
     fn entrega(f: &Resultado<Option<String>>) -> Option<&str> {
         f.as_ref().ok()?.as_deref()?.strip_prefix("RELEVO ")
     }
@@ -6286,6 +6301,10 @@ async fn vigilar<B: Bolsa>(
         tokio::time::sleep(RESPIRO).await;
     }
     b.apunta_comisiones().await;
+    let contabilidad = b.comun();
+    oido::abre(&contabilidad)
+        .acta
+        .iniciar(b.ahora(), config.bolsa);
     // Un número que se usó y no llegó al disco no se repite, aunque falle la primera lista de órdenes.
     registro.adoptar(&Abiertas::new(), b.ahora())?;
     let origen = Instant::now();
@@ -6377,6 +6396,11 @@ async fn vigilar<B: Bolsa>(
         ($fin:expr) => {
             'acuse: {
                 let Ok((p, respuesta, mut marcas)) = $fin else {
+                    oido::abre(&contabilidad).acta.acuse(
+                        b.ahora(),
+                        motor.indice,
+                        &Err("interrumpido".into()),
+                    );
                     eprintln!(
                         "se interrumpió un envío: se pregunta por todos los que estaban en camino"
                     );
@@ -6407,6 +6431,18 @@ async fn vigilar<B: Bolsa>(
                 marcas[4] = Some(Instant::now());
                 if p.metodo != Metodo::Get && marcas[2].is_some() {
                     viajes.push(marcas);
+                }
+                if p.metodo != Metodo::Get {
+                    let sin_turno = Ok(Respuesta::SinTurno);
+                    oido::abre(&contabilidad).acta.acuse(
+                        b.ahora(),
+                        motor.indice,
+                        if marcas[2].is_none() {
+                            &sin_turno
+                        } else {
+                            &respuesta
+                        },
+                    );
                 }
                 motor.respuesta(&p, respuesta, origen.elapsed().as_millis() as u64);
                 // El mensaje pudo llegar antes del acuse del POST o del PUT.
@@ -6939,6 +6975,8 @@ async fn vigilar<B: Bolsa>(
             && catalogo_valido
             && !motor.revisar_abiertas()
             && reloj.solicitado == Some(corte_cada(reloj.periodo, ahora));
+        let conectado = privado.is_some_and(|p| p.privada.try_lock().is_ok_and(|v| v.vigente()));
+        oido::abre(&estado).muestra(ahora, motor.indice, cuenta.as_ref(), conectado);
         if let Some(c) = &cuenta {
             if Instant::now() >= contar {
                 contar = Instant::now() + Duration::from_secs(60);
@@ -7313,6 +7351,11 @@ impl<B: Bolsa> Camino<'_, B> {
                     let t = self.origen.elapsed().as_millis() as u64;
                     for p in altas {
                         motor.respuesta(&p, Ok(Respuesta::SinTurno), t);
+                        oido::abre(&self.b.comun()).acta.acuse(
+                            ahora,
+                            motor.indice,
+                            &Ok(Respuesta::SinTurno),
+                        );
                     }
                     return;
                 }

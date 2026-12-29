@@ -16,6 +16,7 @@ pub(super) const CICLO_MS: u64 = 600_000;
 /// Los dos motores comparten la consulta y las prohibiciones, que pueden durar varios ciclos.
 #[derive(Default)]
 pub(super) struct Estado {
+    pub(super) acta: lineas::Acta,
     #[cfg(test)]
     pub(super) medir_simulacion: bool,
     #[cfg(test)]
