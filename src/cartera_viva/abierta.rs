@@ -3405,8 +3405,22 @@ mod pruebas {
                 "{antes} {minuto}"
             );
             let reparto = v.reparto(1_000.0, Some(&v.manda)).unwrap();
-            assert_eq!(reparto.antes, antes.min(30));
+            assert_eq!((reparto.antes, reparto.con_ella), (antes.min(30), None));
         }
+        // Y con ella abierta, de once a tres, si la regla lo pide
+        let (o, ..) = al_minuto(&con_regla(json!({ "con_ella": 20 }))).await;
+        let v = o.vivo.as_ref().unwrap();
+        for (minuto, entra) in [
+            (690, false),
+            (779, false),
+            (780, true),
+            (1_019, true),
+            (1_020, false),
+        ] {
+            assert_eq!(!v.por_abrir(T + minuto * MINUTO_MS), entra, "{minuto}");
+        }
+        let reparto = v.reparto(1_000.0, Some(&v.manda)).unwrap();
+        assert_eq!(reparto.con_ella, Some(20.0));
     }
 
     /// Con sitio para un contrato y uno que se lleva. El caso que debe fallar: que el que se aguanta sin orden puesta le quite el

@@ -89,6 +89,8 @@ pub(super) struct Manda {
     /// decisión lo que haya del otro lado del libro, hasta estos dólares y hasta el precio en que deja de prometerlos.
     /// [`strategy_core::bolsa_abierta::Dia::coge`].
     pub(super) cruza: Option<[f64; 2]>,
+    /// Con Nueva York abierta no entra ninguno. Con esto, de once a tres de allí entra el que promete más de estos puntos básicos.
+    pub(super) con_ella: Option<f64>,
 }
 
 impl Default for Manda {
@@ -113,6 +115,7 @@ impl Default for Manda {
             inclina: regla::DE_GOLPE,
             lado: None,
             cruza: None,
+            con_ella: None,
         }
     }
 }
@@ -148,6 +151,7 @@ impl Manda {
             && (self.cruza).is_none_or(|[puntos, dolares]| {
                 (LO_QUE_COBRA..=200.0).contains(&puntos) && (10.0..=1_000.0).contains(&dolares)
             })
+            && self.con_ella.is_none_or(|x| (5.0..=200.0).contains(&x))
     }
 
     /// Lo que se pone entre todos, en veces la cuenta, si lo de siempre son `veces`.
@@ -468,6 +472,11 @@ mod pruebas {
                 vec![json!(0.0), json!(0.6)],
             ),
             ("inclina", vec![json!(0.15)], vec![json!(0.0), json!(0.6)]),
+            (
+                "con_ella",
+                vec![json!(5), json!(200)],
+                vec![json!(4), json!(201), json!(true)],
+            ),
             (
                 "lado",
                 vec![json!(1), json!(14)],

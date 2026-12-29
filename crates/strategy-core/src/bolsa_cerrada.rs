@@ -354,6 +354,9 @@ pub struct Reparto {
     pub a_medias: f64,
     /// Con la bolsa abierta, los minutos antes de que abra Nueva York en que ya no entra ninguno. Lo normal, 30.
     pub antes: u64,
+    /// Con Nueva York abierta y lejos de la campana, los puntos básicos que tiene que prometer uno para entrar. Lo normal, nada: no
+    /// entra ninguno.
+    pub con_ella: Option<f64>,
     /// Lo más que se inclina hacia un lado, en partes del total. Lo normal, [`DE_GOLPE`].
     pub inclina: f64,
     /// Grupos con los índices de esta foto.
@@ -1498,6 +1501,7 @@ pub(crate) mod pruebas {
         gana: 10.0,
         por_nota: 2.0,
         a_medias: 0.25,
+        con_ella: None,
         antes: 30,
         inclina: DE_GOLPE,
         familias: Vec::new(),

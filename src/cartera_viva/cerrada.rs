@@ -271,6 +271,7 @@ impl Ajustes {
             a_medias: manda.completa,
             // Con más de media hora, los que abren en su propia bolsa siguen entrando: a los demás los para `por_abrir`
             antes: manda.antes.min(30),
+            con_ella: manda.con_ella,
             inclina: manda.inclina,
             familias: Vec::new(),
         })
@@ -525,9 +526,11 @@ impl Vivo {
         x.abs() > self.manda.nota && ahora.saturating_sub(v.1) >= self.manda.senal * MINUTO_MS
     }
 
-    /// Entre semana, ¿está Nueva York abierta o a punto de abrir? Entonces no se abre nada.
+    /// Entre semana, ¿está Nueva York abierta o a punto de abrir? Entonces no se abre nada, menos a las horas en que la regla deja
+    /// entrar a lo que más promete: a los demás los para [`bolsa_abierta::Dia::pesos_por_riesgo`].
     pub(super) fn por_abrir(&self, ahora: u64) -> bool {
-        self.abierta() && bolsa_abierta::por_abrir(ahora, self.manda.antes)
+        let deja = self.manda.con_ella.is_some() && bolsa_abierta::con_ella(ahora);
+        self.abierta() && !deja && bolsa_abierta::por_abrir(ahora, self.manda.antes)
     }
 
     /// Si en ese contrato manda ahora lo que se espera al abrir su bolsa, y no su nota de siempre.
