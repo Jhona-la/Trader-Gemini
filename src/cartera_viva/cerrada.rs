@@ -269,7 +269,7 @@ impl Ajustes {
             gana: manda.gana,
             por_nota: manda.por_nota,
             a_medias: manda.completa,
-            // Con más de media hora, los que abren en su propia bolsa siguen entrando: a los demás los para `por_abrir`
+            // En la última media hora no entra nadie. Antes de eso, a los que no abren en su propia bolsa los para `por_abrir`
             antes: manda.antes.min(30),
             con_ella: manda.con_ella,
             inclina: manda.inclina,
