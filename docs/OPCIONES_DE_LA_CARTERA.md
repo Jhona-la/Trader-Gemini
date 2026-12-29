@@ -91,9 +91,10 @@ Testnet, `[0.0077,1]` ensaya entre semana una cuenta de 50. El freno del día mi
 en milisegundos desde la que se pone la mitad de lo que diga `pone`: para que quien escriba el archivo cada noche tenga que
 seguir haciéndolo.
 
-`"monedas":1000`, al lado de `reglas`: los modelos de monedas no abren mientras la cuenta tenga menos de esos dólares. Con poco
-dinero, el mínimo de cada contrato no deja repartir entre cien y saldrían unas pocas órdenes, que no es lo que se ha medido. Lo que
-lleven lo siguen soltando. Si no se dice, abren siempre. Cambia con el programa en marcha, como el resto del archivo.
+`"monedas":2000`, al lado de `reglas`: los modelos de monedas no abren mientras la cuenta tenga menos de esos dólares. Con poco
+dinero, el mínimo de cada contrato no deja repartir entre cien y lo que sale ya no es lo que se ha medido: con 50 dólares quedan
+cuatro monedas, que se parecen 0,10 a la cartera entera; con 1.000, 55 y 0,88; con 2.000, 80 y 0,97. Lo que lleven lo siguen
+soltando. Si no se dice, abren siempre. Cambia con el programa en marcha, como el resto del archivo.
 
 | Campo | Qué es | Si no se dice | Valores que admite |
 |---|---|---|---|
