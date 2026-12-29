@@ -567,10 +567,8 @@ impl Vivo {
             return Err("sin dinero que repartir".into());
         }
         let mut reparte = self.reparto(capital, self.abierta().then_some(&self.manda));
-        // Lo que ocupa lo que se lleva. Lo que espera entrar se decide ahora otra vez, y lo que ya no se quiera se retira: si
-        // siguiera contando, con la cuenta casi llena cada cambio llegaría una decisión tarde
+        // initialMargin incluye el resto en libro. Reservar toma el máximo, sin volver a sumar la parte llena.
         let mut margen = cuenta.clone();
-        margen.iniciales.clear();
         let mut mantenimiento = 0.0;
         // Con la bolsa abierta, lo más que va a cada lado, y lo que ya va: también lo que se lleva de los que esta hora no tienen
         // velas, que no están en la lista
@@ -1547,6 +1545,34 @@ pub(super) mod pruebas {
         assert!(cuatro[8..16].iter().all(|x| *x == 0.0));
         assert!((cuatro[16].abs() * 700.0 - 15.0).abs() < 1e-9);
         assert_eq!(&cuatro[17..], &siete[17..]);
+    }
+
+    #[test]
+    fn el_margen_del_parcial_no_se_presta_hasta_la_baja() {
+        let (v, mut mirada, reglas) = escenario(0.35);
+        mirada.precios.insert("ANTERIOR".into(), 100.);
+        let quiere = |viva: bool| {
+            let mut c = Cuenta {
+                patrimonio: 50.,
+                ..con_palanca(20, 1000.)
+            };
+            c.palancas.insert("ANTERIOR".into(), 20);
+            c.tramos = Arc::new(tramos_simulados(c.palancas.keys().cloned(), 20, 1000.).unwrap());
+            c.posiciones.insert("ANTERIOR".into(), 0.25);
+            let inicial = if viva { "2.5" } else { "1.25" };
+            let total = if viva { "40" } else { "38.75" };
+            let foto = json!({"totalInitialMargin":total,"totalMaintMargin":"1",
+                "positions":[{"symbol":"ANTERIOR","initialMargin":inicial,
+                    "positionInitialMargin":"1.25","positionAmt":"0.25"}]});
+            c.margenes(&foto, false).unwrap();
+            assert_eq!(c.ajeno, 37.5);
+            let q = v
+                .pesos(&mirada, v.mirado, &c, &reglas, &mut Memoria::default())
+                .unwrap();
+            q.pesos["C19USDT"].0.abs()
+        };
+        assert_eq!(quiere(true), 0.);
+        assert!(quiere(false) > 0.);
     }
 
     #[test]

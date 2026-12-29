@@ -977,6 +977,98 @@ fn solo_empresas_no_presta_un_turno_a_monedas_ni_a_otro_subyacente() {
     assert!(comun.respalda(&cierre, T));
 }
 
+#[test]
+fn una_posicion_ajena_se_detecta_antes_de_separar_los_motores() {
+    for (valor, abre) in [("0", true), ("0.01", false), ("ilegible", false)] {
+        let b = plaza();
+        oido::abre(&b.estado_api).empresas = Some(Mapa::from([(S.into(), true)]));
+        let foto = json!({"positions":[{"symbol":"OTRAUSDC","positionAmt":valor}]});
+        let suya = b.separa(CUENTA, &foto.to_string()).unwrap();
+        assert_eq!(suya["positions"], json!([]));
+        assert_eq!(oido::abre(&b.estado_api).permitida(S), abre);
+    }
+}
+
+#[test]
+fn una_posicion_manual_corta_las_altas_del_otro_motor_y_no_el_cierre() {
+    for q in [0., 0.01, -0.01] {
+        let (mut seis, mut bolsa) = dos_motores(Some(14.));
+        let nombre = "C00USDT";
+        oido::abre(&seis.comun).empresas = Some(Mapa::from([(nombre.into(), true)]));
+        let alta = decidir_en(&mut bolsa, T, &cuenta(0., 50.), &[(nombre, 0.1)]).remove(0);
+        decidir_en(&mut seis, T, &cuenta(q, 50.), &[(S, q)]);
+        let c = oido::abre(&bolsa.comun);
+        assert_eq!(c.respalda(&alta, T), q == 0.);
+        assert!(c.respalda(&Pedido::cierre(S, 0.01, 92, None).unwrap(), T));
+    }
+}
+
+#[test]
+fn distingue_el_parcial_de_un_aumento_manual_en_el_mismo_contrato() {
+    for (q, propio) in [(0.1, true), (0.3, false), (-0.1, false)] {
+        let (_, mut m) = dos_motores(Some(14.));
+        oido::abre(&m.comun).empresas = Some(Mapa::from([(S.into(), true)]));
+        let p = decidir_en(&mut m, T, &cuenta(0., 50.), &[(S, 0.2)]).remove(0);
+        m.respuesta(
+            &p,
+            Ok(Respuesta::Parte {
+                llenado: 0.1,
+                sigue: true,
+            }),
+            1,
+        );
+        decidir_en(&mut m, T + 1, &cuenta(q, 50.), &[(S, 0.2)]);
+        assert_eq!(oido::abre(&m.comun).permitida(S), propio);
+    }
+}
+
+/// La cuenta puede llegar de antes del último llenado. Rojo quitando `confirma` de `reconocer`.
+#[test]
+fn una_foto_atrasada_no_hace_ajeno_lo_recien_llenado() {
+    let (_, mut m) = dos_motores(Some(14.));
+    oido::abre(&m.comun).empresas = Some(Mapa::from([(S.into(), true)]));
+    let p = decidir_en(&mut m, T, &cuenta(0., 50.), &[(S, 0.2)]).remove(0);
+    m.respuesta(&p, acuse(&p, "FILLED", 100., 0.2, 0.2), 1);
+    m.resueltas.clear();
+    // Primero la de antes, luego la buena, y al final otra vez la buena con algo comprado a mano.
+    for (t, q, propia) in [
+        (1, 0., true),
+        (2, 0.2, true),
+        (3, 0.2, true),
+        (4, 0.21, false),
+    ] {
+        decidir_en(&mut m, T + t, &cuenta(q, 50.), &[(S, 0.2)]);
+        assert_eq!(oido::abre(&m.comun).permitida(S), propia, "foto {t}");
+    }
+}
+
+/// Lo cerrado sin una foto que lo diga (con el proceso caído, o al cambiar de ronda) no deja permiso para que lo de otro
+/// parezca nuestro. Rojo guardando el tope del que ya no está en la ronda.
+#[test]
+fn lo_que_ya_no_esta_en_la_ronda_no_deja_permiso() {
+    for con_ronda in [true, false] {
+        let (_, mut m) = dos_motores(Some(14.));
+        oido::abre(&m.comun).empresas = Some(Mapa::from([(S.into(), true), ("X".into(), true)]));
+        if con_ronda {
+            decidir_en(&mut m, T, &cuenta(0., 50.), &[(S, 0.2)]);
+        }
+        let d = &mut m.registro.diario;
+        d.autorizadas = Mapa::from([("X".into(), 0.2)]);
+        let mut c = cuenta(0., 50.);
+        for (q, propia) in [(0., true), (0.2, false)] {
+            c.posiciones.insert("X".into(), q);
+            c.posiciones.retain(|_, q| *q != 0.);
+            let mut comun = oido::abre(&m.comun);
+            m.registro.reconocer(&c, &mut comun, m.ronda.as_ref());
+            assert_eq!(
+                comun.permitida("X"),
+                propia,
+                "con ronda {con_ronda}, lleva {q}"
+            );
+        }
+    }
+}
+
 // Quitar la inserción en reservas deja gastar los últimos 40 dos veces.
 #[test]
 fn los_ultimos_cuarenta_se_reservan_hasta_la_cancelacion() {
@@ -1261,6 +1353,27 @@ fn la_reserva_necesita_respaldo_hasta_salir() {
     assert!(!comun.respalda(&p, T + 1));
 }
 
+#[test]
+fn con_empresas_la_reserva_incluye_el_libro_y_la_palanca_de_cada_uno() {
+    let (_, mut bolsa) = dos_motores(Some(14.));
+    let mut c = cuenta(0., 50.);
+    c.ajeno = 35.;
+    c.palancas.insert(S.into(), 10);
+    c.tramos = Arc::new(tramos_simulados([S.to_owned()], 20, 1000.).unwrap());
+    oido::abre(&bolsa.comun).empresas = Some(Mapa::from([(S.into(), true)]));
+    let p = decidir_en(&mut bolsa, T, &c, &[(S, 0.5)]).remove(0);
+    let mut comun = oido::abre(&bolsa.comun);
+    comun.fotos[1].posiciones.insert(S.into(), 0.25);
+    comun.fotos[1].iniciales.insert(S.into(), 5.);
+    assert!(comun.respalda(&p, T)); // 35 + máximo(5, 50/10)
+    comun.fotos[1].ajeno = 35.01;
+    assert!(!comun.respalda(&p, T));
+    comun.fotos[1].ajeno = 35.;
+    comun.fotos[1].palancas.insert(S.into(), 5);
+    assert!(!comun.respalda(&p, T));
+    assert!(comun.respalda(&Pedido::cierre(S, 0.25, 98, None).unwrap(), T));
+}
+
 // Sin esperar al PUT dudoso, el GET que se le adelanta presta 30 antes de tiempo.
 #[test]
 fn un_get_temprano_no_desarma_una_ampliacion_en_viaje() {
@@ -1332,6 +1445,47 @@ fn el_get_temprano_deja_quitar_sin_prestar_el_aumento() {
             );
             assert!(a.contrastar_cuenta && oido::abre(&a.comun).reservas.is_empty());
         }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn la_empresa_necesita_tarifa_y_pago_vigentes_y_sitio_para_ambos() {
+    for (q, espera, tasa, vence, vale) in [
+        (0.49, "0", "0.0001", T + 1000, true),
+        (0.50, "0", "0.0001", T + 1000, false),
+        (0.49, "0.0001", "0.0001", T + 1000, false),
+        (0.49, "0", "-0.03", T + 1000, false),
+        (0.49, "0", "ilegible", T + 1000, false),
+        (0.49, "0", "0", T, false),
+    ] {
+        let (_, mut m) = dos_motores(Some(1.));
+        let mut b = plaza();
+        b.estado_api = m.comun.clone();
+        oido::abre(&m.comun).empresas = Some(Mapa::from([(S.into(), true)]));
+        let p = decidir_en(&mut m, T, &cuenta(0., 50.), &[(S, q)]).remove(0);
+        responder(
+            &b,
+            COMISION,
+            Ok(json!({"symbol":S,"makerCommissionRate":espera,
+            "takerCommissionRate":"0.0004"})
+            .to_string()),
+        );
+        b.apunta_comisiones().await;
+        b.papel = Papel::Monedas;
+        responder(
+            &b,
+            INDICES,
+            Ok(json!([{"symbol":S,"markPrice":"100","time":T,
+            "lastFundingRate":tasa,"nextFundingTime":vence}])
+            .to_string()),
+        );
+        responder(&b, ABIERTAS, Ok("[]".into()));
+        responder(&b, CONDICIONALES, Ok("[]".into()));
+        b.revisar_marcas().await;
+        let c = oido::abre(&m.comun);
+        assert_eq!(c.respalda(&p, T), vale);
+        assert!(!c.respalda(&p, T + 1000));
+        assert!(c.respalda(&Pedido::cierre(S, 0.1, 19, None).unwrap(), T + 1000));
     }
 }
 
@@ -1538,6 +1692,170 @@ fn perder_la_banda_no_cancela_un_cierre_en_libro() {
         .unwrap();
     assert!(ordenes.is_empty() && m.ronda.is_some());
     assert_eq!(m.ronda.as_ref().unwrap().filtros[0].banda, (0., 0.));
+}
+
+#[tokio::test(start_paused = true)]
+async fn otra_clave_con_ordenes_impide_abrir_aunque_imite_el_prefijo() {
+    for (normales, condicionales, deja) in [
+        (json!([]), json!([]), true),
+        (
+            json!([{"symbol": S, "clientOrderId":"manual"}]),
+            json!([]),
+            false,
+        ),
+        (
+            json!([{"symbol": S, "clientOrderId":"bolsa-v1-77"}]),
+            json!([]),
+            false,
+        ),
+        (
+            json!([]),
+            json!([{"symbol":"OTRAUSDT","clientAlgoId":"ajena"}]),
+            false,
+        ),
+        (json!([]), json!({}), false),
+    ] {
+        let mut b = plaza();
+        b.papel = Papel::Monedas;
+        let (_, mut bolsa) = dos_motores(Some(14.));
+        b.estado_api = bolsa.comun.clone();
+        oido::abre(&bolsa.comun).empresas = Some(Mapa::from([(S.into(), true)]));
+        let c = cuenta(0., 50.);
+        let previa = decidir_en(&mut bolsa, T, &c, &[(S, 0.1)]).remove(0);
+        responder(
+            &b,
+            INDICES,
+            Ok(json!([{"symbol":S,"markPrice":"100","time":T}]).to_string()),
+        );
+        responder(&b, ABIERTAS, Ok(normales.to_string()));
+        responder(&b, CONDICIONALES, Ok(condicionales.to_string()));
+        b.revisar_marcas().await;
+        let cierre = Pedido::cierre(S, 0.1, 18, None).unwrap();
+        {
+            let comun = oido::abre(&bolsa.comun);
+            assert_eq!(comun.respalda(&previa, T), deja);
+            assert!(comun.respalda(&cierre, T));
+        }
+        if deja {
+            // Una lectura buena no tapa la que falla treinta segundos después, y la siguiente buena vuelve a dejar.
+            for (lista, deja) in [(json!({}), false), (json!([]), true)] {
+                advance(Duration::from_secs(31)).await;
+                let marca = json!([{"symbol":S,"markPrice":"100","time":T}]);
+                responder(&b, INDICES, Ok(marca.to_string()));
+                responder(&b, ABIERTAS, Ok(lista.to_string()));
+                if deja {
+                    responder(&b, CONDICIONALES, Ok("[]".into()));
+                }
+                b.revisar_marcas().await;
+                assert_eq!(oido::abre(&bolsa.comun).respalda(&previa, T), deja);
+            }
+            advance(Duration::from_secs(60)).await;
+            let comun = oido::abre(&bolsa.comun);
+            assert!(!comun.respalda(&previa, T));
+            assert!(comun.respalda(&cierre, T));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn la_nuestra_que_sigue_puesta_sin_cambiar_no_se_toma_por_ajena() {
+    let mut b = plaza();
+    b.papel = Papel::Monedas;
+    let (_, mut bolsa) = dos_motores(Some(14.));
+    b.estado_api = bolsa.comun.clone();
+    oido::abre(&bolsa.comun).empresas = Some(Mapa::from([(S.into(), true)]));
+    let p = decidir_en(&mut bolsa, T, &cuenta(0., 50.), &[(S, 0.1)]).remove(0);
+    oido::abre(&bolsa.comun)
+        .revision
+        .recordar(&bolsa.registro, 1);
+    let id = format!("{}{}", oido::PREFIJO_BOLSA, p.id);
+    for _ in 0..10 {
+        advance(Duration::from_secs(31)).await;
+        let marca = json!([{"symbol":S,"markPrice":"100","time":T}]);
+        responder(&b, INDICES, Ok(marca.to_string()));
+        let puesta = json!([{"symbol": S, "clientOrderId": id}]);
+        responder(&b, ABIERTAS, Ok(puesta.to_string()));
+        responder(&b, CONDICIONALES, Ok("[]".into()));
+        b.revisar_marcas().await;
+        assert!(oido::abre(&bolsa.comun).respalda(&p, T));
+    }
+}
+
+/// El caso que debe fallar: que, al volver las listas tras un corte de dos minutos y medio, la que seguía puesta parezca de
+/// otro y no se vuelva a abrir nada.
+#[tokio::test(start_paused = true)]
+async fn la_nuestra_sigue_siendo_nuestra_tras_un_corte_de_las_listas() {
+    let mut b = plaza();
+    b.papel = Papel::Monedas;
+    let (_, mut bolsa) = dos_motores(Some(14.));
+    b.estado_api = bolsa.comun.clone();
+    oido::abre(&bolsa.comun).empresas = Some(Mapa::from([(S.into(), true)]));
+    let p = decidir_en(&mut bolsa, T, &cuenta(0., 50.), &[(S, 0.1)]).remove(0);
+    oido::abre(&bolsa.comun)
+        .revision
+        .recordar(&bolsa.registro, 1);
+    let id = format!("{}{}", oido::PREFIJO_BOLSA, p.id);
+    let puesta = json!([{"symbol": S, "clientOrderId": id}]).to_string();
+    let mira = async |ordenes: Resultado<String>| {
+        advance(Duration::from_secs(31)).await;
+        let marca = json!([{"symbol":S,"markPrice":"100","time":T}]);
+        responder(&b, INDICES, Ok(marca.to_string()));
+        let llega = ordenes.is_ok();
+        responder(&b, ABIERTAS, ordenes);
+        if llega {
+            responder(&b, CONDICIONALES, Ok("[]".into()));
+        }
+        b.revisar_marcas().await;
+        oido::abre(&bolsa.comun).respalda(&p, T)
+    };
+    assert!(mira(Ok(puesta.clone())).await);
+    for _ in 0..5 {
+        assert!(!mira(Err("red caída".into())).await);
+    }
+    assert!(mira(Ok(puesta.clone())).await);
+    // Cuando ya no está en el diario le quedan dos minutos, y después ya no es nuestra.
+    bolsa.registro.pendientes.clear();
+    oido::abre(&bolsa.comun)
+        .revision
+        .recordar(&bolsa.registro, 1);
+    for _ in 0..5 {
+        assert!(!mira(Err("red caída".into())).await);
+    }
+    assert!(!mira(Ok(puesta)).await);
+    assert!(oido::abre(&bolsa.comun).revision.ajena);
+}
+
+#[test]
+fn lo_que_va_al_reves_del_mercado_inclina_al_venderlo() {
+    // Veinte comprados de uno que va con todos y veinte vendidos de uno que va al revés caen a la vez.
+    for (beta, cabe) in [(-1., false), (1., true)] {
+        let (_, m) = dos_motores(Some(14.));
+        let mut c = oido::abre(&m.comun);
+        c.fotos = vec![cuenta(0., 50.); 2];
+        c.lados = Some(LimiteLados {
+            beta: Mapa::from([("AUSDT".into(), 1.), ("BUSDT".into(), beta)]),
+            maximo: 8.,
+            inclina: 0.6,
+            parte: 1.,
+        });
+        for (s, dir) in [("AUSDT", 1.), ("BUSDT", -1.)] {
+            c.marcas.insert(s.into(), (T, 100.));
+            c.reservas.insert(s.into(), (0., 0.2));
+            c.sentidos.insert(s.into(), dir);
+        }
+        for s in ["AUSDT", "BUSDT"] {
+            assert_eq!(c.cabe_el_lado(s, T).is_some(), cabe);
+        }
+    }
+}
+
+#[test]
+fn con_empresas_no_se_adopta_una_orden_de_otro_diario() {
+    let (_, mut m) = dos_motores(Some(14.));
+    oido::abre(&m.comun).empresas = Some(Mapa::from([(S.into(), true)]));
+    m.confirmar(&Abiertas::from([(91, S.into())]), T).unwrap();
+    assert!(!m.registro.pendientes.contains_key(&91));
+    assert!(decidir_en(&mut m, T, &cuenta(0., 50.), &[(S, 0.1)]).is_empty());
 }
 
 // Sin las dos guardas de revisar_marcas se consume la respuesta del motor de monedas.
