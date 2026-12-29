@@ -505,6 +505,56 @@ fn baja(web: &reqwest::blocking::Client, pide: &Pide) -> Resultado<Vec<u8>> {
     Err(format!("{url}: {error}").into())
 }
 
+/// Los pagos de financiación de un día: de cada contrato, en qué hora y la parte que el que compró le paga al que vendió.
+type Pagos = HashMap<(String, i64), f64>;
+
+/// Por el dividendo de una acción hay un segundo pago en el mismo instante, con otro `rateType`: cuentan los dos.
+fn suma_pagos<'a>(filas: impl IntoIterator<Item = &'a Value>) -> Pagos {
+    let mut vistos = BTreeSet::new();
+    let mut p = Pagos::new();
+    for f in filas {
+        let (Some(s), Some(t)) = (f["symbol"].as_str(), f["fundingTime"].as_i64()) else {
+            continue;
+        };
+        let tipo = f["fundingRate"]
+            .as_str()
+            .and_then(|x| x.parse::<f64>().ok());
+        let Some(tipo) = tipo.filter(|x| x.is_finite()) else {
+            continue;
+        };
+        if vistos.insert((s, t, f["rateType"].to_string())) {
+            *p.entry((s.to_owned(), t.div_euclid(HORA))).or_default() += tipo;
+        }
+    }
+    p
+}
+
+/// Los pide a Binance de mil en mil y despacio: deja cien peticiones cada cinco minutos y aquí son seis. A la primera pega, se deja.
+fn pagos_de(dia: NaiveDate) -> Resultado<Pagos> {
+    let web = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()?;
+    let hasta = cero(dia) + 24 * HORA - 1;
+    let (mut desde, mut filas) = (cero(dia), Vec::new());
+    for _ in 0..30 {
+        std::thread::sleep(Duration::from_millis(3_100));
+        let url = format!("https://fapi.binance.com/fapi/v1/fundingRate?startTime={desde}&endTime={hasta}&limit=1000");
+        let r = web.get(url).send()?.error_for_status()?.bytes()?;
+        let pagina: Vec<Value> = serde_json::from_slice(&r)?;
+        let ultimo = pagina.last().and_then(|f| f["fundingTime"].as_i64());
+        let llena = pagina.len() == 1000;
+        filas.extend(pagina);
+        if !llena {
+            return Ok(suma_pagos(&filas));
+        }
+        // El último instante puede seguir en la página que viene: se vuelve a pedir, y lo repetido no cuenta
+        desde = ultimo
+            .filter(|t| *t > desde)
+            .ok_or("la página de pagos no avanza")?;
+    }
+    Err("demasiadas páginas de pagos".into())
+}
+
 type Pide = (&'static str, String, &'static str, NaiveDate);
 
 /// Las velas de un contrato, hora a hora, y lo que valían él y su acción al acabar cada minuto.
@@ -653,6 +703,7 @@ fn prepara(
     guardados: &Path,
     dia: NaiveDate,
     mut info: Value,
+    pagos: &Pagos,
 ) -> Resultado<f64> {
     for d in ["libro", "indice", "cola"] {
         fs::create_dir_all(carpeta.join(d))?;
@@ -672,6 +723,15 @@ fn prepara(
         .map(|(i, s)| (s.as_str(), i))
         .collect();
     precios_de_hoy(todos, cero(dia), &cual, &mut precios)?;
+    for ((s, hora), tipo) in pagos {
+        let k = ANTES as i64 * 24 + hora - cero(dia) / HORA;
+        if let Some(v) = cual
+            .get(s.as_str())
+            .and_then(|i| precios[*i].velas.get_mut(k as usize))
+        {
+            v[7] = *tipo;
+        }
+    }
     // Sin historia o sin precio de su acción no hay nada que simular
     let vale = |p: &Precios| {
         p.velas.iter().any(|v| v[0].is_finite()) && p.minutos.iter().any(|m| m[1].is_finite())
@@ -831,16 +891,18 @@ fn corre(
     })
 }
 
-const CABECERA: &str = "dia,manera,cuenta,fin,gana,cae,juntos,llenas,segundos_buenos";
+const CABECERA: &str = "dia,manera,cuenta,fin,gana,cae,juntos,llenas,segundos_buenos,pagos";
 
-/// Lo escrito hasta ahora: día, manera y cuenta, y el resto de la fila.
+/// Lo escrito hasta ahora: día, manera y cuenta, y el resto de la fila. Las de antes de cobrar los pagos no valen y se repiten.
 fn leidos(ruta: &Path) -> Vec<Vec<String>> {
     let texto = fs::read_to_string(ruta).unwrap_or_default();
     let filas = texto
         .lines()
         .skip(1)
         .map(|l| l.split(',').map(str::to_owned).collect::<Vec<_>>());
-    filas.filter(|v| v.len() == 9).collect()
+    filas
+        .filter(|v| v.len() == CABECERA.split(',').count())
+        .collect()
 }
 
 /// La tabla que se lee: por día, lo que ganó cada manera con cada cuenta, y lo que llevan entre todos.
@@ -853,7 +915,7 @@ fn informe(filas: &[Vec<String>]) -> String {
         }
     }
     let dias: BTreeSet<&String> = filas.iter().map(|f| &f[0]).collect();
-    let mut s = String::from("# El examen de papel, día a día\n\nLo que habría ganado cada manera con el mercado que grabó el portátil, el libro de verdad y un segundo de tardanza. En porcentaje.\n\n| Día |");
+    let mut s = String::from("# El examen de papel, día a día\n\nLo que habría ganado cada manera con el mercado que grabó el portátil, el libro de verdad, un segundo de tardanza y los pagos de financiación y de dividendos. En porcentaje.\n\n| Día |");
     for (m, c) in &columnas {
         s += &format!(" {m}, {c} USD |");
     }
@@ -972,7 +1034,13 @@ fn haz(receta: &Path, pide: Option<NaiveDate>) -> Resultado<()> {
         }
         let carpeta = salida.join(format!("trabajo_{dia}"));
         let hecho = (|| {
-            let bien = prepara(&todos, &carpeta, &guardados, dia, info.clone())?;
+            let pagos = pagos_de(dia).unwrap_or_else(|e| {
+                di(&format!(
+                    "{dia}: sin los pagos de financiación ni los dividendos: {e}"
+                ));
+                Pagos::new()
+            });
+            let bien = prepara(&todos, &carpeta, &guardados, dia, info.clone(), &pagos)?;
             di(&format!(
                 "{dia}: vale el {:.1} % de los segundos",
                 100.0 * bien
@@ -992,6 +1060,7 @@ fn haz(receta: &Path, pide: Option<NaiveDate>) -> Resultado<()> {
                     d.juntos.to_string(),
                     d.llenas.to_string(),
                     format!("{bien:.4}"),
+                    pagos.len().to_string(),
                 ]);
             }
             Resultado::Ok(())
@@ -1357,5 +1426,23 @@ mod pruebas {
         ] {
             assert!(t.contains(x), "{x}");
         }
+    }
+
+    #[test]
+    fn el_pago_del_dividendo_se_suma_y_lo_repetido_no() {
+        let t = 1_795_482_001_000i64;
+        let f = |s: &str, t: i64, x: &str, tipo: &str| json!({"symbol": s, "fundingTime": t, "fundingRate": x, "rateType": tipo});
+        let filas = [
+            f("COSTUSDT", t - 1_000, "0.0001", "FUNDING_RATE"),
+            f("COSTUSDT", t, "-0.0271", "DIVIDEND"),
+            f("COSTUSDT", t, "-0.0271", "DIVIDEND"),
+            f("AAPLUSDT", t + HORA, "0", "FUNDING_RATE"),
+            f("ROTOUSDT", t, "nada", "FUNDING_RATE"),
+        ];
+        let p = suma_pagos(&filas);
+        assert_eq!(p.len(), 2);
+        let hora = t / HORA;
+        assert!((p[&("COSTUSDT".to_owned(), hora)] + 0.027).abs() < 1e-12);
+        assert_eq!(p[&("AAPLUSDT".to_owned(), hora + 1)], 0.0);
     }
 }
