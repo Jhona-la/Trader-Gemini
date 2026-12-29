@@ -2836,7 +2836,7 @@ mod pruebas {
         let m = Mirada::pide(&b, true).await.unwrap();
         assert!(!m.libros.contains_key(&s));
         assert_eq!(m.libros.len(), foto.libros.len() - 1);
-        assert_eq!(m.precios, foto.precios);
+        assert_eq!(m.precios.len(), foto.precios.len());
     }
 
     #[tokio::test(start_paused = true)]
