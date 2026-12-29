@@ -1484,7 +1484,8 @@ fn sin_sitio_en_cada_reemplazo_y_reintento() -> Resultado<()> {
             "cuenta",
         )?;
         let dir = raiz.join("repaso");
-        let leer = || dirige::historia_confirmada(&dir.join("SESIONES.csv"));
+        let bytes = fs::read(&libro)?;
+        let leer = || dirige::historia_confirmada(&dir.join("SESIONES.csv"), &bytes);
         disco::FALLO.set(nombre);
         let fallo = pasada(&raiz, noche, Some(&libro));
         disco::FALLO.set("");
@@ -1493,6 +1494,9 @@ fn sin_sitio_en_cada_reemplazo_y_reintento() -> Resultado<()> {
         pasada(&raiz, noche, Some(&libro))?;
         assert_eq!(leer()?.lines().count(), 4);
         assert_eq!(diario(&dir)?.len(), 1);
+        // Con otro libro, lo que ya está probado no vale
+        let otro = dirige::historia_confirmada(&dir.join("SESIONES.csv"), b"{}");
+        assert!(otro.unwrap_err().to_string().contains("otro libro"));
     }
     Ok(())
 }
