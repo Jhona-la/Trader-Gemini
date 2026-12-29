@@ -38,7 +38,7 @@ type Resultado<T> = Result<T, Box<dyn std::error::Error>>;
 const MINUTO: u64 = 60_000;
 const HORA: u64 = 60 * MINUTO;
 const DIA: u64 = 24 * HORA;
-const VERSION: &str = "e640c935-noche-4";
+const VERSION: &str = "e640c935-noche-5";
 const ESTRATEGIA: &str = "bolsa_abierta";
 
 fn fecha_utc(t: u64) -> Resultado<NaiveDate> {

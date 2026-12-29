@@ -2186,7 +2186,8 @@ impl Bolsa for Grabada {
             c.fotos[0].patrimonio = e.patrimonio();
         }
         let mut patrimonio = e.patrimonio();
-        if let Some(c) = self.canal() {
+        // La cuenta de verdad va con la marca aunque los precios lleguen por el canal
+        if let (Some(c), None) = (self.canal(), &e.marca) {
             let m = c.grabada().unwrap_or_default();
             patrimonio = e.saldo;
             for (s, &(q, p)) in abiertas.clone() {
@@ -3150,6 +3151,26 @@ pub(super) mod pruebas_cola {
             assert_eq!(b.al_dia().mejor(0, &b), Some((98., 101.)));
         })
         .await;
+    }
+
+    // Se oye un trato a 99 con la marca en 100: la cuenta de Binance sigue a la marca.
+    #[tokio::test(start_paused = true)]
+    async fn la_cuenta_va_con_la_marca_aunque_se_oigan_los_tratos() {
+        for (hay, gana) in [(true, 0.0), (false, -2.0)] {
+            let mut b = dos(true);
+            let e = b.estado.get_mut().unwrap();
+            e.marca = hay.then(|| Marca::nueva(2));
+            e.posiciones[0] = (2.0, 100.0);
+            let saldo = e.saldo;
+            b.reproduce(async {
+                let (_, mut rx) = b.canal().unwrap().sigue_precios(None).unwrap();
+                assert_eq!(rx.recv().await.unwrap().2, 99.);
+                hasta(&b, 500).await;
+                let c = b.cuenta(false).await.unwrap();
+                assert_eq!(c.patrimonio - saldo, gana);
+            })
+            .await;
+        }
     }
 
     // Sin leer la primera foto de la hora siguiente, el último aviso llega 280 ms tarde.

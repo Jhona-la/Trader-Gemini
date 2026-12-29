@@ -319,8 +319,10 @@ fn escenario(raiz: &Path, caso: Caso) -> Resultado<NaiveDate> {
     }
     guarda_json(
         &salidas.join(format!("llenados-{desde}.json")),
-        &json!({"desde":desde,"hasta":hasta-MINUTO,"inicial":{},"cierre":{},"ordenes":[],"ejecuciones":[],
-            "pagos":pagan(desde, hasta - MINUTO, 0.),"empieza":[1000.,false,0]}),
+        &json!({"desde":desde,"hasta":hasta-MINUTO,"inicial":{},"cierre":{},
+            "ordenes":[["X07USDT","a",1.,0.],["X07USDT","b",-1.,0.]],
+            "ejecuciones":[[desde+1,"X07USDT","a","1",1.,50.,0.],[desde+2,"X07USDT","b","2",-1.,60.,0.]],
+            "pagos":pagan(desde, hasta - MINUTO, 0.),"cobros":[],"empieza":[1000.,false,0]}),
     )?;
     fs::write(salidas.join("salida_20260913_190000.txt"), texto)?;
     if matches!(caso, Caso::Completa | Caso::Invierno) {
@@ -1136,6 +1138,69 @@ fn falta_una_compra_con_patrimonio_igual() -> Resultado<()> {
     Ok(())
 }
 
+/// La cuenta es de los dos motores: la noche sólo cuenta lo que ganaron estos contratos, con lo que se cobró por mantenerlos y lo
+/// que se lleva al acabar a su marca.
+#[test]
+fn lo_que_gana_el_otro_motor_no_es_de_la_noche() -> Resultado<()> {
+    let raiz = temporal()?;
+    let noche = escenario(&raiz, Caso::Completa)?;
+    let salidas = raiz.join("salidas");
+    let ruta = salidas.join("salida_20260913_190000.txt");
+    fs::write(
+        &ruta,
+        fs::read_to_string(&ruta)?.replace("1010.0000", "870.0000"),
+    )?;
+    let (inicio, fin) = corrida::ventana(noche)?;
+    let archivo = salidas.join(format!("llenados-{inicio}.json"));
+    let o = corrida::Opciones::lee(&salidas.join("configuracion.json"), &salidas)?;
+    let original: Value = lee_json(&archivo)?;
+    let lee = |cambia: &dyn Fn(&mut Value)| -> Resultado<f64> {
+        let mut x = original.clone();
+        cambia(&mut x);
+        guarda_json(&archivo, &x)?;
+        Ok(corrida::lectura(&salidas, &o, inicio, fin)?.final_real)
+    };
+    assert_eq!(lee(&|_| ())?, 1010.);
+    // Compra dos a 50, cuesta diez centavos, paga un 1 % a las ocho, vende una a 60 y acaba con otra, que está a 58
+    let ocho = inicio / DIA * DIA + 8 * HORA + 3;
+    let con = |tipo: f64, cobros: Value, marca: f64| {
+        move |x: &mut Value| {
+            x["ordenes"] = json!([["OTRO", "a", 2., 0.1], ["OTRO", "b", -1., 0.]]);
+            x["ejecuciones"] = json!([
+                [inicio + 1, "OTRO", "a", "1", 2., 50., 0.1],
+                [ocho + 1, "OTRO", "b", "2", -1., 60., 0.]
+            ]);
+            x["pagos"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!([ocho, "OTRO", tipo]));
+            x["cobros"] = cobros.clone();
+            x["cierre"] = json!({"OTRO": [1., marca]});
+        }
+    };
+    let bien = json!([[ocho, "OTRO", -1.]]);
+    // Falta decir que acaba con una puesta: la salida dice cero
+    let dice = |r: Resultado<f64>, que: &str| {
+        let e = r.unwrap_err().to_string();
+        assert!(e.contains(que), "{e}");
+    };
+    dice(lee(&con(0.01, bien.clone(), 58.)), "inventario");
+    let t = fs::read_to_string(&ruta)?;
+    let i = t.rfind("posiciones=0").unwrap();
+    fs::write(&ruta, format!("{}posiciones=1{}", &t[..i], &t[i + 12..]))?;
+    let fin_real = lee(&con(0.01, bien.clone(), 58.))?;
+    assert!((fin_real - (1000. - 100. - 0.1 - 1. + 60. + 58.)).abs() < 1e-9);
+    dice(lee(&con(0.01, bien.clone(), 0.)), "posición final");
+    dice(lee(&con(0.01, json!([]), 58.)), "pagó por mantener");
+    dice(lee(&con(-0.01, bien.clone(), 58.)), "pagó por mantener");
+    dice(lee(&con(0., bien.clone(), 58.)), "pagó por mantener");
+    let doble = json!([[ocho, "OTRO", -1.], [ocho, "OTRO", -1.]]);
+    dice(lee(&con(0.01, doble, 58.)), "repetido");
+    let de_nadie = json!([[ocho, "OTRO", -1.], [ocho, "NADIE", -1.]]);
+    dice(lee(&con(0.01, de_nadie, 58.)), "cobro sin pago");
+    Ok(())
+}
+
 #[test]
 fn tres_noches_en_dolares() -> Resultado<()> {
     for (r, s, razon, error) in [
@@ -1182,11 +1247,11 @@ fn revalidar_retira_ambas_vistas() -> Resultado<()> {
                 }
             }
         } else {
-            let p = raiz.join("salidas/salida_20260913_190000.txt");
-            let mut t = fs::read_to_string(&p)?;
-            let i = t.rfind("1010.0000").unwrap();
-            t.replace_range(i..i + 4, "1011");
-            fs::write(p, t)?;
+            let desde = corrida::ventana(noche)?.0;
+            let p = raiz.join(format!("salidas/llenados-{desde}.json"));
+            let mut x: Value = lee_json(&p)?;
+            x["ejecuciones"][1][5] = json!(61.);
+            guarda_json(&p, &x)?;
         }
         for _ in 0..2 {
             assert!(repetir().is_err());
