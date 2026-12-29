@@ -181,14 +181,13 @@ impl<'a> Lector<'a> {
             let datos = self
                 .pedir(ruta, &format!("{consulta}&limit=1000"), peso, privada)
                 .await
-                .map_err(|motivo| {
+                .inspect_err(|motivo| {
                     // Solo nombre ya filtrado, número y motivo estático.
                     let _ = writeln!(
                         io::stderr().lock(),
                         "{nombre}, página {}: {motivo}",
                         paginas.len() + 1
                     );
-                    motivo
                 })?;
             let filas = datos
                 .as_array()
