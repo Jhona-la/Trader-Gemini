@@ -539,7 +539,7 @@ async fn un_salto_que_solo_falla_por_costes_impide_lista() {
 /// Lo justo para quedarse sin nada no es aguantar.
 #[tokio::test]
 async fn quedarse_a_cero_tras_el_salto_no_es_aguantar() {
-    let con_saldo = |saldo: String| async move {
+    let con_saldo = |saldo: String, invertir: bool| async move {
         let mut d = buena();
         let c = &mut d[CUENTA];
         for campo in [
@@ -556,18 +556,23 @@ async fn quedarse_a_cero_tras_el_salto_no_es_aguantar() {
         }
         d["salto"] = json!(0.05);
         d["cesta"] = json!((0..14)
-            .map(|i| (format!("C{i:02}USDT"), -50., 1.))
+            .map(|i| (format!("C{i:02}USDT"), -49. - (i % 3) as f64, 1.))
             .collect::<Vec<_>>());
+        if invertir {
+            d["cesta"].as_array_mut().unwrap().reverse();
+        }
         hoja(d).await
     };
-    let h = con_saldo("100".into()).await;
+    let h = con_saldo("100".into(), false).await;
     let texto = h.markdown();
     let sobra = texto.split("un pago adverso · ").nth(1).unwrap();
     let sobra: f64 = sobra.split(" USDT").next().unwrap().parse().unwrap();
     assert!(sobra > 1. && h.cuenta["resiste_salto"] == true, "{texto}");
     for (queda, aguanta) in [(0., false), (0.005, false), (0.02, true)] {
-        let h = con_saldo(format!("{:.4}", 100. - sobra + queda)).await;
-        assert_eq!(h.cuenta["resiste_salto"], aguanta, "{queda}");
+        for invertir in [false, true] {
+            let h = con_saldo(format!("{:.4}", 100. - sobra + queda), invertir).await;
+            assert_eq!(h.cuenta["resiste_salto"], aguanta, "{queda} {invertir}");
+        }
     }
 }
 

@@ -1587,6 +1587,33 @@ mod tests {
         assert!(matches!(v[..], [Mandato::Poner { .. }]), "{v:?}");
     }
 
+    #[test]
+    fn el_salto_con_meta_nueva_o_llenado_anterior() {
+        for parcial in [false, true] {
+            let mut m = una(0.0);
+            if parcial {
+                m.quiero(0, 1.0);
+                let orden = m.segundo(0, &libro(0), &[1.0], false);
+                assert!(matches!(orden[..], [Mandato::Poner { id: 7, .. }]));
+            }
+            m.quiero(0, 0.05);
+            m.coge(0, 250.0, 2.7 / 99.0);
+            let _ = m.segundo(1000, &libro(1000), &[f64::NAN], false);
+            if parcial {
+                // La compra vieja se llena en parte al retirarla. Quedan 0,049.
+                m.parte(0, 7, 0.001, false);
+                assert_eq!(m.posicion(0), 0.001);
+            } else {
+                m.quiero(0, 0.06);
+            }
+            let mut l = libro(2000);
+            l[0].compra = 103.0;
+            l[0].venta = 105.0;
+            let v = m.segundo(2000, &l, &[f64::NAN], false);
+            assert!(!v.iter().any(|x| matches!(x, Mandato::Coger { .. })));
+        }
+    }
+
     /// Se decide con el libro en 99 y 101 y la orden no llega a salir. Medio dólar después todavía compensa, y el último precio es
     /// el de antes. Los casos que deben fallar: que el mercado salte dos dólares y se pague el salto además de lo que prometía, y
     /// que baje uno, vuelva, y se pague otra vez lo de antes.
