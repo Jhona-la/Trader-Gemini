@@ -106,12 +106,13 @@ struct Viva {
 }
 
 /// Lo que no espera en el libro: hasta estos dólares, y pagando como mucho esto por encima de lo que costaría esperando, en tanto
-/// por uno. Con el instante en que se miró por primera vez.
+/// por uno. Con el instante en que se miró por primera vez y el último precio que ha merecido la pena desde entonces.
 #[derive(Clone, Copy, Debug)]
 struct Golpe {
     dolares: f64,
     mas: f64,
     desde: Option<u64>,
+    tope: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -264,6 +265,7 @@ impl Mesa {
             dolares,
             mas,
             desde: None,
+            tope: None,
         });
     }
 
@@ -376,6 +378,7 @@ impl Mesa {
             l.coge = (l.coge)
                 .map(|g| Golpe {
                     desde: g.desde.or(Some(ahora_ms)),
+                    tope: falta.map_or(g.tope, |f| hasta_donde(g, f.0, libro)),
                     ..g
                 })
                 .filter(|g| (g.desde).is_some_and(|t| ahora_ms.saturating_sub(t) < COGE_MS));
@@ -383,7 +386,7 @@ impl Mesa {
             // no hubiera se quedaría sin orden hasta el ciclo siguiente
             let caben = cupo.is_none_or(|q| q.abrir > 1);
             let coge = (l.coge.zip(falta)).filter(|_| !freno && caben);
-            let coge = coge.and_then(|(g, falta)| de_golpe(g, falta, regla, libro, real));
+            let coge = coge.and_then(|(g, falta)| de_golpe(g, falta, regla, real));
             // una orden viva se deja acabar aunque su resto ya no llegue al mínimo
             let lado = hacia_la_meta.map(|v| v.lado).or(falta.map(|f| f.0));
             let quiere = match lado {
@@ -555,6 +558,21 @@ fn signo(lado: Lado) -> f64 {
     }
 }
 
+/// El último precio que merece la pena: lo que costaría esperando ahora y lo que promete de más, y nunca más de lo que ya se
+/// había visto desde que se decidió. Así, si el mercado salta antes de que la orden salga, el salto no se paga.
+fn hasta_donde(golpe: Golpe, lado: Lado, suyo: Cotizacion) -> Option<f64> {
+    let s = signo(lado);
+    let espera = match lado {
+        Lado::Compra => suyo.compra,
+        Lado::Venta => suyo.venta,
+    };
+    let ahora = Some(espera * (1.0 + s * golpe.mas)).filter(|x| *x > 0.0);
+    match (golpe.tope, ahora) {
+        (Some(antes), Some(ahora)) => Some(s * (s * antes).min(s * ahora)),
+        (antes, ahora) => ahora.or(antes),
+    }
+}
+
 /// De lo que `falta` por abrir, lo que cuesta hasta esos dólares al otro lado del libro: lado, cantidad y el último precio que
 /// merece la pena. Así se lleva también lo que haya detrás del mejor, y nunca paga más de lo que promete de sobra. Sin saber el
 /// escalón, sólo el mejor. `None` si no da para una orden o si el otro lado está demasiado lejos.
@@ -562,15 +580,14 @@ fn de_golpe(
     golpe: Golpe,
     (lado, cantidad, solo_reduce): (Lado, f64, bool),
     regla: Regla,
-    suyo: Cotizacion,
     libro: Cotizacion,
 ) -> Option<(Lado, f64, f64)> {
-    let (contra, espera) = match lado {
-        Lado::Compra => (libro.venta, suyo.compra),
-        Lado::Venta => (libro.compra, suyo.venta),
+    let contra = match lado {
+        Lado::Compra => libro.venta,
+        Lado::Venta => libro.compra,
     };
     let s = signo(lado);
-    let sobra = s * (espera * (1.0 + s * golpe.mas) - contra);
+    let sobra = s * (golpe.tope? - contra);
     let detras = if regla.escalon > 0.0 {
         (sobra / regla.escalon + 1e-6).floor() * regla.escalon
     } else {
@@ -1567,6 +1584,41 @@ mod tests {
         m.coge(0, 5.06, 2.7 / 100.5);
         let v = m.segundo(0, &libro(0), &[f64::NAN], false);
         assert!(matches!(v[..], [Mandato::Poner { .. }]), "{v:?}");
+    }
+
+    /// Se decide con el libro en 99 y 101 y la orden no llega a salir. Medio dólar después todavía compensa, y el último precio es
+    /// el de antes. Los casos que deben fallar: que el mercado salte dos dólares y se pague el salto además de lo que prometía, y
+    /// que baje uno, vuelva, y se pague otra vez lo de antes.
+    #[test]
+    fn lo_que_salta_antes_de_salir_no_se_paga() {
+        let regla = Regla {
+            escalon: 0.5,
+            ..REGLA
+        };
+        // Lo que se mueve el libro cada segundo, y lo que se paga por encima del medio de antes
+        let salta = [(0.0, Some(2.0)), (0.5, Some(2.0)), (2.0, None)];
+        let vuelve = [(0.0, Some(2.0)), (-1.0, Some(1.0)), (0.0, Some(1.0))];
+        for (lado, espera) in [(Lado::Compra, 99.5), (Lado::Venta, 100.5)] {
+            for pasos in [salta, vuelve] {
+                let mut m = Mesa::nueva(vec![regla], &[0.0], 7).unwrap();
+                m.quiero(0, 5.0 * signo(lado));
+                m.coge(0, 250.0, 2.7 / espera);
+                for (k, (x, paga)) in pasos.into_iter().enumerate() {
+                    let mut l = libro(1000 * k as u64);
+                    l[0].compra += x * signo(lado);
+                    l[0].venta += x * signo(lado);
+                    let v = m.segundo(1000 * k as u64, &l, &[f64::NAN], false);
+                    let hasta = match v[..] {
+                        [Mandato::Coger { id, precio, .. }] => {
+                            m.no_salio(0, id);
+                            Some((precio - 100.0) * signo(lado))
+                        }
+                        _ => None,
+                    };
+                    assert_eq!(hasta, paga, "{x} {v:?}");
+                }
+            }
+        }
     }
 
     /// El libro va de 99 a 101. El caso que debe fallar: que lo que más promete espere en el libro como los demás, que coja más de
