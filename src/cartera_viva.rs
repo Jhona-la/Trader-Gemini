@@ -9522,7 +9522,7 @@ mod pruebas {
                 serde_json::json!({"numero":2,"desde":2000,"entorno":{"TG_CARTERA_HASTA":"9000000"}}),
             ),
         ];
-        let cambios = Cambios::grabados(&c, &Mapa::new(), &versiones)
+        let cambios = Cambios::grabados(&c, &Mapa::new(), &versiones, 0)
             .unwrap()
             .unwrap();
         // El primero se dejó tarde: vale desde que entró, no desde la hora que pedía
@@ -9533,6 +9533,22 @@ mod pruebas {
         assert_eq!(segundo.hasta, Some(9000000));
         assert_eq!(segundo.ajustes.en_uno, Some(0.5));
         assert!(cambios.completo());
+        // El que alargó la corrida horas antes de empezar a repetir ya manda, aunque el plazo de entonces esté a punto de vencer
+        let c = Configuracion {
+            hasta: Some(4_000_000),
+            ..c
+        };
+        let valores = Mapa::from([("TG_CARTERA_HASTA".into(), "4000000".into())]);
+        let mut largas = versiones.clone();
+        largas[0].0 = largas[0].0.replace("None", "Some(4000000)");
+        for (empieza, manda, hasta) in [(3_999_000, 2, 9_000_000), (1500, 1, 4_000_000)] {
+            let cambios = Cambios::grabados(&c, &valores, &largas, empieza)
+                .unwrap()
+                .unwrap();
+            let p = cambios.tomar(empieza, 0).unwrap();
+            assert_eq!((p.hecho.numero, p.hasta), (manda, Some(hasta)));
+            assert_eq!(cambios.completo(), manda == 2);
+        }
         // Uno que entra antes que el anterior o antes de su hora no pudo hacerse así, y sin la hora en que entró no se sabe
         for (a, b) in [
             ("desde=2000 entra=2000", "desde=1000 entra=1400"),
@@ -9545,7 +9561,11 @@ mod pruebas {
             if a.starts_with("desde") {
                 mal[1].1["desde"] = serde_json::json!(1000);
             }
-            assert!(Cambios::grabados(&c, &Mapa::new(), &mal).is_err(), "{b}");
+            assert!(
+                Cambios::grabados(&Configuracion { hasta: None, ..c }, &Mapa::new(), &mal, 0)
+                    .is_err(),
+                "{b}"
+            );
         }
     }
 

@@ -329,7 +329,7 @@ impl Opciones {
         let una = |r: Option<&std::sync::Arc<cartera::Repartidor>>| -> Resultado<Ensayo> {
             let trabajo = carpeta.join(format!("motor-{}", uuid::Uuid::now_v7()));
             fs::create_dir(&trabajo)?;
-            let cambios = cartera::Cambios::grabados(&comun, &self.valores, &c.cambios)?;
+            let cambios = cartera::Cambios::grabados(&comun, &self.valores, &c.cambios, c.desde)?;
             let config = cartera::Configuracion {
                 cambia: cambios.as_ref(),
                 estado: &trabajo.join("estado.json"),

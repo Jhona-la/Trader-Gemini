@@ -93,12 +93,14 @@ pub(super) struct Lector {
 }
 
 impl Cambios {
-    /// Reconstruye los lotes en orden, sin sondeo ni entorno del ordenador actual.
+    /// Reconstruye los lotes en orden, sin sondeo ni entorno del ordenador actual. Los que ya habían entrado a la hora en que se
+    /// `empieza` mandan desde el principio, con su plazo, sin volver a pedir permiso.
     #[cfg(feature = "repaso-noche")]
     pub fn grabados(
         c: &Configuracion<'_>,
         valores: &BTreeMap<String, String>,
         versiones: &[(String, Value)],
+        empieza: u64,
     ) -> Resultado<Option<Self>> {
         if versiones.is_empty() {
             return Ok(None);
@@ -152,9 +154,14 @@ impl Cambios {
             lotes.push_back(p);
         }
         let ultimo_grabado = lotes.back().unwrap().hecho.numero;
+        let mut vigente = None;
+        while lotes.front().is_some_and(|p| p.desde <= empieza) {
+            vigente = lotes.pop_front();
+        }
         let pendiente = lotes.pop_front();
         *oido::abre(&cambios.cola) = Cola {
-            anterior: c.hasta,
+            anterior: vigente.as_ref().map_or(c.hasta, |p| p.hasta),
+            vigente,
             pendiente,
             ultimo_grabado,
             siguientes: lotes,
