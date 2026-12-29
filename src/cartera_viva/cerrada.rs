@@ -348,6 +348,9 @@ impl Lados {
     }
 }
 
+/// Desde que la bolsa vuelve de un fin de semana o de una fiesta, a las ocho de la tarde de Nueva York, hasta las siete.
+const VUELVE_MS: u64 = 11 * HORA_MS;
+
 /// Lo que hace falta para rehacer los pesos con otro precio.
 pub(super) struct Vivo {
     pub(super) regla: Regla,
@@ -363,6 +366,8 @@ pub(super) struct Vivo {
     pub(super) mirado: u64,
     /// La parte de la cuenta con la que se decidió por última vez. Con cero sólo se suelta.
     pub(super) parte: f64,
+    /// Y el dinero que trabajaba como mucho.
+    pub(super) trabaja: f64,
     #[cfg(test)]
     pub(super) notas: Option<Mutex<Vec<bolsa_abierta::Nota>>>,
 }
@@ -427,11 +432,16 @@ impl Vivo {
         self.abierta() || self.asia.is_some()
     }
 
-    /// El dinero con el que se hacen todas sus cuentas: el de la cartera, o la parte que diga la regla. Si no se abre nada, lo que
-    /// se lleva se suelta con las cuentas de siempre.
-    pub(super) fn dinero(&self, cuenta: &Cuenta) -> f64 {
+    /// El dinero que es suyo: el de la cartera, o la parte que diga la regla. Con éste se elige qué escalón manda. Si no se abre
+    /// nada, lo que se lleva se suelta con las cuentas de siempre.
+    fn suyo(&self, cuenta: &Cuenta) -> f64 {
         let parte = if self.parte > 0.0 { self.parte } else { 1.0 };
         reparto::parte_cartera(cuenta.patrimonio) * parte
+    }
+
+    /// El dinero con el que se hacen todas sus cuentas: el suyo, hasta lo que diga su escalón que trabaja como mucho.
+    pub(super) fn dinero(&self, cuenta: &Cuenta) -> f64 {
+        self.suyo(cuenta).min(self.trabaja)
     }
 
     /// Lo más que se añade a un contrato de una vez con esta cuenta, en dólares, si ahora se entra por partes.
@@ -470,15 +480,19 @@ impl Vivo {
         memoria: &mut Memoria,
     ) -> Resultado<Quieren> {
         let antes = (self.manda, memoria.manda, self.cierra, memoria.cierra);
-        let era = self.parte;
+        let era = (self.parte, self.trabaja);
         self.parte =
             (self.ajustes.repartidor.as_ref()).map_or(1.0, |r| r.pone(self.abierta(), ahora));
-        let capital = self.dinero(cuenta);
+        let capital = self.suyo(cuenta);
         self.al_dinero(capital, memoria);
+        let vuelve = regla::cerrada(ahora.saturating_sub(VUELVE_MS));
+        self.trabaja = (self.manda.trabaja)
+            .filter(|_| self.abierta() && !vuelve)
+            .unwrap_or(f64::INFINITY);
         let q = self.pesos(mirada, ahora, cuenta, reglas, memoria);
         if q.is_err() {
             (self.manda, memoria.manda, self.cierra, memoria.cierra) = antes;
-            self.parte = era;
+            (self.parte, self.trabaja) = era;
             return q;
         }
         if memoria.manda != antes.1 {
@@ -1222,6 +1236,7 @@ pub(super) fn seleccion(
         nombres: velas.iter().map(|(s, _)| (*s).clone()).collect(),
         mirado: 0,
         parte: 1.0,
+        trabaja: f64::INFINITY,
         #[cfg(test)]
         notas: std::env::var_os("TG_SIMULA_ORDENES").map(|_| Mutex::default()),
     })
@@ -1314,6 +1329,7 @@ pub(super) mod pruebas {
             nombres,
             mirado: T + MINUTO_MS,
             parte: 1.0,
+            trabaja: f64::INFINITY,
             notas: None,
         };
         (vivo, Mirada::solo(precios), reglas)
