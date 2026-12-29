@@ -127,6 +127,10 @@ jobs:
         if: matrix.grupo == 'entrenador'
         # Exercise the production report with synthetic equity, without loading tapes.
         run: cargo +nightly-2026-06-30 test --no-fail-fast -p trader-gemini-v5 --bin backtest_windows --locked si_b15_report_contract -- --test-threads=1
+      - name: El repaso de la noche
+        if: matrix.grupo == 'entrenador'
+        # Con su opción puesta: el programa que vuelve a operar la noche grabada con todas las reglas. Sin internet.
+        run: cargo +nightly-2026-06-30 test --no-fail-fast -p trader-gemini-v5 --features repaso-noche --bin repasa_noche --locked -- --test-threads=1
       - name: Host OMS session contracts
         if: matrix.grupo == 'entrenador'
         # Synthetic sessions exercise the production gate without exchange I/O.

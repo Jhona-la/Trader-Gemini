@@ -13,7 +13,9 @@
 //!    del manifiesto, siguiendo `mod x;`, módulos en línea y `#[path]`): no
 //!    cuenta archivos huérfanos que no se compilan, ni ítems o módulos de
 //!    prueba (`#[cfg(test)]`, `#[test]`, `#[tokio::test]`, `#![cfg(test)]`), ni
-//!    comentarios o literales (cadenas, crudas, de bytes y caracteres);
+//!    lo que sólo existe con la opción `repaso-noche`, que ningún programa que
+//!    opere lleva, ni comentarios o literales (cadenas, crudas, de bytes y
+//!    caracteres);
 //! 2. compara la suma por paquete y por clase con la línea base versionada
 //!    `docs/audit/trinquete_panicos_produccion.tsv`: ningún paquete puede
 //!    SUBIR (lo nuevo se maneja en caliente con `Result`/`Option` antes de
@@ -263,7 +265,10 @@ fn sin_blancos(s: &str) -> String {
 
 fn es_marca_de_prueba(contenido_atributo: &str) -> bool {
     let s = sin_blancos(contenido_atributo);
-    s == "test"
+    // El simulador es código de prueba. El programa que repasa la noche grabada lo lleva dentro, y es el único
+    s == r#"cfg(feature="repaso-noche")"#
+        || s == r#"cfg(any(test,feature="repaso-noche"))"#
+        || s == "test"
         || s == "cfg(test)"
         || s.starts_with("cfg(all(test,")
         || s.ends_with("::test")
@@ -723,6 +728,32 @@ fn tambien_produccion() { Some(1).expect("y"); }
     let solo_pruebas = analizar("#![cfg(test)]\nfn x() { None::<u8>.unwrap(); }\nmod y;\n");
     assert!(solo_pruebas.solo_pruebas, "un archivo con #![cfg(test)] no es producción");
     assert_eq!(solo_pruebas.cuenta, Cuenta::default());
+}
+
+/// Con la opción del repaso no se cuenta, con otra sí, y ningún programa que opere la lleva: sólo la pide `repasa_noche`, no viene
+/// puesta y nadie más la enciende.
+#[test]
+fn rb_p1_lo_del_repaso_no_va_en_el_programa_que_opera() {
+    let a = analizar(
+        "#[cfg(feature = \"repaso-noche\")]\nmod simula;\n#[cfg(any(test, feature = \"repaso-noche\"))]\n\
+         fn x() { None::<u8>.unwrap(); }\n#[cfg(not(feature = \"repaso-noche\"))]\nfn y() { None::<u8>.unwrap(); }\n\
+         #[cfg(feature = \"otra\")]\nmod z;\n",
+    );
+    assert_eq!(
+        a.cuenta,
+        Cuenta {
+            unwrap: 1,
+            ..Cuenta::default()
+        }
+    );
+    assert_eq!(a.mods.len(), 1);
+    let manifiesto = fs::read_to_string(raiz_workspace().join("Cargo.toml")).unwrap();
+    let con: Vec<&str> = (manifiesto.lines().map(str::trim))
+        .filter(|l| l.contains("repaso-noche") && !l.starts_with('#'))
+        .collect();
+    assert_eq!(con.len(), 2, "{con:?}");
+    assert!(con[0].starts_with("repaso-noche = ["), "{con:?}");
+    assert_eq!(con[1], r#"required-features = ["repaso-noche"]"#);
 }
 
 #[test]

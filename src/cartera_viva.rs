@@ -475,8 +475,13 @@ trait Bolsa: Send + Sync + 'static {
     fn canal(&self) -> Option<&oido::Canal> {
         None
     }
-    #[cfg(test)]
+    // En la reproducción el diario intermedio no puede reanudar una cuenta virtual.
+    #[cfg(feature = "repaso-noche")]
+    const SOLO_MEMORIA: bool = false;
+    #[cfg(any(test, feature = "repaso-noche"))]
     fn mide(&self, _: bool, _: bool, _: Option<&Objetivo>, _: &[Pedido]) {}
+    /// El freno del día está echado: no hay nada que decidir.
+    fn frenada(&self) {}
     fn revisar_cupo(&self, _: u64) -> impl Future<Output = ()> + Send {
         async {}
     }
@@ -4245,10 +4250,32 @@ impl Comun {
             return self.cupo.reservar(s, cierre);
         };
         (p.metodo == Metodo::Put || !self.reservas.contains_key(s)).then_some(())?;
+        #[cfg(test)]
+        if self.medir_simulacion && self.libre_para(s, t).is_none() {
+            let sin_cobertura = self.oscuras.is_some()
+                && (!self.retirando.is_empty()
+                    || self
+                        .coberturas
+                        .values()
+                        .any(|v| v.keys().any(|id| self.caducadas.contains(id)))
+                    || self.libre_oscuras(s, t).is_none());
+            self.vetos_simulados[if sin_cobertura { 2 } else { 5 }] += 1;
+        }
         let libre = self.libre_para(s, t)?;
         let inicial = (r.mesa.posicion(i).abs(), 0.0);
         let (base, anterior) = self.reservas.get(s).copied().unwrap_or(inicial);
         let cabe = en_lotes(f, q.min(libre.max(0.0) / m));
+        #[cfg(test)]
+        if self.medir_simulacion
+            && cabe < q
+            && !(cabe >= f.min_qty
+                && cabe * m <= libre
+                && cabe * precio >= f.min_notional
+                && (p.precio.is_some() || cabe * compra >= f.min_notional * 1.02))
+        {
+            let oscuras = self.libre_oscuras(s, t).is_some_and(|x| x == libre);
+            self.vetos_simulados[if oscuras { 2 } else { 1 }] += 1;
+        }
         (cabe >= f.min_qty && cabe * m <= libre && cabe * precio >= f.min_notional).then_some(())?;
         // El recorte también tiene que pasar el margen del libro, además del mínimo a la marca.
         (p.precio.is_some() || cabe * compra >= f.min_notional * 1.02).then_some(())?;
@@ -4844,6 +4871,17 @@ impl Motor {
                     || self.registro.diario.sin_abrir.contains(s)
                     || self.protege && seguros.get(s).is_some_and(|a| a.bloqueada(ahora))
                 {
+                    #[cfg(test)]
+                    if comun.medir_simulacion {
+                        let causa = if !comun.permitida(s) {
+                            0
+                        } else if !comun.plaza_vigente(s, ahora) {
+                            5
+                        } else {
+                            3
+                        };
+                        comun.vetos_simulados[causa] += 1;
+                    }
                     r.mesa.no_abre(i);
                 }
             }
@@ -4992,6 +5030,10 @@ impl Motor {
             let lleno = salida.len() == cupo
                 || frenada
                 || !p.no_abre() && comun.oscuras.is_some() && !self.registro.con_reloj(&p.simbolo);
+            #[cfg(test)]
+            if comun.medir_simulacion && lleno && salida.len() < cupo && !frenada && !p.no_abre() {
+                comun.vetos_simulados[4] += 1;
+            }
             let mut admite = |p: &mut Pedido, r: Option<&mut Ronda>| {
                 comun.admite(p, ahora, r, i, compra).is_some()
             };
@@ -6669,7 +6711,10 @@ async fn vigilar<B: Bolsa>(
                     c.patrimonio,
                     c.posiciones.len()
                 );
-                if camino.tramo.as_ref().is_none_or(|t| t.vencido(ahora)) {
+                let detallar = camino.tramo.as_ref().is_none_or(|t| t.vencido(ahora));
+                #[cfg(feature = "repaso-noche")]
+                let detallar = detallar && !B::SOLO_MEMORIA;
+                if detallar {
                     let en_camino = motor.registro.pendientes.values().cloned();
                     if let Some(t) = camino.tramo.replace(apunte::Tramo::nuevo(ahora, en_camino)) {
                         let (b, q) = (Arc::clone(&b), c.posiciones.clone());
@@ -6849,8 +6894,11 @@ async fn vigilar<B: Bolsa>(
             }
         }
         motor.renovar(&b, ahora, fin);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "repaso-noche"))]
         b.mide(despierta, extra, objetivo.as_ref(), &pedidos);
+        if motor.registro.diario.frenada {
+            b.frenada();
+        }
         camino.lectura = (pedido_libros, inicio);
         camino.libros = libros;
         camino.mandar(&mut motor, pedidos, ahora).await;
@@ -6990,6 +7038,11 @@ impl<B: Bolsa> Camino<'_, B> {
             }));
         };
         cierres.into_iter().for_each(&mut lanzar);
+        #[cfg(feature = "repaso-noche")]
+        if B::SOLO_MEMORIA {
+            altas.into_iter().for_each(lanzar);
+            return;
+        }
         if self.guardado != motor.registro {
             let (foto, ruta) = (motor.registro.clone(), self.config.estado.to_owned());
             let tarea = tokio::task::spawn_blocking(move || foto.guardar(&ruta).map(|_| foto));
@@ -7011,7 +7064,7 @@ impl<B: Bolsa> Camino<'_, B> {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "repaso-noche"))]
 fn tramos_simulados(
     nombres: impl IntoIterator<Item = String>,
     x: u8,
@@ -7029,8 +7082,10 @@ fn tramos_simulados(
     mantenimiento::leer(&filas.to_string())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "repaso-noche"))]
 mod simula;
+#[cfg(feature = "repaso-noche")]
+pub use simula::repasa_bolsa;
 
 #[cfg(test)]
 mod pruebas {

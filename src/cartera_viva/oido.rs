@@ -369,7 +369,7 @@ pub(super) struct Canal {
     locales: Mutex<Option<(Arc<Oido>, JoinSet<()>)>>,
     pub(super) privada: Mutex<Privada>,
     pub(super) solo_senal: bool,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "repaso-noche"))]
     pub(super) grabado: bool,
     preguntado: Mutex<Option<Instant>>,
 }
@@ -460,7 +460,7 @@ impl Canal {
     }
 
     pub(super) fn escuchar(&self, nombres: &[&str], local: bool) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "repaso-noche"))]
         if self.grabado {
             return;
         }
@@ -562,7 +562,7 @@ impl Canal {
     }
 
     /// Lo último que se oyó, por viejo que sea: la plaza de mentira contesta con lo que tiene grabado.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "repaso-noche"))]
     pub(super) fn grabada(&self) -> Option<Mirada> {
         self.oido()?.mirada()
     }
@@ -985,7 +985,7 @@ mod pruebas_privadas {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "repaso-noche"))]
 impl Canal {
     pub(super) fn conectado(&self) -> bool {
         self.oido().is_some_and(|o| o.vale())
@@ -1009,6 +1009,7 @@ impl Canal {
         assert!(self.oido().unwrap().recibe(ruta, &mensaje.to_string()));
     }
 
+    #[cfg(test)]
     pub(super) fn corta(&self) {
         self.oido().unwrap().abre(0);
     }

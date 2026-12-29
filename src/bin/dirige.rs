@@ -10,11 +10,11 @@ use serde_json::{json, value::RawValue, Value};
 use std::{env, fs, io::Write, path::Path};
 
 type Resultado<T> = Result<T, Box<dyn std::error::Error>>;
-type Fila<'a> = [&'a str; 7];
+type Fila<'a> = [&'a str; 8];
 const TIPOS: [&str; 2] = ["noche", "cierre"];
 /// Las que hay al año de cada una: cinco por semana, y un cierre.
 const AL_ANO: [usize; 2] = [5 * CIERRES_AL_ANO, CIERRES_AL_ANO];
-const CABECERA: &str = "día;tipo;saldo;parte;regla;de_verdad;simulado";
+pub(crate) const CABECERA: &str = "día;tipo;saldo;parte;regla;de_verdad;simulado;origen";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,6 +57,7 @@ struct Punto {
 
 #[derive(Serialize)]
 struct Salida<'a> {
+    origen_noche: (f64, String),
     pone: [f64; 2],
     caduca: i64,
     quita: &'a [String],
@@ -210,7 +211,15 @@ impl Escalon {
         let antes = self.titular;
         let mut datos = vec![None; self.reglas.len()];
         let mut operada = None;
-        for &[_, _, s, p, id, real, sim] in filas {
+        for &[_, _, s, p, id, real, sim, origen] in filas {
+            exige(
+                matches!(origen, "cuenta" | "cinta") && origen == filas[0][7],
+                "origen inválido o mezclado",
+            )?;
+            exige(
+                real.is_empty() || (origen == "cuenta" && parte > 0.),
+                "real sin cuenta expuesta",
+            )?;
             let misma = numero(s)? == saldo && numero(p)? == parte;
             exige(misma, "saldo o parte distintos en la sesión")?;
             let indice = self.reglas.iter().position(|r| r.id == id);
@@ -224,9 +233,8 @@ impl Escalon {
         }
         let todas: Option<Vec<_>> = datos.into_iter().collect();
         let sim = todas.ok_or("sesión incompleta")?;
-        // Parada no hay dinero puesto, y lo que se apunta es de papel: sin eso no podría volver nunca.
         exige(
-            operada.is_some() || parte == 0.0,
+            operada.is_some() || parte == 0.0 || filas[0][7] == "cinta",
             "falta lo que dio de verdad",
         )?;
         let mut observacion = Value::Null;
@@ -320,7 +328,53 @@ fn leer_libro(datos: &[u8]) -> Resultado<Libro> {
     Ok(l)
 }
 
-fn ejecutar(args: &[String]) -> Resultado<()> {
+#[cfg(feature = "repaso-noche")]
+pub(crate) fn candidatas(
+    datos: &[u8],
+    saldo: f64,
+) -> Resultado<(Vec<String>, Vec<(String, String)>, f64)> {
+    let l = leer_libro(datos)?;
+    let e = l
+        .noche
+        .into_iter()
+        .rev()
+        .find(|e| e.desde <= saldo)
+        .ok_or("saldo sin escalón")?;
+    Ok((
+        l.quita,
+        e.reglas
+            .into_iter()
+            .map(|r| (r.id, r.texto.get().to_owned()))
+            .collect(),
+        e.desde,
+    ))
+}
+
+pub(crate) fn historia_confirmada(ruta: &Path) -> Resultado<String> {
+    use quantum_engine::model_manifest::{sha256_file, sha256_hex};
+    let dir = ruta.parent().ok_or("sin carpeta de historia")?;
+    let bloqueo = dir.join("repaso.lock");
+    if !bloqueo.try_exists()?
+        && !dir.join("repaso.jsonl").try_exists()?
+        && !dir.join("confirmado.json").try_exists()?
+    {
+        return Ok(fs::read_to_string(ruta)?);
+    }
+    let archivo = fs::File::open(bloqueo)?;
+    archivo.try_lock_shared().map_err(|_| "repaso en curso")?;
+    let (diario, pares, sesiones): (String, String, Option<String>) =
+        serde_json::from_slice(&fs::read(dir.join("confirmado.json"))?)?;
+    let csv = fs::read_to_string(ruta)?;
+    exige(
+        sesiones == Some(sha256_hex(csv.as_bytes()))
+            && diario == sha256_file(&dir.join("repaso.jsonl"))?.1
+            && pares == sha256_file(&dir.join("pares.csv"))?.1,
+        "repaso sin confirmar",
+    )?;
+    Ok(csv)
+}
+
+pub(crate) fn ejecutar(args: &[String]) -> Resultado<()> {
     let [libro, historia, dir, s, p] = args else {
         return Err("uso: dirige LIBRO.json SESIONES.csv CARPETA SALDO PICO".into());
     };
@@ -328,7 +382,7 @@ fn ejecutar(args: &[String]) -> Resultado<()> {
     exige(saldo > 0.0 && pico >= saldo, "se exige 0 < saldo ≤ pico")?;
     let leer = |ruta: &str| fs::read_to_string(ruta).map_err(|e| format!("{ruta}: {e}"));
     let mut l = leer_libro(leer(libro)?.as_bytes())?;
-    let csv = leer(historia)?;
+    let csv = historia_confirmada(Path::new(historia))?;
     let mut lineas = csv.trim_start_matches('\u{feff}').lines();
     exige(lineas.next() == Some(CABECERA), "cabecera inválida")?;
     let mut filas: Vec<Fila> = Vec::new();
@@ -357,7 +411,9 @@ fn ejecutar(args: &[String]) -> Resultado<()> {
         let (dinero, parte) = (numero(s)?, numero(p)?);
         let valido = dinero > 0.0 && (0.0..=1.0).contains(&parte);
         exige(valido, "saldo o parte inválidos")?;
-        partes[i] = parte;
+        if grupo[0][7] == "cuenta" {
+            partes[i] = parte;
+        }
         let lista = if i == 0 { &mut l.noche } else { &mut l.cierre };
         let j = escalon(lista, grupo, dinero);
         let sesion = lista[j].cerrar(grupo, dinero, parte);
@@ -380,6 +436,7 @@ fn ejecutar(args: &[String]) -> Resultado<()> {
     let mut pone = [0.0; 2];
     // Sale sólo la que manda, y desde cero: la cartera mira qué escalón toca con la parte que pone, y no con la cuenta entera,
     // y con dos en el archivo podría operar otra distinta de la que se ha medido.
+    let mut origen_noche = None;
     let mut textos = [Value::Null, Value::Null];
     for (i, lista) in [&l.noche, &l.cierre].into_iter().enumerate() {
         let tipo = TIPOS[i];
@@ -412,6 +469,9 @@ fn ejecutar(args: &[String]) -> Resultado<()> {
                 pone[i] = if f < 0.05 { 0.0 } else { f };
                 textos[i] = serde_json::from_str(r.texto.get())?;
                 textos[i]["desde"] = json!(0);
+                if i == 0 {
+                    origen_noche = Some((e.desde, r.id.clone()));
+                }
             }
             let (media, desvio) = r.cifras(saldo);
             let otras = (0..e.reglas.len()).filter(|&k| k != e.titular);
@@ -442,6 +502,7 @@ fn ejecutar(args: &[String]) -> Resultado<()> {
     nota.push_str(&format!("\n## Cambios del historial\n\n{cambios}"));
     let [reglas, cierres] = textos.map(|t| [t]);
     let regla = serde_json::to_vec(&Salida {
+        origen_noche: origen_noche.ok_or("sin titular nocturna")?,
         pone,
         caduca,
         quita: &l.quita,
@@ -582,8 +643,26 @@ mod pruebas {
         let mut a = mesa(2);
         let mut b = mesa(2);
         let mut filas = [
-            ["2026-12-20", "noche", "200", "0.5", "breve", "0.1", "0.1"],
-            ["2026-12-20", "noche", "200", "0.5", "larga", "", "0.2"],
+            [
+                "2026-12-20",
+                "noche",
+                "200",
+                "0.5",
+                "breve",
+                "0.1",
+                "0.1",
+                "cuenta",
+            ],
+            [
+                "2026-12-20",
+                "noche",
+                "200",
+                "0.5",
+                "larga",
+                "",
+                "0.2",
+                "cuenta",
+            ],
         ];
         let bien = a.cerrar(&filas, 200.0, 0.5).unwrap();
         filas[0][5] = "-0.4";
@@ -752,36 +831,20 @@ mod pruebas {
         c.rechaza("falta lo que dio de verdad");
     }
 
-    /// La alarma la para, y con dinero parado sólo lo de papel puede devolverla. El caso que debe fallar: no admitirlo, y que
-    /// con una sola regla no vuelva nunca. Lo vio el revisor de GitHub.
     #[test]
-    fn parada_se_sigue_en_papel_y_vuelve() {
+    fn papel_no_reanuda_la_cuenta() {
         let mut e = mesa(1);
-        let (media, _) = e.reglas[0].cifras(200.0);
-        let dia = |e: &mut Escalon, parte: &str, real: f64| {
-            let (real, simulado) = (real.to_string(), media.to_string());
-            let fila = [[
-                "2026-12-20",
-                "noche",
-                "200",
-                parte,
-                "breve",
-                real.as_str(),
-                simulado.as_str(),
-            ]];
-            let v = e.cerrar(&fila, 200.0, parte.parse().unwrap()).unwrap();
-            let o = &v["observacion"];
-            (o["papel"] == true, o["parado"] == true)
-        };
-        for _ in 0..30 {
-            dia(&mut e, "0.5", -media);
-        }
-        assert!(e.reglas[0].director.parado());
-        assert_eq!(dia(&mut e, "0", -media), (true, true));
-        let vuelve = (1..200).find(|_| !dia(&mut e, "0", media).1);
-        assert!(vuelve.is_some_and(|n| n > 1), "{vuelve:?}");
-        let sin_nada = [["2026-12-21", "noche", "200", "0", "breve", "", "0.1"]];
-        assert!(e.cerrar(&sin_nada, 200.0, 0.0).unwrap()["observacion"].is_null());
+        let fila = [[
+            "2026-12-21",
+            "noche",
+            "200",
+            "0",
+            "breve",
+            "0.1",
+            "0.1",
+            "cinta",
+        ]];
+        assert!(e.cerrar(&fila, 200., 0.).is_err());
     }
 
     #[test]

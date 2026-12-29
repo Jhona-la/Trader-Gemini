@@ -3,6 +3,9 @@ name = "data-pipeline"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+repaso-noche = []
+
 [dependencies]
 tokio = { version = "1.37.0", features = ["rt-multi-thread", "macros", "net", "sync", "time", "process"] }
 tokio-tungstenite = { version = "0.21.0", features = ["native-tls"] }

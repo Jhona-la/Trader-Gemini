@@ -700,3 +700,83 @@ async fn el_corto_inverso_cae_con_el_largo() {
     assert_eq!(h.cuenta["resiste_salto"], false);
     assert!(!h.lista);
 }
+
+#[tokio::test(start_paused = true)]
+async fn muestra_del_perfil_entero() {
+    use std::fs::{create_dir, write};
+    let dir = std::env::temp_dir().join(format!(
+        "muestra_perfil_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    create_dir(&dir).unwrap();
+    create_dir(dir.join("libro")).unwrap();
+    let mut foto = buena();
+    for i in 0..14 {
+        let unidad = unidad_empresa(&foto[INFO]["symbols"][i]);
+        foto["calendario"][format!("C{i:02}USDT")]["unidad"] = unidad;
+    }
+    foto["alta"] = json!(ALTA);
+    foto["salto"] = json!(0.03);
+    let nombres = (0..14).map(|i| format!("C{i:02}USDT")).collect::<Vec<_>>();
+    write(dir.join("monedas.txt"), nombres.join(" ")).unwrap();
+    write(dir.join("reglas.json"), foto[INFO].to_string()).unwrap();
+    write(dir.join("hoja.json"), foto.to_string()).unwrap();
+    let hora = T / HORA_MS;
+    let previas = strategy_core::bolsa_cerrada::HORAS;
+    let horas = previas + 2;
+    write(
+        dir.join("eje.json"),
+        json!({"ini":hora-previas as u64,"horas":horas,"columnas":3}).to_string(),
+    )
+    .unwrap();
+    let vela = [100_f64, 101., 99., 1e6, 1000., 5e5, 0., 0.]
+        .into_iter()
+        .flat_map(f64::to_le_bytes)
+        .collect::<Vec<_>>();
+    write(dir.join("velas.bin"), vela.repeat(horas * nombres.len())).unwrap();
+    let libro = [99.99_f32, 100.01, 100.]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect::<Vec<_>>();
+    write(
+        dir.join(format!("libro/{hora}.bin")),
+        libro.repeat(nombres.len() * 3600),
+    )
+    .unwrap();
+    let correr = || {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "cartera_viva::simula::la_cartera_entera_contra_el_libro_grabado",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("TG_SIMULA", &dir)
+            .env("TG_SIMULA_BOLSA", "1")
+            .env("TG_SIMULA_ENTERO", "1")
+            .env("TG_SIMULA_DESDE", T.to_string())
+            .env("TG_SIMULA_HASTA", (T + 180_000).to_string())
+            .env("TG_SIMULA_DINERO", "59")
+            .env("TG_CARTERA_EMPRESAS", nombres.join(","))
+            .env("TG_CARTERA_BOLSA_PARADA", "1")
+            .env("TG_CARTERA_A_OSCURAS", "2")
+            .env("TG_CARTERA_TOPE", "14")
+            .env("TG_SIMULA_COMPARA", "1")
+            .output()
+            .unwrap()
+    };
+    let salida = correr();
+    assert!(
+        salida.status.success() && String::from_utf8_lossy(&salida.stdout).contains("BALANCE "),
+        "{salida:?}"
+    );
+    foto[TRAMOS] = Value::Null;
+    write(dir.join("hoja.json"), foto.to_string()).unwrap();
+    let fallo = correr();
+    assert!(!fallo.status.success() && String::from_utf8_lossy(&fallo.stderr).contains(TRAMOS));
+}

@@ -23,7 +23,30 @@ struct Fila {
     ratos: [Vec<f64>; 2],
 }
 
+// Sólo existe durante una tanda de simulaciones con el mismo modelo y la misma cinta.
+#[cfg(feature = "repaso-noche")]
+#[derive(Debug, Default)]
+pub(super) struct Tabla {
+    filas: BTreeMap<String, Vec<Nota>>,
+    reserva: usize,
+    por_precio: bool,
+    pub(super) calculadas: u64,
+    pub(super) reutilizadas: u64,
+}
+
+#[cfg(feature = "repaso-noche")]
+impl Tabla {
+    pub(super) fn nueva(por_precio: bool) -> Self {
+        Self {
+            por_precio,
+            ..Self::default()
+        }
+    }
+}
+
 pub(super) struct Minutero {
+    #[cfg(feature = "repaso-noche")]
+    repaso: Option<(Arc<Mutex<Tabla>>, String)>,
     desde: u64,
     /// Cuántas veces por minuto se decide, y se apunta.
     veces: usize,
@@ -40,6 +63,8 @@ pub(super) struct Minutero {
 impl Default for Minutero {
     fn default() -> Self {
         Self {
+            #[cfg(feature = "repaso-noche")]
+            repaso: None,
             desde: 0,
             veces: 1,
             van: 0,
@@ -144,6 +169,48 @@ async fn trae_cierre(b: Arc<impl Bolsa>, s: String, t: u64) -> (u64, String, Cie
 }
 
 impl Minutero {
+    #[cfg(feature = "repaso-noche")]
+    pub(super) fn comparte(&mut self, tabla: &Arc<Mutex<Tabla>>, ahora: u64, nombres: &[&str]) {
+        let anterior = self.repaso.take().map(|(_, h)| h);
+        let datos =
+            serde_json::to_vec(&(anterior, ahora / MINUTO_MS, self.veces, nombres)).unwrap();
+        self.repaso = Some((tabla.clone(), crate::model_manifest::sha256_hex(&datos)));
+    }
+
+    // El reloj puede saltarse una mirada mientras espera una orden. La hora sola no basta.
+    #[cfg(feature = "repaso-noche")]
+    fn clave(
+        &mut self,
+        nombres: &[String],
+        mirada: &Mirada,
+    ) -> Option<(Arc<Mutex<Tabla>>, String)> {
+        let (tabla, historia) = self.repaso.as_mut()?;
+        let mut datos = historia.as_bytes().to_vec();
+        datos.extend(self.van.to_le_bytes());
+        for s in nombres {
+            datos.extend((s.len() as u64).to_le_bytes());
+            datos.extend(s.as_bytes());
+            for mapa in [&mirada.precios, &mirada.indices] {
+                datos.extend(mapa.get(s).copied().unwrap_or(f64::NAN).to_le_bytes());
+            }
+        }
+        *historia = crate::model_manifest::sha256_hex(&datos);
+        // El diferencial de hoy interviene en esta nota, no en la historia del próximo minuto.
+        datos.clear();
+        datos.extend(historia.as_bytes());
+        for s in nombres {
+            datos.extend(
+                mirada
+                    .libros
+                    .get(s)
+                    .copied()
+                    .map_or(f64::NAN, hueco)
+                    .to_le_bytes(),
+            );
+        }
+        Some((tabla.clone(), crate::model_manifest::sha256_hex(&datos)))
+    }
+
     pub(super) fn invalidar(&mut self) {
         self.viejos = None;
         self.cierres.segundo = 0;
@@ -631,6 +698,19 @@ pub(super) fn notas(
         return Err("no se sabe lo que valen las acciones".into());
     }
     minutero.apunta(ahora, &mirada.precios, &mirada.indices);
+    #[cfg(feature = "repaso-noche")]
+    let ficha = minutero.clave(nombres, mirada);
+    #[cfg(feature = "repaso-noche")]
+    if let Some((tabla, clave)) = &ficha {
+        let mut t = tabla.lock().unwrap();
+        if let Some(fila) = t.filas.get(clave).cloned() {
+            t.reutilizadas += 1;
+            if t.por_precio {
+                minutero.resume(dia, nombres, ahora);
+            }
+            return Ok(minutero.recuerda(nombres, fila, ahora));
+        }
+    }
     minutero.resume(dia, nombres, ahora);
     let (_, viejos) = minutero.viejos.as_ref().ok_or("faltan minutos")?;
     let cerca = |i: usize| {
@@ -639,6 +719,16 @@ pub(super) fn notas(
         minutero.cerca(s, hueco)
     };
     let notas = (dia.notas(viejos, cerca, ahora, sabe)).ok_or("contratos insuficientes")?;
+    #[cfg(feature = "repaso-noche")]
+    if let Some((tabla, clave)) = ficha {
+        let mut t = tabla.lock().unwrap();
+        t.calculadas += 1;
+        let reserva = 512 + 32 * notas.len();
+        if t.reserva + reserva <= 96_000_000 {
+            t.filas.insert(clave, notas.clone());
+            t.reserva += reserva;
+        }
+    }
     Ok(minutero.recuerda(nombres, notas, ahora))
 }
 
@@ -909,6 +999,31 @@ mod pruebas {
     /// Lunes 14 de septiembre de 2026, 02:00 UTC: las diez de la noche del domingo en Nueva York.
     const T: u64 = 1_789_351_200_000;
     const TODOS: usize = 20;
+
+    #[cfg(feature = "repaso-noche")]
+    #[test]
+    fn mismo_minuto_no_basta_si_cambia_un_precio_previo_o_el_libro() {
+        let tabla = Arc::new(Mutex::new(Tabla::nueva(false)));
+        let contrato = nombre(0);
+        let nombres = std::slice::from_ref(&contrato);
+        let ficha = |primero: f64, venta: f64| {
+            let mut m = Minutero::default();
+            m.comparte(&tabla, T, &[&contrato]);
+            let mut mirada = Mirada::default();
+            mirada.precios.insert(contrato.clone(), primero);
+            mirada.indices.insert(contrato.clone(), 100.);
+            m.apunta(T, &mirada.precios, &mirada.indices);
+            m.clave(nombres, &mirada).unwrap();
+            mirada.precios.insert(contrato.clone(), 100.);
+            mirada.libros.insert(contrato.clone(), (100., venta));
+            m.apunta(T + MINUTO_MS, &mirada.precios, &mirada.indices);
+            m.clave(nombres, &mirada).unwrap().1
+        };
+        let a = ficha(99., 101.);
+        assert_eq!(a, ficha(99., 101.));
+        assert_ne!(a, ficha(98., 101.));
+        assert_ne!(a, ficha(99., 102.));
+    }
 
     fn nombre(i: usize) -> String {
         format!("C{i:02}USDT")

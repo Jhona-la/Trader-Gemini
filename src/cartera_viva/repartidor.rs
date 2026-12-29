@@ -278,6 +278,9 @@ impl Cierra {
 #[serde(deny_unknown_fields)]
 pub struct Repartidor {
     #[serde(default)]
+    #[allow(dead_code)]
+    origen_noche: Option<(f64, String)>,
+    #[serde(default)]
     pub(super) quita: BTreeSet<String>,
     /// Con qué parte de la cuenta se trabaja con la bolsa abierta, y con cuál con ella cerrada: con la otra, como si no estuviera.
     /// Con cero no se abre nada, y lo que haya se va soltando como siempre.
@@ -287,6 +290,9 @@ pub struct Repartidor {
     /// alarga cada noche, y si deja de hacerlo la cartera no se queda para siempre con lo último que dijo.
     caduca: Option<u64>,
     reglas: Vec<Manda>,
+    #[cfg(feature = "repaso-noche")]
+    #[serde(skip)]
+    pub(super) notas: Option<Arc<Mutex<abierta::Tabla>>>,
     #[serde(default)]
     cierres: Vec<Cierra>,
 }
@@ -349,6 +355,71 @@ impl Repartidor {
         let desde: Vec<_> = self.cierres.iter().map(|x| x.desde).collect();
         let i = toca(&desde, cuenta, antes);
         Some((i, *self.cierres.get(i)?))
+    }
+}
+
+#[cfg(feature = "repaso-noche")]
+impl Repartidor {
+    /// Una tabla nueva por noche. Cada alternativa queda fija y trabaja con el saldo entero.
+    pub fn ensayos(
+        &mut self,
+        saldo: f64,
+        intervalo: (u64, u64),
+        quita: &[String],
+        textos: &[&str],
+        por_precio: bool,
+    ) -> Resultado<(f64, usize, Vec<Arc<Self>>)> {
+        let parte = self.pone(true, intervalo.0);
+        if parte != self.pone(true, intervalo.1) {
+            return Err("cambió la parte al caducar el repartidor".into());
+        }
+        if self.quita != quita.iter().cloned().collect::<BTreeSet<_>>() {
+            return Err("las exclusiones de la regla operada no coinciden con el libro".into());
+        }
+        let capital = if parte > 0.0 { saldo * parte } else { saldo };
+        let activa = self.manda(capital, None).1;
+        self.notas = Some(Arc::new(Mutex::new(abierta::Tabla::nueva(por_precio))));
+        let mut operada = None;
+        let mut reglas = Vec::new();
+        for (i, texto) in textos.iter().enumerate() {
+            let mut m: Manda = serde_json::from_str(texto).map_err(|e| e.to_string())?;
+            if !m.vale() {
+                return Err("regla nocturna inválida".into());
+            }
+            if self.origen_noche.is_some() {
+                m.desde = 0.;
+            }
+            if m == activa && operada.replace(i).is_some() {
+                return Err("dos identificadores para la regla operada".into());
+            }
+            m.desde = 0.0;
+            reglas.push(Arc::new(Self {
+                quita: self.quita.clone(),
+                pone: entera(),
+                caduca: None,
+                origen_noche: None,
+                reglas: vec![m],
+                cierres: vec![],
+                notas: self.notas.clone(),
+            }));
+        }
+        let i = operada.ok_or("la regla operada no figura en el escalón del libro")?;
+        Ok((parte, i, reglas))
+    }
+
+    pub fn origen_noche(&self) -> Option<(f64, String)> {
+        self.origen_noche.clone()
+    }
+
+    pub fn es_unica(&self) -> bool {
+        self.reglas.len() == 1
+    }
+
+    pub fn recuento_notas(&self) -> (u64, u64) {
+        self.notas.as_ref().map_or((0, 0), |tabla| {
+            let t = tabla.lock().unwrap();
+            (t.calculadas, t.reutilizadas)
+        })
     }
 }
 
