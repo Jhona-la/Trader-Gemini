@@ -294,7 +294,9 @@ fn el_precio_del_cero_cambia_la_nota_del_uno_solo_por_el_filtro() {
     let precio = cerca[0].precio[CERCA - 1];
     let indice = cerca[0].indice[CERCA - 1];
     cerca[0].precio[CERCA - 1] = precio + 0.01;
-    vivo.cambia(0, precio + 0.01, indice, cerca[0].hueco);
+    assert!(!vivo.cambia_mercado(0, precio, indice, cerca[0].hueco + 0.1));
+    assert!(vivo.cambia_mercado(0, precio + 0.01, indice, cerca[0].hueco));
+    assert!(!vivo.cambia_mercado(0, precio + 0.01, indice, cerca[0].hueco));
     let esperada = d.notas(&v, |i| cerca.get(i).cloned(), T, &sabe).unwrap()[1];
     assert!(matches!(esperada, Nota::Puntos(x) if x > 0.0));
     assert_eq!(

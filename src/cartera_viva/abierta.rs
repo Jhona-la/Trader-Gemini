@@ -307,20 +307,31 @@ impl Minutero {
     fn recuerda(&mut self, nombres: &[String], notas: Vec<Nota>, ahora: u64) -> Vec<Nota> {
         let hace = |t: u64| (ahora.saturating_sub(t) / MINUTO_MS) as usize;
         self.noticias.retain(|_, t| hace(*t) < regla::CALLA);
-        let una = |(s, nota): (&String, Nota)| match nota {
+        nombres
+            .iter()
+            .zip(notas)
+            .map(|(s, n)| self.recuerda_una(s, n, ahora))
+            .collect()
+    }
+
+    fn recuerda_una(&mut self, s: &str, nota: Nota, ahora: u64) -> Nota {
+        let hace = |t: u64| (ahora.saturating_sub(t) / MINUTO_MS) as usize;
+        match nota {
             Nota::Noticia(_, minutos) => {
                 let t = ahora.saturating_sub(minutos as u64 * MINUTO_MS);
-                let visto = self.noticias.entry(s.clone()).or_default();
+                let visto = match self.noticias.get_mut(s) {
+                    Some(v) => v,
+                    None => self.noticias.entry(s.to_owned()).or_default(),
+                };
                 *visto = t.max(*visto);
                 nota
             }
             Nota::Puntos(x) | Nota::Sitio(x, _) => match self.noticias.get(s) {
-                Some(t) => Nota::Noticia(x, hace(*t)),
-                None => nota,
+                Some(t) if hace(*t) < regla::CALLA => Nota::Noticia(x, hace(*t)),
+                _ => nota,
             },
             _ => nota,
-        };
-        nombres.iter().zip(notas).map(una).collect()
+        }
     }
 
     /// Resume lo de hace más de una hora, si ha acabado otro minuto o si hay otro `dia`.
@@ -397,16 +408,35 @@ impl Mirada {
             return Ok(m);
         }
         canal.inspect(|c| c.pregunta());
-        let solo_si = |dato| async move {
-            match abierta {
+        let m = Self::por_red(b, [true, abierta, abierta]).await?;
+        canal.inspect(|c| c.rellena(&m));
+        Ok(m)
+    }
+
+    /// La del minuto cuando al canal le faltaba lo que se decide y ya se había pedido: lo último que ha oído. Si entretanto se ha
+    /// cortado, se pregunta todo: perder el minuto entero es peor.
+    pub(super) async fn al_completar(
+        b: &impl Bolsa,
+        completan: &mut JoinSet<Resultado<()>>,
+    ) -> Resultado<Self> {
+        let _ = completan.join_next().await;
+        match b.canal().and_then(Canal::reciente) {
+            Some((m, _)) => Ok(m),
+            None => Self::pide(b, true).await,
+        }
+    }
+
+    pub(super) async fn por_red(b: &impl Bolsa, falta: [bool; 3]) -> Resultado<Self> {
+        let solo_si = |dato, pedir| async move {
+            match pedir {
                 true => b.datos(dato).await,
                 false => Ok(Value::Array(Vec::new())),
             }
         };
         let (precios, indices, libros) = tokio::try_join!(
-            b.datos(Dato::Precios),
-            solo_si(Dato::Indices),
-            solo_si(Dato::LibrosReales)
+            solo_si(Dato::Precios, falta[0]),
+            solo_si(Dato::Indices, falta[1]),
+            solo_si(Dato::LibrosReales, falta[2])
         )?;
         let vale = |v: &Value| numero(v).ok().filter(|x| *x > 0.0);
         let m = Self {
@@ -416,7 +446,6 @@ impl Mirada {
                 Some((vale(&v["bidPrice"])?, vale(&v["askPrice"])?))
             })?,
         };
-        canal.inspect(|c| c.rellena(&m));
         Ok(m)
     }
 
@@ -621,8 +650,58 @@ fn hueco((c, v): (f64, f64)) -> f64 {
     }
 }
 
+fn admite_entrada(nota: Nota, lado: Lado) -> bool {
+    let puntos = match nota {
+        Nota::Puntos(x) => x,
+        Nota::Sitio(x, vale) if vale > 0. => x,
+        _ => return false,
+    };
+    let signo = if lado == Lado::Compra { 1. } else { -1. };
+    puntos.is_finite() && puntos * signo > regla::ENTRA
+}
+
+impl Motor {
+    pub(super) fn invalidar_entrada(&mut self, id: u64, nota: Nota) -> bool {
+        let Some(m) = &mut self.por_nota else {
+            return false;
+        };
+        let Some(v) = self.seguimiento.get_mut(&id) else {
+            return false;
+        };
+        let Some(lado) = v.entrada else { return false };
+        if v.quitar || v.emergencia || admite_entrada(nota, lado) {
+            return false;
+        }
+        let Some(s) = self.registro.pendientes.get(&id) else {
+            return false;
+        };
+        v.quitar = true;
+        if let Some(c) = m.get_mut(s) {
+            c.vetada = true;
+        }
+        true
+    }
+
+    pub(super) fn nueva_nota(&mut self, confirmada: impl Fn(&str) -> bool) {
+        if let Some(m) = &mut self.por_nota {
+            for (s, c) in m {
+                if c.vetada && confirmada(s) {
+                    c.vetada = false;
+                }
+            }
+        }
+    }
+}
+
+/// Cada cuánto se miran, como mucho, todas las entradas que esperan cuando se mueve el mercado.
+const REPASO: Duration = Duration::from_millis(250);
+
 #[derive(Default)]
 pub(super) struct Despertador {
+    /// Se ha movido algo que comparten todos y aún no se han mirado las demás entradas.
+    mercado: bool,
+    repaso: Option<Instant>,
+    ultima: Option<(usize, Nota)>,
     serie: Option<(u64, regla::EnVivo<Arc<DeSemana>>, Cambios)>,
     fallo: Option<u64>,
     lados: Mapa<f64>,
@@ -683,13 +762,83 @@ impl Despertador {
         }
     }
 
+    fn rearmar(&mut self, s: &str) {
+        if let Some(lado) = self.lados.get_mut(s) {
+            *lado = 0.;
+        }
+    }
+
+    pub(super) fn revisar(&mut self, v: &Vivo, motor: &mut Motor, ahora: u64) -> bool {
+        let Some((k, nota)) = self.ultima.take() else {
+            return false;
+        };
+        let s = &v.nombres[k];
+        // Llegan cientos de precios por segundo. A las demás entradas se las mira como mucho cuatro veces.
+        let todas = self.mercado && self.repaso.is_none_or(|t| t.elapsed() >= REPASO);
+        if todas {
+            (self.mercado, self.repaso) = (false, Some(Instant::now()));
+        }
+        // Un nuevo cruce durante el segundo de calma se decide al quedar libre.
+        if motor
+            .por_nota
+            .as_ref()
+            .and_then(|m| m.get(s))
+            .is_some_and(|c| c.vetada)
+        {
+            self.pendiente |=
+                admite_entrada(nota, Lado::Compra) || admite_entrada(nota, Lado::Venta);
+        }
+        // Mismo estado para todos. No se construye una lista de órdenes ni se
+        // recalcula el resto de la cartera. Se despacha sólo al final del repaso.
+        let mut retirar = false;
+        let mut siguiente = motor.registro.pendientes.keys().next().copied();
+        while let Some(id) = siguiente {
+            use std::ops::Bound::{Excluded, Unbounded};
+            let pendientes = &motor.registro.pendientes;
+            siguiente = pendientes
+                .range((Excluded(id), Unbounded))
+                .next()
+                .map(|(&id, _)| id);
+            if !motor
+                .seguimiento
+                .get(&id)
+                .is_some_and(|p| p.entrada.is_some() && !p.quitar)
+            {
+                continue;
+            }
+            let nombre = &pendientes[&id];
+            // A la que entró por lo que se espera al abrir su bolsa no la juzga la nota de siempre, sino el minuto
+            if !todas && nombre != s || v.abre_su_bolsa(nombre, ahora) {
+                continue;
+            }
+            let Ok(j) = v.nombres.binary_search(nombre) else {
+                continue;
+            };
+            let actual = if j == k {
+                nota
+            } else if let Some((_, vivo, _)) = &self.serie {
+                vivo.nota(j)
+            } else {
+                continue;
+            };
+            if motor.invalidar_entrada(id, actual) {
+                self.rearmar(&v.nombres[j]);
+                retirar = true;
+            }
+        }
+        retirar
+    }
+
     fn cruza(&mut self, s: &String, nota: Nota) -> bool {
         let (x, sitio) = match nota {
             Nota::Puntos(x) => (x, true),
             Nota::Sitio(x, vale) => (x, vale > 0.0),
             _ => return false,
         };
-        let lado = self.lados.entry(s.clone()).or_default();
+        let lado = match self.lados.get_mut(s) {
+            Some(lado) => lado,
+            None => self.lados.entry(s.clone()).or_default(),
+        };
         let hay = self.posiciones.get(s).copied().unwrap_or_default();
         let sirve = hay == 0.0 && sitio || x * hay < 0.0;
         if x * *lado >= 4.0 {
@@ -704,8 +853,9 @@ impl Despertador {
         let (_, vivo, rx) = self.serie.as_mut()?;
         let (llego, s, p, i, libro) = rx.recv().await?;
         if let Ok(k) = v.nombres.binary_search(&s) {
-            vivo.cambia(k, p.ln(), i.ln(), hueco(libro));
-            let nota = m.recuerda(std::slice::from_ref(&s), vec![vivo.nota(k)], t)[0];
+            self.mercado |= vivo.cambia_mercado(k, p.ln(), i.ln(), hueco(libro));
+            let nota = m.recuerda_una(&s, vivo.nota(k), t);
+            self.ultima = Some((k, nota));
             self.tiempos.push(llego.elapsed().as_micros() as u32);
             let admite = !self.fue_extra || self.libre();
             if self.cruza(&s, nota) && admite && !self.pendiente {
@@ -1103,6 +1253,118 @@ mod pruebas {
         e.decide(1_300, &de_sobra());
         assert!(e.objetivo.pesos[&s].0 > 0.0);
         assert_eq!(puestos(&e.objetivo).len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn al_descruzar_se_retira_y_al_volver_despierta() {
+        let mut e = Ensayo::nuevo().await;
+        let mut d = Despertador::default();
+        e.prepara(&mut d, &sabe());
+        e.indice(&mut d, 1.01).await;
+        let c = de_sobra();
+        e.decide(1300, &c);
+        d.decidio(true);
+        let mut motor = motor_de_prueba();
+        motor.por_nota = Some(Mapa::new());
+        let alta = paso(&mut motor, &e, &c, 1300).remove(0);
+        motor.respuesta(
+            &alta,
+            Ok(Respuesta::Parte {
+                llenado: 0.,
+                sigue: true,
+            }),
+            1300,
+        );
+        e.indice(&mut d, 1.0).await;
+        let (k, nota) = d.ultima.unwrap();
+        assert_eq!(k, 3);
+        assert!(!admite_entrada(nota, Lado::Compra));
+        // Si entró porque su bolsa está a punto de abrir, la nota de siempre no la quita
+        let ultima = d.ultima;
+        let mut abre = |a| e.objetivo.vivo.as_mut().unwrap().ajustes.aperturas = a;
+        abre(Some(Arc::new(asia(T - 10 * HORA_MS, T + 10 * MINUTO_MS))));
+        assert!(!d.revisar(e.objetivo.vivo.as_ref().unwrap(), &mut motor, T + 1300));
+        let mut abre = |a| e.objetivo.vivo.as_mut().unwrap().ajustes.aperturas = a;
+        abre(None);
+        d.ultima = ultima;
+        assert!(d.revisar(e.objetivo.vivo.as_ref().unwrap(), &mut motor, T + 1300));
+        let baja = motor.programar(T + 1301, vec![], true).remove(0);
+        assert_eq!((baja.metodo, baja.id), (Metodo::Delete, alta.id));
+        motor.respuesta(
+            &baja,
+            Ok(Respuesta::Parte {
+                llenado: 0.,
+                sigue: false,
+            }),
+            1302,
+        );
+        e.indice(&mut d, 1.01).await;
+        assert!(admite_entrada(d.ultima.unwrap().1, Lado::Compra));
+        d.revisar(e.objetivo.vivo.as_ref().unwrap(), &mut motor, T + 1300);
+        assert!(d.pendiente);
+        tokio::time::advance(Duration::from_millis(1001)).await;
+        assert!(e.turno(&d, 2302));
+        e.decide(2302, &c);
+        motor.nueva_nota(|_| false);
+        assert!(motor.por_nota.as_ref().unwrap()[&nombre(3)].vetada);
+        motor.nueva_nota(|s| e.objetivo.pesos.contains_key(s));
+        motor.resueltas.clear();
+        let r = motor.ronda.as_mut().unwrap();
+        r.mueve_con(
+            &e.objetivo.pesos,
+            e.objetivo.dinero(&c) * motor.tamano,
+            e.objetivo.abre(T + 2302),
+            e.objetivo.vivo.as_ref(),
+        );
+        assert_eq!(paso(&mut motor, &e, &c, 2302)[0].metodo, Metodo::Post);
+        assert!(!admite_entrada(Nota::Puntos(6.), Lado::Compra));
+        assert!(!admite_entrada(Nota::Sitio(-8., 0.), Lado::Venta));
+        assert!(admite_entrada(Nota::Sitio(-8., 1.), Lado::Venta));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn un_tercero_hace_revisar_las_dos_entradas_pero_no_la_salida() {
+        let mut e = Ensayo::nuevo().await;
+        let mut d = Despertador::default();
+        e.prepara(&mut d, &sabe());
+        let mut motor = motor_de_prueba();
+        motor.por_nota = Some(Mapa::new());
+        for id in [4, 5, 6] {
+            let mut orden = Seguimiento::nuevo(T, false, Some((Lado::Compra, 1.)));
+            orden.en_vuelo = false;
+            orden.paso = Paso::Esperar;
+            orden.entrada = (id != 6).then_some(Lado::Compra);
+            motor.registro.pendientes.insert(id, nombre(id as usize));
+            motor.seguimiento.insert(id, orden);
+        }
+        let p = precio(3, T + 300);
+        e.canal
+            .inyecta(json!({"e":"bookTicker","s":nombre(3),"b":p*0.99,"a":p*1.01}));
+        e.anota(&mut d).await;
+        assert!(!d.revisar(e.objetivo.vivo.as_ref().unwrap(), &mut motor, T + 1300));
+        e.canal
+            .inyecta(json!({"e":"aggTrade","s":nombre(3),"a":42,"p":p*1.001}));
+        e.anota(&mut d).await;
+        assert!(d.revisar(e.objetivo.vivo.as_ref().unwrap(), &mut motor, T + 1300));
+        let bajas = motor.programar(T + 1200, vec![], true);
+        assert_eq!(bajas.iter().map(|p| p.id).collect::<Vec<_>>(), [4, 5]);
+        assert!(bajas.iter().all(|p| p.metodo == Metodo::Delete));
+        assert!(!motor.seguimiento[&6].quitar);
+
+        // Otro precio enseguida no vuelve a mirarlas, pero queda apuntado para el primero que llegue pasado el rato.
+        for id in [4, 5] {
+            motor.seguimiento.get_mut(&id).unwrap().quitar = false;
+        }
+        for (trato, espera, mira) in [(43, 100, false), (44, 149, false), (45, 1, true)] {
+            tokio::time::advance(Duration::from_millis(espera)).await;
+            e.canal
+                .inyecta(json!({"e":"aggTrade","s":nombre(3),"a":trato,"p":p*1.002}));
+            e.anota(&mut d).await;
+            assert_eq!(
+                d.revisar(e.objetivo.vivo.as_ref().unwrap(), &mut motor, T + 1300),
+                mira
+            );
+        }
     }
 
     // 3. Rojo quitando «*lado = if cruza { x.signum() } else { 0.0 }» de cruza.
@@ -2106,6 +2368,9 @@ mod pruebas {
         patrimonio: f64,
         /// Cuándo no contestan los libros donde se opera.
         ciego: std::ops::Range<u64>,
+        /// Cuándo dice la cuenta que no hay dinero.
+        cero: std::ops::Range<u64>,
+        red_ms: u64,
         indices: Mutex<Vec<u64>>,
         puestas: Mutex<Vec<(String, u64, f64, bool)>>,
     }
@@ -2119,7 +2384,9 @@ mod pruebas {
                 feria,
                 empieza: tokio::time::Instant::now(),
                 patrimonio: de_sobra().patrimonio,
+                red_ms: 0,
                 ciego,
+                cero: 0..0,
                 indices: Mutex::default(),
                 puestas: Mutex::default(),
             }
@@ -2152,6 +2419,19 @@ mod pruebas {
     }
 
     impl Bolsa for EnMarcha {
+        fn libros_ahora(&self) -> Option<(Value, bool)> {
+            if self.red_ms == 0 || self.canal()?.reciente().is_none() {
+                return None;
+            }
+            let filas = (1..TODOS)
+                .map(|i| {
+                    let p = precio(i, self.ahora());
+                    json!({"symbol":nombre(i),"bidPrice":p*0.9999,"askPrice":p*1.0001})
+                })
+                .collect();
+            Some((Value::Array(filas), true))
+        }
+
         fn canal(&self) -> Option<&Canal> {
             self.canal.as_ref()
         }
@@ -2163,6 +2443,14 @@ mod pruebas {
         }
         async fn datos(&self, dato: Dato<'_>) -> Resultado<Value> {
             let ahora = self.ahora();
+            if self.red_ms > 0
+                && matches!(
+                    dato,
+                    Dato::Precios | Dato::Indices | Dato::LibrosReales | Dato::Libros | Dato::Hora
+                )
+            {
+                tokio::time::sleep(Duration::from_millis(self.red_ms)).await;
+            }
             self.feria.ahora.store(ahora, Ordering::Relaxed);
             match dato {
                 Dato::Hora => return Ok(Value::Null),
@@ -2179,6 +2467,7 @@ mod pruebas {
             Ok(Cuenta {
                 palancas: (0..TODOS).map(|i| (nombre(i), 20)).collect(),
                 patrimonio: self.patrimonio,
+                solo_cierre: self.cero.contains(&self.ahora()),
                 ..de_sobra()
             })
         }
@@ -2199,11 +2488,198 @@ mod pruebas {
                 let puesta = (p.simbolo.clone(), self.ahora(), dolares, espera);
                 self.puestas.lock().unwrap().push(puesta);
             }
+            if self.red_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(self.red_ms)).await;
+            }
             Ok(Respuesta::Parte {
                 llenado: 0.0,
                 sigue: p.metodo != Metodo::Delete,
             })
         }
+    }
+
+    /// Con cada segundo, con cada minuto y sin decir el ritmo la bolsa oye también su cuenta. Las monedas, sólo con cada segundo.
+    #[test]
+    fn lo_que_oye_cada_motor_segun_el_ritmo() {
+        let de_semana = sabe();
+        let con = |cada_semana, cada_precio, semana: bool| {
+            que_oye(&Configuracion {
+                bolsa: true,
+                semana: semana.then_some(&de_semana),
+                en_uno: Some(1.12),
+                cada_semana,
+                cada_precio,
+                ..Default::default()
+            })
+        };
+        for (cada, oye) in [
+            (None, (Some(false), false)),
+            (Some(60), (Some(false), false)),
+            (Some(1), (Some(false), true)),
+            (Some(5), (Some(true), false)),
+            (Some(30), (None, false)),
+        ] {
+            assert_eq!(con(cada, false, true), oye, "{cada:?}");
+            assert_eq!(con(cada, false, false), (None, false), "{cada:?}");
+        }
+        assert_eq!(con(Some(30), true, true), (Some(true), false));
+        assert_eq!(con(None, true, true), (Some(false), false));
+        // Con un cambio pendiente ya se oye lo que la regla de después puede necesitar, aunque la de ahora no sepa de entre semana
+        let cambios = cambios::Cambios::nuevo("no_se_lee.json".into());
+        for (cada, cada_precio, oye) in [
+            (5, false, Some(true)),
+            (30, true, Some(true)),
+            (30, false, None),
+        ] {
+            let c = Configuracion {
+                bolsa: true,
+                en_uno: Some(1.12),
+                cada_semana: Some(cada),
+                cada_precio,
+                cambia: Some(&cambios),
+                ..Default::default()
+            };
+            assert_eq!(que_oye(&c), (oye, false), "{cada} {cada_precio}");
+        }
+    }
+
+    /// Los índices son viejos y se piden. El canal sigue; se corta a los 100 ms; o la red no contesta. Los casos que deben fallar:
+    /// quedarse sin nada con que decidir ese minuto porque se cortó, volver a preguntarlo todo sin que se haya cortado, y decidir
+    /// con el índice de hace dos segundos porque la red falló.
+    #[tokio::test(start_paused = true)]
+    async fn si_el_canal_se_corta_mientras_se_completa_se_pregunta_todo() {
+        for (corta, contesta, indices, veces) in [
+            (false, true, TODOS, 1),
+            (true, true, TODOS, 2),
+            (false, false, 0, 0),
+        ] {
+            let feria = Feria::nueva(T);
+            let foto = Mirada::pide(&feria, true).await.unwrap();
+            let mut b = EnMarcha::nueva(Some(Canal::falso(&foto)), feria, 0..0);
+            b.red_ms = 230;
+            let b = Arc::new(b);
+            tokio::time::advance(Duration::from_millis(2001)).await;
+            for (s, p) in &foto.precios {
+                let trato = json!({"e":"aggTrade","s":s,"p":p});
+                b.canal().unwrap().inyecta(trato);
+            }
+            let mut completan = JoinSet::new();
+            let bolsa = Arc::clone(&b);
+            completan.spawn(async move {
+                if !contesta {
+                    return Err("sin red".to_owned());
+                }
+                let falta = [false, true, false];
+                (bolsa.canal().unwrap())
+                    .completar(bolsa.as_ref(), falta)
+                    .await
+            });
+            let corte = async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if corta {
+                    b.canal().unwrap().corta();
+                }
+            };
+            let (m, ()) = tokio::join!(Mirada::al_completar(b.as_ref(), &mut completan), corte);
+            assert_eq!(m.unwrap().indices.len(), indices, "{corta} {contesta}");
+            assert_eq!(b.indices.lock().unwrap().len(), veces, "{corta} {contesta}");
+        }
+    }
+
+    /// Cuánto después del minuto sale la primera orden de cada uno de los dos que saltan, si uno calla, la red tarda 230 ms y la
+    /// cuenta dice un rato que no hay dinero.
+    async fn con_un_mudo(mudo: usize, cero: std::ops::Range<u64>) -> [Option<u64>; 2] {
+        let feria = Feria::nueva(T);
+        let canal = Canal::falso(&Mirada::pide(&feria, true).await.unwrap());
+        let mut b = EnMarcha::nueva(Some(canal), feria, 0..0);
+        let corte = T + 4 * MINUTO_MS;
+        (b.red_ms, b.cero) = (230, corte + cero.start..corte + cero.end);
+        let b = Arc::new(b);
+        let mensajes = async {
+            tokio::time::sleep(Duration::from_millis(corte - b.ahora() - 2500)).await;
+            let c = b.canal().unwrap();
+            let fuente = Feria::nueva(corte);
+            fuente.salta.store(corte, Ordering::Relaxed);
+            let datos = Mirada::pide(&fuente, true).await.unwrap();
+            c.foto(Some(&datos));
+            tokio::time::sleep(Duration::from_millis(2490)).await;
+            for i in (0..TODOS).filter(|i| *i != mudo) {
+                let s = nombre(i);
+                let (compra, venta) = datos.libros[&s];
+                c.inyecta(json!({"e":"aggTrade","s":s,"p":datos.precios[&s]}));
+                c.inyecta(json!({"e":"markPriceUpdate","s":s,"i":datos.indices[&s]}));
+                c.inyecta(json!({"e":"bookTicker","s":s,"b":compra,"a":venta}));
+            }
+        };
+        tokio::join!(b.corre(con_semana(), false), mensajes);
+        let puestas = b.puestas.lock().unwrap();
+        [3, 4].map(|i| {
+            let suya = |p: &&(String, u64, f64, bool)| p.0 == nombre(i) && p.1 >= corte;
+            puestas.iter().find(suya).map(|p| p.1 - corte)
+        })
+    }
+
+    /// El que calla puede ser cualquiera, o el que hay que comprar: ése sale cuando la red trae lo suyo. El caso que debe fallar: que
+    /// justo entonces la cuenta diga que no hay dinero, se vuelva a leer, y lo que trajo la red se dé por gastado: el que faltaba
+    /// esperaría al minuto siguiente.
+    #[tokio::test(start_paused = true)]
+    async fn minuto_con_red_de_230_y_un_mudo() {
+        let pronto = |t: Option<u64>, hasta| t.is_some_and(|t| t < hasta);
+        let salen = con_un_mudo(0, 0..0).await;
+        assert!(salen.iter().all(|t| pronto(*t, 150)), "{salen:?}");
+        // Tras dudar de la cuenta se descansa tres segundos antes de volver a leerla
+        for (cero, tarda) in [(0..0, 1_000), (100..400, 5_000)] {
+            let salen = con_un_mudo(3, cero.clone()).await;
+            let bien = salen[0].is_some_and(|t| (230..tarda).contains(&t));
+            assert!(bien, "{cero:?} {salen:?}");
+            assert!(pronto(salen[1], 150), "{cero:?} {salen:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn el_respaldo_no_pisa_el_indice_recibido_en_vuelo() {
+        let feria = Feria::nueva(T);
+        let foto = Mirada::pide(&feria, true).await.unwrap();
+        let c = Canal::falso(&foto);
+        let mut b = EnMarcha::nueva(Some(c), feria, 0..0);
+        b.red_ms = 230;
+        let canal = b.canal().unwrap();
+        tokio::time::advance(Duration::from_millis(2001)).await;
+        for i in 0..TODOS {
+            let s = nombre(i);
+            canal.inyecta(json!({"e":"aggTrade","s":s,"p":foto.precios[&s]}));
+        }
+        let (_, falta) = canal.reciente().unwrap();
+        assert_eq!(falta, [false, true, false]);
+        let llega = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            canal.inyecta(json!({"e":"markPriceUpdate","s":nombre(3),"i":777.125}));
+        };
+        let (fin, ()) = tokio::join!(canal.completar(&b, falta), llega);
+        fin.unwrap();
+        let (m, falta) = canal.reciente().unwrap();
+        assert_eq!(falta, [false; 3]);
+        assert_eq!(m.indices[&nombre(3)], 777.125);
+        assert_eq!(m.indices.len(), TODOS);
+        assert_eq!(b.indices.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn misma_foto_mismas_notas_y_corte_con_respaldo() {
+        let (obj, foto, t, mut memoria, _) = al_minuto(&con_semana()).await;
+        let v = obj.vivo.unwrap();
+        let cerrada::Regla::Abierta(dia, sabe) = &v.regla else {
+            panic!()
+        };
+        let c = Canal::falso(&foto);
+        let (otra, falta) = c.reciente().unwrap();
+        assert_eq!(falta, [false; 3]);
+        let mut calcula = |m| notas(dia, sabe, &v.nombres, m, t, &mut memoria.minutero).unwrap();
+        assert_eq!(calcula(&foto), calcula(&otra));
+        c.corta();
+        let b = EnMarcha::nueva(Some(c), Feria::nueva(T), 0..0);
+        assert!(!Mirada::pide(&b, true).await.unwrap().indices.is_empty());
+        assert_eq!(b.indices.lock().unwrap().len(), 1);
     }
 
     /// El motor entero, ocho minutos de un lunes de madrugada. El caso que debe fallar: que entre semana los precios lleguen sin

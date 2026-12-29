@@ -530,6 +530,11 @@ impl Vivo {
         self.abierta() && bolsa_abierta::por_abrir(ahora, self.manda.antes)
     }
 
+    /// Si en ese contrato manda ahora lo que se espera al abrir su bolsa, y no su nota de siempre.
+    pub(super) fn abre_su_bolsa(&self, s: &str, ahora: u64) -> bool {
+        (self.ajustes.aperturas.as_ref()).is_some_and(|a| a.abre(s, ahora))
+    }
+
     pub(super) fn tope_asia(&self, s: &str) -> Option<f64> {
         self.asia.as_ref()?;
         let a = self.ajustes.aperturas.as_ref()?;
@@ -732,7 +737,7 @@ impl Vivo {
                     }
                 }
                 // En los que entre semana no pagan ni se abre ni se completa, salvo cuando abre su bolsa, que es otra regla
-                let abre = |s| (self.ajustes.aperturas.as_ref()).is_some_and(|a| a.abre(s, ahora));
+                let abre = |s: &str| self.abre_su_bolsa(s, ahora);
                 for (s, llega) in self.nombres.iter().zip(&mut llega) {
                     if self.abierta() && self.ajustes.quita_semana.contains(s) && !abre(s) {
                         *llega = false;

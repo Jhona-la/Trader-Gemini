@@ -172,8 +172,68 @@ fn dos_ejecuciones_del_mismo_milisegundo_pueden_aumentar_el_acumulado() {
 }
 
 #[test]
+fn una_salida_no_se_retira_por_nota() {
+    let mut m = motor();
+    m.por_nota = Some(Mapa::new());
+    let mut o = objetivo();
+    o.pesos.get_mut(S).unwrap().0 = 0.0;
+    let salida = paso(&mut m, T, &cuenta(0.75, INICIO), Some(&o)).remove(0);
+    assert!(salida.no_abre());
+    assert!(!m.invalidar_entrada(salida.id, strategy_core::bolsa_abierta::Nota::Fuera));
+    assert!(!m.seguimiento[&salida.id].quitar);
+}
+
+#[test]
+fn tres_idas_y_vueltas_reservan_siempre_la_retirada() {
+    let mut m = motor();
+    m.por_nota = Some(Mapa::new());
+    let mut p = primero(&mut m);
+    let mut enviados = 1;
+    for i in 0..10 {
+        let t = T + i * 1000;
+        m.respuesta(
+            &p,
+            Ok(Respuesta::Parte {
+                llenado: 0.,
+                sigue: true,
+            }),
+            i,
+        );
+        assert!(m.invalidar_entrada(p.id, strategy_core::bolsa_abierta::Nota::Fuera));
+        let baja = m.programar(t, vec![], true).remove(0);
+        assert_eq!(baja.metodo, Metodo::Delete);
+        enviados += 1;
+        m.respuesta(
+            &baja,
+            Ok(Respuesta::Parte {
+                llenado: 0.,
+                sigue: false,
+            }),
+            i,
+        );
+        let nueva = |id| {
+            let mut q = primero(&mut motor());
+            q.id = id;
+            q
+        };
+        assert!(m
+            .programar(t, vec![(0, nueva(20 + i), 100.)], true)
+            .is_empty());
+        m.nueva_nota(|s| s == S);
+        let mut altas = m.programar(t, vec![(0, nueva(30 + i), 100.)], true);
+        if altas.is_empty() {
+            break;
+        }
+        p = altas.remove(0);
+        enviados += 1;
+    }
+    assert_eq!(enviados, 6);
+}
+
+#[test]
 fn la_retirada_en_vuelo_se_cruza_con_un_llenado() {
     let mut m = motor();
+    m.por_nota = Some(Mapa::new());
     let p = primero(&mut m);
     m.respuesta(
         &p,
@@ -183,7 +243,9 @@ fn la_retirada_en_vuelo_se_cruza_con_un_llenado() {
         }),
         0,
     );
-    m.seguimiento.get_mut(&p.id).unwrap().quitar = true;
+    use strategy_core::bolsa_abierta::Nota;
+    assert!(!m.invalidar_entrada(p.id, Nota::Puntos(7.)));
+    assert!(m.invalidar_entrada(p.id, Nota::Puntos(5.)));
     let quitar = m.programar(T + 1, vec![], true).remove(0);
     assert_eq!(quitar.metodo, Metodo::Delete);
     assert!(m
@@ -276,21 +338,28 @@ fn plaza() -> Testnet {
 }
 
 fn plaza_con_catalogo(info: Value) -> Testnet {
-    let (_, mut b) = Testnet::nueva("simulada", "simulado")
+    dos_plazas(info).1
+}
+
+/// Las monedas, que preguntan su cuenta, y la bolsa, que oye la suya: lo que hay con cada minuto.
+fn dos_plazas(info: Value) -> (Testnet, Testnet) {
+    let (mut monedas, mut bolsa) = Testnet::nueva("simulada", "simulado")
         .unwrap()
         .en_dos()
         .unwrap();
-    b.de_bolsa
-        .set(BTreeSet::from([S.into(), "FIJAUSDT".into()]))
-        .unwrap();
-    assert!(b
-        .en_usdc
-        .set(contrato::EnUsdc::del_catalogo(&info, false).unwrap())
-        .is_ok());
-    b.respuestas = Some(Mutex::default());
-    b.canal = Some(oido::Canal::default());
-    oido::abre(&b.canal().unwrap().privada).latido();
-    b
+    for b in [&mut monedas, &mut bolsa] {
+        b.de_bolsa
+            .set(BTreeSet::from([S.into(), "FIJAUSDT".into()]))
+            .unwrap();
+        assert!(b
+            .en_usdc
+            .set(contrato::EnUsdc::del_catalogo(&info, false).unwrap())
+            .is_ok());
+        b.respuestas = Some(Mutex::default());
+    }
+    bolsa.canal = Some(oido::Canal::default());
+    oido::abre(&bolsa.canal().unwrap().privada).latido();
+    (monedas, bolsa)
 }
 
 fn responder(b: &Testnet, ruta: &'static str, cuerpo: Resultado<String>) {
@@ -572,6 +641,50 @@ async fn diez_segundos_muda_el_llenado_se_concilia_antes_de_decidir() {
     assert!(paso(&mut m, T + 10_000, &al_dia, Some(&objetivo())).is_empty());
 }
 
+/// El canal deja de hablar sin cerrarse, la orden se llena y medio segundo después se decide con la cuenta de antes. El caso que
+/// debe fallar: pedir otra vez lo que ya entró, o que al preguntar por la red no quede apuntado.
+#[tokio::test(start_paused = true)]
+async fn medio_segundo_de_silencio_no_compra_dos_veces() {
+    let b = plaza();
+    let mut m = motor();
+    let p = primero(&mut m);
+    let espera = Ok(Respuesta::Parte {
+        llenado: 0.0,
+        sigue: true,
+    });
+    m.respuesta(&p, espera, 0);
+    let quieta = |q, ruta| {
+        let mut v: Value = serde_json::from_str(&red(q, "1000").unwrap()).unwrap();
+        v["positions"].as_array_mut().unwrap().truncate(1);
+        responder(&b, ruta, Ok(v.to_string()));
+    };
+    quieta("0", CUENTA);
+    assert!(b.cuenta(false).await.unwrap().posiciones.is_empty());
+    advance(Duration::from_millis(500)).await;
+    // Sin respuesta preparada: si preguntara, fallaría
+    let de_antes = b.cuenta(false).await.unwrap();
+    assert!(de_antes.posiciones.is_empty());
+    let salen = paso(&mut m, T + 500, &de_antes, Some(&objetivo()));
+    assert!(salen.iter().all(|p| p.metodo != Metodo::Post), "{salen:?}");
+    advance(Duration::from_secs(3)).await;
+    quieta("0.75", BREVE);
+    responder(
+        &b,
+        ORDEN,
+        Ok(
+            r#"{"symbol":"BTCUSDT","clientOrderId":"bolsa-v1-7","orderId":8886774,
+        "side":"BUY","origQty":"0.750","executedQty":"0.750","status":"FILLED"}"#
+                .into(),
+        ),
+    );
+    let al_dia = b.cuenta(false).await.unwrap();
+    let consulta = unico(m.por_conciliar(&al_dia), Metodo::Get);
+    m.respuesta(&consulta, b.orden(&consulta).await, 3_500);
+    assert_eq!(m.ronda.as_ref().unwrap().mesa.posicion(0), 0.75);
+    assert!(m.registro.pendientes.is_empty());
+    assert!(paso(&mut m, T + 3_500, &al_dia, Some(&objetivo())).is_empty());
+}
+
 #[tokio::test(start_paused = true)]
 async fn sin_canal_se_consultan_ambas_cosas_en_cada_vuelta() {
     let mut b = plaza();
@@ -632,6 +745,24 @@ async fn un_cambio_durante_la_lectura_impide_instalar_una_foto_anterior() {
     responder(&b, BREVE, red("0.75", "999"));
     let c = b.cuenta(false).await.unwrap();
     assert_eq!((c.posiciones[S], c.patrimonio), (0.75, 999.0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn la_foto_que_vence_dentro_del_minuto_se_pide_antes_y_una_sola_vez() {
+    let b = plaza();
+    responder(&b, CUENTA, red("0", "1000"));
+    b.cuenta(false).await.unwrap();
+    let privada = &b.canal().unwrap().privada;
+    for (pasan, pide) in [(27, false), (1, true)] {
+        for _ in 0..pasan {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            oido::abre(privada).latido();
+        }
+        let mut p = oido::abre(privada);
+        p.preparar_minuto();
+        assert_eq!(p.cuenta(false, T).is_none(), pide, "a los {pasan}");
+        assert!(p.cuenta(false, T).is_some());
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -755,6 +886,53 @@ async fn en_las_monedas_se_aplica_el_contrato_de_cada_pata_al_aviso_de_cuenta() 
         c.posiciones,
         Mapa::from([(S.into(), 0.25), ("BTC~USDT".into(), -0.1)])
     );
+}
+
+// La misma cuenta para los dos. Lo de una moneda no entra en la de la bolsa aunque llegue por su canal, las monedas siguen
+// preguntando en cada vuelta, y con el canal callado la bolsa pregunta también.
+#[tokio::test(start_paused = true)]
+async fn cada_minuto_la_bolsa_oye_su_cuenta_y_las_monedas_preguntan() {
+    let info = json!({"symbols":[{"symbol":S},{"symbol":"FIJAUSDT"},{"symbol":"ETHUSDT"}]});
+    let (monedas, bolsa) = dos_plazas(info);
+    let foto = |de_bolsa: &str, de_moneda: &str, saldo: &str| {
+        let mut v: Value = serde_json::from_str(&red(de_bolsa, saldo).unwrap()).unwrap();
+        v["positions"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"symbol":"ETHUSDT",
+            "positionSide":"LONG","positionAmt":de_moneda,"unrealizedProfit":"0",
+            "initialMargin":"1","leverage":"5","notional":"100"}));
+        Ok(v.to_string())
+    };
+    let quedan = |b: &Testnet| b.respuestas.as_ref().unwrap().lock().unwrap().len();
+    let (la_bolsa, las_monedas) = (
+        |q| Mapa::from([(S.to_owned(), q), ("FIJAUSDT".to_owned(), -2.0)]),
+        |q| Mapa::from([("ETHUSDT".to_owned(), q)]),
+    );
+    for b in [&monedas, &bolsa] {
+        responder(b, CUENTA, foto("0.1", "0.25", "1000"));
+    }
+    assert_eq!(bolsa.cuenta(false).await.unwrap().posiciones, la_bolsa(0.1));
+    let c = monedas.cuenta(false).await.unwrap();
+    assert_eq!(c.posiciones, las_monedas(0.25));
+
+    let aviso = json!({"e":"ACCOUNT_UPDATE","E":T+1,"T":T,"a":{"m":"ORDER",
+        "B":[{"a":"USDT","wb":"998","cw":"998","bc":"0"}],"P":[
+        {"s":S,"pa":"0.75","ep":"100","up":"0","ps":"LONG"},
+        {"s":"ETHUSDT","pa":"0.5","ep":"100","up":"0","ps":"LONG"}]}});
+    bolsa.actualizar(&aviso).unwrap();
+    let c = bolsa.cuenta(false).await.unwrap();
+    assert_eq!((c.posiciones, c.patrimonio), (la_bolsa(0.75), 998.0));
+    responder(&monedas, BREVE, foto("0.75", "0.5", "998"));
+    let c = monedas.cuenta(false).await.unwrap();
+    assert_eq!((c.posiciones, c.patrimonio), (las_monedas(0.5), 998.0));
+    assert_eq!((quedan(&monedas), quedan(&bolsa)), (0, 0));
+
+    advance(Duration::from_secs(4)).await;
+    responder(&bolsa, BREVE, foto("0.9", "0.5", "997"));
+    let c = bolsa.cuenta(false).await.unwrap();
+    assert_eq!((c.posiciones, c.patrimonio), (la_bolsa(0.9), 997.0));
+    assert_eq!(quedan(&bolsa), 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1217,6 +1395,25 @@ fn el_minimo_a_mercado_se_mide_despues_del_tope() {
 
 // Rojo quitando «q.cerrar > 1» de Cupo::reservar: entra el 48 y ninguno guarda sitio para salir.
 #[test]
+fn treinta_y_tres_sin_esperar_el_primer_acuse() {
+    let (_, mut bolsa) = dos_motores(None);
+    let nombres: Vec<_> = (0..33).map(|i| format!("C{i:02}")).collect();
+    let metas: Vec<_> = nombres.iter().map(|s| (s.as_str(), 0.1)).collect();
+    let c = cuenta(0., 50.);
+    let primera = decidir_en(&mut bolsa, T, &c, &metas);
+    assert_eq!(primera.len(), 33);
+    assert_eq!(
+        primera
+            .iter()
+            .map(|p| &p.simbolo)
+            .collect::<BTreeSet<_>>()
+            .len(),
+        33
+    );
+    assert!(decidir_en(&mut bolsa, T + 100, &c, &metas).is_empty());
+}
+
+#[test]
 fn con_veintiocho_de_bolsa_seis_tiene_diecinueve_a_la_vez() {
     let (mut a, mut b) = dos_motores(None);
     let c = cuenta(0.0, 50.0);
@@ -1233,8 +1430,8 @@ fn con_veintiocho_de_bolsa_seis_tiene_diecinueve_a_la_vez() {
     };
     let (bolsa, seis) = metas.split_at(28);
     let primeras = turno(&mut b, 0, bolsa);
-    assert_eq!(primeras.len(), 16);
-    assert_eq!(turno(&mut b, 1_000, bolsa).len(), 12);
+    assert_eq!(primeras.len(), 28);
+    assert!(turno(&mut b, 1_000, bolsa).is_empty());
     for (ms, salen) in [(2_000, 16), (3_000, 3), (4_000, 0)] {
         assert_eq!(turno(&mut a, ms, seis).len(), salen);
     }

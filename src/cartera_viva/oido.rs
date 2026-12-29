@@ -24,7 +24,7 @@ const ENTRE_UNO_Y_OTRO: Duration = Duration::from_millis(250);
 
 /// El precio de un contrato, el de su acción, los dos de su libro y el número del último trato. Cero, si no se sabe.
 #[derive(Default)]
-struct Ficha([AtomicU64; 5]);
+struct Ficha([AtomicU64; 5], [AtomicU64; 4], Mutex<()>);
 const PRECIO: usize = 0;
 const INDICE: usize = 1;
 const COMPRA: usize = 2;
@@ -102,6 +102,8 @@ impl Oido {
             return;
         }
         for f in self.fichas.values() {
+            let _turno = abre(&f.2);
+            TRAE[ruta].iter().for_each(|c| f.1[*c].store(0, Relaxed));
             TRAE[ruta].iter().for_each(|c| f.0[*c].store(0, Relaxed));
         }
         self.hablan[ruta].store(self.hora(), Relaxed);
@@ -142,9 +144,13 @@ impl Oido {
         let Some((s, ficha)) = v["s"].as_str().and_then(|s| self.fichas.get_key_value(s)) else {
             return true;
         };
+        let turno = abre(&ficha.2);
         let mut cambia = false;
-        let mut pon = |cual, clave: &str| {
+        let mut pon = |cual: usize, clave: &str| {
             if let Ok(x) = numero(&v[clave]) {
+                if x.is_finite() && x >= 0.0 {
+                    ficha.1[cual].store(self.hora(), Relaxed);
+                }
                 ficha.pon(cual, x);
                 cambia |= x > 0.0;
                 // Un lado del libro que llega vacío ya no vale lo de antes: hasta que vuelva, de ese contrato no se sabe el hueco
@@ -171,6 +177,7 @@ impl Oido {
             }
             _ => {}
         }
+        drop(turno);
         if cambia && self.vale() {
             let mut cambios = abre(&self.cambios);
             if let Some(tx) = cambios.as_ref() {
@@ -188,6 +195,7 @@ impl Oido {
     /// Lo que se acaba de preguntar, donde todavía no ha llegado nada.
     fn rellena(&self, m: &Mirada) {
         for (s, f) in &self.fichas {
+            let _turno = abre(&f.2);
             let libro = m.libros.get(s);
             let trae = [
                 m.precios.get(s).copied(),
@@ -197,6 +205,7 @@ impl Oido {
             ];
             for (cual, x) in trae.into_iter().enumerate() {
                 if let (None, Some(x)) = (f.lee(cual), x) {
+                    f.1[cual].store(self.hora(), Relaxed);
                     f.pon(cual, x);
                 }
             }
@@ -334,6 +343,14 @@ impl Canal {
     }
 
     pub(super) fn libros(&self, red: Option<(&Value, Instant)>) -> Option<Value> {
+        self.filas_locales(red, false).map(|(v, _)| v)
+    }
+
+    pub(super) fn filas_locales(
+        &self,
+        red: Option<(&Value, Instant)>,
+        parcial: bool,
+    ) -> Option<(Value, bool)> {
         let locales = abre(&self.locales);
         let o = &locales.as_ref()?.0;
         let mut m = abre(o.locales.as_ref()?);
@@ -354,7 +371,9 @@ impl Canal {
                 }
             }
         }
-        (m.len() == o.fichas.len()).then_some(())?;
+        if !parcial && m.len() != o.fichas.len() {
+            return None;
+        }
         let ahora = Instant::now();
         let mut filas = Vec::with_capacity(m.len());
         for (_, cuando, dato) in m.values() {
@@ -362,6 +381,9 @@ impl Canal {
                 .saturating_duration_since(*cuando)
                 .as_nanos()
                 .div_ceil(1_000_000) as u64;
+            if parcial && (edad > 2000 || edad >= COTIZACION_VIEJA_MS) {
+                continue;
+            }
             if edad >= COTIZACION_VIEJA_MS {
                 return None;
             }
@@ -369,7 +391,8 @@ impl Canal {
             fila["edad_local_ms"] = edad.into();
             filas.push(fila);
         }
-        Some(Value::Array(filas))
+        let incompleta = filas.len() != o.fichas.len();
+        Some((Value::Array(filas), incompleta))
     }
 
     pub(super) fn sigue_precios(&self, anterior: Option<Cambios>) -> Option<(Mirada, Cambios)> {
@@ -420,6 +443,70 @@ impl Canal {
 
     fn oido(&self) -> Option<Arc<Oido>> {
         abre(&self.oido).as_ref().map(|(o, _)| o.clone())
+    }
+
+    /// Lo último de cada empresa, y qué lista falta por preguntar. El índice llega cada segundo, así que con más de dos no vale.
+    /// Un trato o un libro sólo llegan cuando cambian: mientras hable el canal, el último sigue siendo el bueno.
+    pub(super) fn reciente(&self) -> Option<(Mirada, [bool; 3])> {
+        let o = self.oido()?;
+        if !o.vale() {
+            return None;
+        }
+        let mut m = Mirada::default();
+        let mut falta = [false; 3];
+        for (s, f) in &o.fichas {
+            let _turno = abre(&f.2);
+            let ahora = o.hora();
+            let lee = |k: usize| {
+                let t = f.1[k].load(Relaxed);
+                let vale = k != INDICE || ahora.saturating_sub(t) <= 2000;
+                f.lee(k).filter(|_| t != 0 && vale)
+            };
+            if let Some(x) = lee(PRECIO) {
+                m.precios.insert(s.clone(), x);
+            } else {
+                falta[0] = true;
+            }
+            if let Some(x) = lee(INDICE) {
+                m.indices.insert(s.clone(), x);
+            } else {
+                falta[1] = true;
+            }
+            if let (Some(c), Some(v)) = (lee(COMPRA), lee(VENTA)) {
+                m.libros.insert(s.clone(), (c, v));
+            } else {
+                falta[2] = true;
+            }
+        }
+        o.vale().then_some((m, falta))
+    }
+
+    pub(super) async fn completar(&self, b: &impl Bolsa, falta: [bool; 3]) -> Resultado<()> {
+        let Some(o) = self.oido() else { return Ok(()) };
+        let inicio = o.hora();
+        let m = Mirada::por_red(b, falta).await?;
+        if !o.vale() {
+            return Ok(());
+        }
+        for (s, f) in &o.fichas {
+            let _turno = abre(&f.2);
+            let libro = m.libros.get(s);
+            let datos = [
+                m.precios.get(s),
+                m.indices.get(s),
+                libro.map(|l| &l.0),
+                libro.map(|l| &l.1),
+            ];
+            for (k, x) in datos.into_iter().enumerate() {
+                let t = f.1[k].load(Relaxed);
+                let viejo = k == INDICE && inicio.saturating_sub(t) > 2000;
+                if let Some(&x) = x.filter(|_| t == 0 || viejo) {
+                    f.pon(k, x);
+                    f.1[k].store(inicio, Relaxed);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Lo último de todos, si se puede creer.
@@ -480,6 +567,7 @@ pub(super) struct Privada {
     importes: Mapa<f64>,
     marca: (u64, u64),
     leyendo: bool,
+    adelantar: bool,
 }
 
 impl Privada {
@@ -493,7 +581,16 @@ impl Privada {
         self.voz.is_some_and(|t| t.elapsed() < SILENCIO)
             && self.foto.as_ref().is_some_and(|(_, c)| !c.dobles)
     }
+    pub(super) fn preparar_minuto(&mut self) {
+        // Si el contraste periódico vence durante el corte se adelanta, nunca se aplaza.
+        self.adelantar = self
+            .foto
+            .as_ref()
+            .is_some_and(|(t, _)| t.elapsed().as_secs() >= 28);
+    }
+
     pub(super) fn cuenta(&mut self, forzar: bool, inicio: u64) -> Option<Cuenta> {
+        let forzar = std::mem::take(&mut self.adelantar) || forzar;
         if let Some((t, c)) = &self.foto {
             if !forzar && self.vigente() && t.elapsed().as_secs() < 30 {
                 return Some(c.clone());
@@ -854,6 +951,10 @@ mod pruebas {
         tokio::time::advance(Duration::from_millis(4_900)).await;
         assert!(o.recibe(1, &v.replace("400900217", "400900218")));
         let foto = leer_libros(&canal.libros(None).unwrap(), 10_000).unwrap();
+        let (rapida, falta) = canal.filas_locales(None, true).unwrap();
+        assert!(falta);
+        assert_eq!(rapida.as_array().unwrap().len(), 1);
+        assert_eq!(rapida[0]["symbol"], T);
         assert_eq!(foto["QUIETOUSDT"].hora_ms, 5_100);
         assert_eq!(foto[T].hora_ms, 10_000);
         tokio::time::advance(Duration::from_millis(101)).await;
@@ -883,6 +984,25 @@ mod pruebas {
             indices: de(indice).into(),
             libros: Mapa::from([(T.to_owned(), libro)]),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn el_indice_caduca_a_los_dos_segundos_y_lo_que_solo_llega_al_cambiar_no() {
+        let mut inicial = mirada(7., 8., (9., 10.));
+        inicial.precios.remove("QUIETOUSDT");
+        let c = Canal::falso(&inicial);
+        tokio::time::advance(Duration::from_millis(2000)).await;
+        assert_eq!(c.reciente().unwrap().1, [false; 3]);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let (foto, falta) = c.reciente().unwrap();
+        assert_eq!(falta, [false, true, false]);
+        assert!(foto.indices.is_empty());
+        assert_eq!((foto.precios[T], foto.libros[T]), (7., (9., 10.)));
+        c.inyecta(json!({"e":"markPriceUpdate","s":T,"i":12.}));
+        let (foto, falta) = c.reciente().unwrap();
+        assert_eq!((falta, foto.indices[T]), ([false; 3], 12.));
+        c.corta();
+        assert!(c.reciente().is_none());
     }
 
     fn abierto() -> Oido {
