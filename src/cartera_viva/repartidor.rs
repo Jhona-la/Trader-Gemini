@@ -293,6 +293,10 @@ pub struct Repartidor {
     /// Hasta qué momento se fía uno del archivo entero, en milisegundos: después se pone la mitad. Quien lo escriba cada noche lo
     /// alarga cada noche, y si deja de hacerlo la cartera no se queda para siempre con lo último que dijo.
     caduca: Option<u64>,
+    /// Desde cuántos dólares en la cuenta abren los modelos de monedas. Con menos, los mínimos de cada contrato no dejan repartir
+    /// entre cien y saldrían unas pocas, que no es lo que se ha medido: sólo sueltan lo que lleven.
+    #[serde(default)]
+    pub(super) monedas: f64,
     reglas: Vec<Manda>,
     #[cfg(feature = "repaso-noche")]
     #[serde(skip)]
@@ -348,6 +352,7 @@ impl Repartidor {
             && r.pone
                 .iter()
                 .all(|x| *x == 0.0 || (0.005..=1.0).contains(x))
+            && (0.0..=1e9).contains(&r.monedas)
             && r.quita.iter().all(|s| contrato_usdt(s));
         bien.then_some(r)
     }
@@ -415,6 +420,7 @@ impl Repartidor {
             reglas.push(Arc::new(Self {
                 quita: self.quita.clone(),
                 pone: entera(),
+                monedas: self.monedas,
                 caduca: None,
                 origen_noche: None,
                 reglas: vec![m],
@@ -455,6 +461,9 @@ pub fn repartidor(
     println!("BOLSA REPARTIDOR reglas={n} cierres={cierres} quita={quita} sha256={huella}");
     let ([abierta, cerrada], caduca) = (r.pone, r.caduca.map_or("no".into(), |x| x.to_string()));
     println!("BOLSA PONE abierta={abierta} cerrada={cerrada} caduca={caduca}");
+    if r.monedas > 0.0 {
+        println!("MONEDAS desde={} dólares", r.monedas);
+    }
     Ok(Some(Arc::new(r)))
 }
 
@@ -522,6 +531,12 @@ mod pruebas {
             json!(1),
         ] {
             assert_eq!(pone(mal.clone()), None, "{mal}");
+        }
+        let monedas = |v: Value| lee(json!({"monedas": v, "reglas": [{}]})).map(|r| r.monedas);
+        assert_eq!(lee(json!({"reglas": [{}]})).unwrap().monedas, 0.0);
+        assert_eq!(monedas(json!(1000)), Some(1000.0));
+        for mal in [json!(-1), json!(1.1e9), json!("mil"), json!(null)] {
+            assert_eq!(monedas(mal.clone()), None, "{mal}");
         }
         // Pasada su hora se pone la mitad de lo que decía, con la bolsa abierta y con ella cerrada
         let r = lee(json!({"pone": [1, 0.5], "caduca": 1_000, "reglas": [{}]})).unwrap();

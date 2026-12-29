@@ -5408,6 +5408,7 @@ impl Motor {
         if self.indice == 1 {
             if let (Some(v), Some(c)) = (objetivo.and_then(|o| o.vivo.as_ref()), cuenta) {
                 let mut comun = oido::abre(&self.comun);
+                comun.monedas = v.ajustes.repartidor.as_ref().map_or(0.0, |r| r.monedas);
                 if comun.tope.is_some() {
                     comun.lados = LimiteLados::de(v, c);
                 }
@@ -5568,6 +5569,11 @@ impl Motor {
         }
         if cuenta.is_some_and(|c| c.frena(0.0, ahora)) {
             if let Some(r) = self.ronda.as_mut().filter(|r| r.bolsa) {
+                r.mesa.solo_reducir();
+            }
+        }
+        if cuenta.is_some_and(|c| c.patrimonio < oido::abre(&self.comun).monedas) {
+            if let Some(r) = self.ronda.as_mut().filter(|r| !r.bolsa) {
                 r.mesa.solo_reducir();
             }
         }
@@ -5934,6 +5940,7 @@ pub async fn ejecutar(
             .ok_or("A_OSCURAS necesita TOPE para compartir reservas y marcas")?;
         oido::abre(&b.estado_api).oscuras = Some(veces);
     }
+    oido::abre(&b.estado_api).monedas = config.repartidor.map_or(0.0, |r| r.monedas);
     if config.tope.is_some() {
         let mut comun = oido::abre(&b.estado_api);
         comun.fotos = vec![Cuenta::default(); 1 + usize::from(config.bolsa)];
@@ -9566,6 +9573,32 @@ mod pruebas {
                     .is_err(),
                 "{b}"
             );
+        }
+    }
+
+    /// Con menos dinero del que dice la regla, los modelos de monedas no abren y sueltan lo que lleven. Los de bolsa no se enteran.
+    #[test]
+    fn con_poco_dinero_las_monedas_solo_sueltan() {
+        for (desde, hay, abre) in [(0., 999.9, true), (1000., 999.9, false), (1000., 1000., true)] {
+            for (mut o, afecta) in [(objetivo(), true), (de_bolsa(objetivo().pesos), false)] {
+                let mut m = motor();
+                oido::abre(&m.comun).monedas = desde;
+                let pide = |m: &mut Motor, o: &Objetivo, posicion| {
+                    let p = paso(m, T, &cuenta(posicion, hay), Some(o));
+                    p.iter().map(Pedido::no_abre).collect::<Vec<_>>()
+                };
+                let abren = pide(&mut m, &o, 0.);
+                assert_eq!(
+                    abren.contains(&false),
+                    abre || !afecta,
+                    "{desde} {hay} {afecta}"
+                );
+                // Lo que ya se llevaba y no se quiere sale igual
+                let mut m = motor();
+                oido::abre(&m.comun).monedas = desde;
+                o.pesos.get_mut(S).unwrap().0 = 0.;
+                assert_eq!(pide(&mut m, &o, 5.), [true], "{desde} {hay} {afecta}");
+            }
         }
     }
 
