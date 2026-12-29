@@ -37,6 +37,8 @@ pub(super) struct Acta {
     cierre: Option<(f64, f64)>,
     dinero: Dinero,
     canal: bool,
+    /// La última vez que se miró la cuenta no contestó: lo que se apunte de ella es de antes.
+    muda: bool,
 }
 impl Acta {
     pub(super) fn iniciar(&mut self, t: u64, dos: bool) {
@@ -109,12 +111,15 @@ impl Acta {
             }
         }
     }
+    fn cuadra(&self, d: &Dinero, falta: f64) -> bool {
+        self.canal && !self.muda && !d.perdido && d.operaciones == 0 && falta.abs() <= 0.01
+    }
     fn cerrar(&mut self, t: u64) {
         let d = std::mem::take(&mut self.dinero);
         let a = std::mem::replace(&mut self.desde, t);
         if let (Some((i, p)), Some((f, u))) = (self.inicial, self.cierre) {
             let falta = i + d.realizado - d.comisiones - d.pagos + u - p - f;
-            let bien = self.canal && !d.perdido && d.operaciones == 0 && falta.abs() <= 0.01;
+            let bien = self.cuadra(&d, falta);
             println!("CIERRE {a} {t} inicial={i:.8} realizado={:.8} comisiones={:.8} pagos={:.8} previo={p:.8} abierto={u:.8} final={f:.8} falta={falta:.8} completo={bien}",d.realizado,d.comisiones,d.pagos);
         } else {
             println!("CIERRE {a} {t} completo=false")
@@ -189,6 +194,9 @@ impl Acta {
 }
 impl Comun {
     pub(super) fn muestra(&mut self, t: u64, j: usize, foto: Option<&Cuenta>, privado: bool) {
+        if j + 1 == self.acta.motores {
+            self.acta.muda = foto.is_none();
+        }
         self.acta.avanzar(t, false);
         let Some(c) = foto else { return };
         let (mut bruto, mut libre) = (0., 0.);
@@ -219,6 +227,26 @@ impl Comun {
 #[cfg(test)]
 mod pruebas {
     use super::*;
+    #[test]
+    fn con_la_cuenta_muda_el_dia_no_cuadra() {
+        let mut estado = Comun::default();
+        let c = Cuenta {
+            patrimonio: 50.,
+            ..Default::default()
+        };
+        estado.acta.iniciar(1000, true);
+        for (j, foto, cuadra) in [
+            (0, Some(&c), false),
+            (1, Some(&c), true),
+            (0, None, true),
+            (1, None, false),
+            (0, Some(&c), false),
+            (1, Some(&c), true),
+        ] {
+            estado.muestra(2000, j, foto, true);
+            assert_eq!(estado.acta.cuadra(&Dinero::default(), 0.), cuadra);
+        }
+    }
     #[test]
     fn descubre_el_pico_entre_dos_horas() {
         let mut estado = Comun::default();
