@@ -182,7 +182,7 @@ impl Sesion {
         let saldo = p.lectura.dinero;
         let fecha = &p.simulacion.identidad.noche;
         let mut grupo = String::new();
-        let origen = match self.origen {
+        let origen = match self.origen_de_verdad {
             Origen::Cuenta => "cuenta",
             Origen::Cinta => "cinta",
         };
