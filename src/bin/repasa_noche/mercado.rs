@@ -340,6 +340,22 @@ impl Series {
         Ok(())
     }
 
+    /// Lo que se paga por mantener. A las 00, las 08 y las 16 UTC pagan todos, los de cada ocho horas y los de cada cuatro: si falta
+    /// alguno de ésos, la noche no se repite.
+    fn paga(&mut self, c: &corrida::Lectura) -> Resultado<()> {
+        for (i, s) in self.nombres.iter().enumerate() {
+            let suyas = &mut self.velas[i * self.horas..][..self.horas];
+            for (t, _, tipo) in c.pagos.iter().filter(|p| p.1 == *s) {
+                suyas[(t / HORA - self.h0) as usize][7] = *tipo;
+            }
+            let falta = |h: &u64| h % 8 == 0 && !suyas[(h - self.h0) as usize][7].is_finite();
+            if let Some(h) = (c.desde / HORA + 1..=c.hasta / HORA).find(falta) {
+                return Err(format!("no consta lo que pagó {s} a las {} UTC", h % 24).into());
+            }
+        }
+        Ok(())
+    }
+
     fn retiene(&mut self, validos: &[bool]) {
         fn filtra<T>(datos: &mut Vec<T>, ancho: usize, validos: &[bool]) {
             let mut k = 0;
@@ -491,6 +507,7 @@ pub(super) async fn prepara(
     if let Some(s) = c.volumen.keys().find(|s| !series.nombres.contains(s)) {
         return Err(format!("contrato ejecutado sin cobertura: {s}").into());
     }
+    series.paga(c)?;
     let huella = series.guarda(&elegido, c.desde, c.hasta, &huellas)?;
     Ok(Mercado {
         huella,

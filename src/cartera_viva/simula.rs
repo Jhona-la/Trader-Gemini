@@ -1670,7 +1670,7 @@ impl Bolsa for Grabada {
         // En la cuenta compartida el otro motor lee las marcas cada quince segundos.
         if ahora >= e.medidas.proxima_marca {
             e.medidas.proxima_marca = ahora.saturating_add(15_000);
-            e.medidas.peso += Peticion::publica(Dato::Indices).coste.peso as usize;
+            e.medidas.peso += Peticion::publica(Dato::Indices).coste.peso;
             c.marcas.clear();
             let hora = e.segundo / 3600;
             let foto = instante(&e.libro, e.segundo, self.propias * self.columnas);
@@ -1789,7 +1789,7 @@ impl Bolsa for Grabada {
     async fn auxiliar(&self, s: &str, p: Peticion) -> Resultado<Value> {
         tokio::time::sleep(self.tarda).await;
         let mut e = self.al_dia();
-        e.medidas.peso += p.coste.peso as usize;
+        e.medidas.peso += p.coste.peso;
         e.medidas.enviadas += p.coste.ordenes as u64;
         let campo = |n| dato(&p.consulta, n).ok_or("orden de protección incompleta");
         if let Some(ms) = dato(&p.consulta, "countdownTime") {
@@ -1936,8 +1936,7 @@ impl Bolsa for Grabada {
     async fn contratos(&self) -> Resultado<Mapa<Reglas>> {
         #[cfg(test)]
         {
-            oido::abre(&self.estado).medidas.peso +=
-                Peticion::publica(Dato::Catalogo).coste.peso as usize;
+            oido::abre(&self.estado).medidas.peso += Peticion::publica(Dato::Catalogo).coste.peso;
         }
         #[cfg(test)]
         if self.tablas.is_some() {
@@ -1953,7 +1952,7 @@ impl Bolsa for Grabada {
     async fn datos(&self, d: Dato<'_>) -> Resultado<Value> {
         #[cfg(test)]
         {
-            oido::abre(&self.estado).medidas.peso += Peticion::publica(d).coste.peso as usize;
+            oido::abre(&self.estado).medidas.peso += Peticion::publica(d).coste.peso;
         }
         let hora = |t: u64| (t / HORA_MS - self.ini) as usize;
         Ok(match d {
@@ -2184,7 +2183,7 @@ impl Bolsa for Grabada {
         #[cfg(test)]
         if let Ok(coste) = coste_de_firma(p.metodo, ORDEN, true) {
             let mut e = oido::abre(&self.estado);
-            e.medidas.peso += coste.peso as usize;
+            e.medidas.peso += coste.peso;
             e.medidas.enviadas += coste.ordenes as u64;
         }
         let mal = self.averia(p.id ^ (p.envio << 40) ^ ((p.metodo as u64) << 62));

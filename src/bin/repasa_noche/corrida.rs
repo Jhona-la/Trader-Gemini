@@ -243,6 +243,7 @@ impl Opciones {
             tamano: self.numero("TAMANO")?.unwrap_or(1.),
             tamano_bolsa: Some(self.tamano()?),
             tope: self.numero("TOPE")?,
+            freno: self.numero("FRENO")?,
             aprendido: sabe.as_ref(),
             semana: Some(&semana),
             cada_bolsa: self.numero("BOLSA_CADA")?,
@@ -316,6 +317,8 @@ pub(super) struct Lectura {
     pub(super) dinero: f64,
     pub(super) final_real: f64,
     pub(super) volumen: BTreeMap<String, f64>,
+    /// Hora, contrato y tipo de cada pago por mantener.
+    pub(super) pagos: Vec<(u64, String, f64)>,
     evidencia: String,
     muestras: usize,
     mayor_pausa_ms: u64,
@@ -623,12 +626,14 @@ pub(super) fn con_escalon(
         let ruta = salidas.join(format!("llenados-{inicio}.json"));
         let evidencia = huella(&ruta).map_err(|e| format!("sin evidencia de llenados: {e}"))?;
         let registro: Registro = lee_json(&ruta)?;
+        let pagos = registro.pagos.clone();
         let volumen = registro.concilia(desde, hasta, finales)?;
         if huella(&ruta)? != evidencia {
             return Err("cambiaron los llenados".into());
         }
         elegida = Some(Lectura {
             volumen,
+            pagos,
             evidencia,
             desde,
             hasta,
@@ -653,6 +658,7 @@ struct Registro {
     cierre: BTreeMap<String, f64>,
     ordenes: Vec<(String, String, f64, f64)>,
     ejecuciones: Vec<(u64, String, String, String, f64, f64, f64)>,
+    pagos: Vec<(u64, String, f64)>,
 }
 impl Registro {
     fn concilia(
@@ -666,6 +672,18 @@ impl Registro {
             || finales != Some(self.cierre.len())
         {
             return Err("inventario o intervalo sin acreditar".into());
+        }
+        let mut cobrados = BTreeSet::new();
+        for (t, s, tipo) in &self.pagos {
+            // La bolsa los fecha unos milisegundos después de la hora
+            if *t <= desde
+                || *t > hasta
+                || t % HORA >= 1000
+                || !(-0.1..=0.1).contains(tipo)
+                || !cobrados.insert((t / HORA, s))
+            {
+                return Err("pago inválido o repetido".into());
+            }
         }
         let mut pendientes = BTreeMap::new();
         for (s, o, q, coste) in self.ordenes {

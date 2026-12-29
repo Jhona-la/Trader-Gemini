@@ -262,6 +262,15 @@ enum Caso {
     Cambio,
 }
 
+/// Cada cuatro horas, unos milisegundos tarde. El tipo cambia de contrato a contrato.
+fn pagan(desde: u64, hasta: u64, tipo: f64) -> Vec<(u64, String, f64)> {
+    (desde / HORA + 1..=hasta / HORA)
+        .filter(|h| h % 4 == 0)
+        .flat_map(|h| (0..).zip(simbolos()).map(move |(i, s)| (h, i, s)))
+        .map(|(h, i, s)| (h * HORA + 3, s, tipo * f64::from(i % 3)))
+        .collect()
+}
+
 fn escenario(raiz: &Path, caso: Caso) -> Resultado<NaiveDate> {
     let noche = NaiveDate::from_ymd_opt(2026, 9, 14).unwrap();
     let (desde, hasta) = corrida::ventana(noche)?;
@@ -308,7 +317,8 @@ fn escenario(raiz: &Path, caso: Caso) -> Resultado<NaiveDate> {
     }
     guarda_json(
         &salidas.join(format!("llenados-{desde}.json")),
-        &json!({"desde":desde,"hasta":hasta-MINUTO,"inicial":{},"cierre":{},"ordenes":[],"ejecuciones":[]}),
+        &json!({"desde":desde,"hasta":hasta-MINUTO,"inicial":{},"cierre":{},"ordenes":[],"ejecuciones":[],
+            "pagos":pagan(desde, hasta - MINUTO, 0.)}),
     )?;
     fs::write(salidas.join("salida_20260913_190000.txt"), texto)?;
     if caso == Caso::Completa {
@@ -966,6 +976,77 @@ fn origen_hasta_el_director() -> Resultado<()> {
         .unwrap_err()
         .to_string()
         .contains("real sin cuenta"));
+    Ok(())
+}
+
+/// Lo que se paga por mantener y el freno del día cambian lo que se gana, y si no consta un pago la noche no se repite. El caso que
+/// debe fallar: la primera noche, cobrada a cero porque nadie apuntó nada.
+#[test]
+fn los_pagos_y_el_freno_entran_en_la_repeticion() -> Resultado<()> {
+    let raiz = temporal()?;
+    let noche = escenario(&raiz, Caso::Completa)?;
+    fs::write(raiz.join("semana.bin"), con_senal())?;
+    declara(
+        &raiz,
+        json!({"reglas":[{"desde":0,"dolares":400}]}),
+        "cuenta",
+    )?;
+    let salidas = raiz.join("salidas");
+    let (desde, _) = corrida::ventana(noche)?;
+    let llenados = salidas.join(format!("llenados-{desde}.json"));
+    let configuracion = salidas.join("configuracion.json");
+    let (mut x, mut c): (Value, Value) = (lee_json(&llenados)?, lee_json(&configuracion)?);
+    let hasta = x["hasta"].as_u64().ok_or("sin hasta")?;
+    let mut corre = |caso: usize, pagos: Option<Vec<_>>, freno: &str| -> Resultado<f64> {
+        match pagos {
+            Some(p) => x["pagos"] = json!(p),
+            None => drop(x.as_object_mut().and_then(|x| x.remove("pagos"))),
+        }
+        c["entorno"]["TG_CARTERA_FRENO"] = json!(freno);
+        guarda_json(&llenados, &x)?;
+        guarda_json(&configuracion, &c)?;
+        let carpeta = raiz.join(format!("pagos-{caso}"));
+        let mut p = mercado::Publicos::nuevos(&carpeta);
+        p.inventados = true;
+        let t = Trabajo {
+            libro: None,
+            grabacion: &raiz.join("grabacion"),
+            salidas: &salidas,
+            configuracion: &configuracion,
+            carpeta: &carpeta,
+            noche,
+        };
+        t.repasa(&mut p)?;
+        let hecho = diario(&carpeta)?.remove(0).par.ok_or("sin par")?;
+        Ok(hecho.simulacion.patrimonio)
+    };
+    let gratis = corre(0, Some(pagan(desde, hasta, 0.)), "0.5")?;
+    let caros = [0.1, -0.1].map(|t| pagan(desde, hasta, t / 2.));
+    let mut peor = (f64::INFINITY, 0);
+    for (i, p) in caros.iter().enumerate() {
+        let con = corre(1 + i, Some(p.clone()), "0.5")?;
+        assert_ne!(con, gratis);
+        if con < peor.0 {
+            peor = (con, i);
+        }
+    }
+    assert!(peor.0 < 0.95 * gratis, "{peor:?} {gratis}");
+    assert_ne!(corre(3, Some(caros[peor.1].clone()), "0.05")?, peor.0);
+    let falla = |r: Resultado<f64>, dice: &str| {
+        let e = r.unwrap_err().to_string();
+        assert!(e.contains(dice), "{e}");
+    };
+    falla(corre(4, None, "0.5"), "pagos");
+    let ocho = |t: u64| t / HORA % 24 == 8;
+    let mut p = pagan(desde, hasta, 0.);
+    p.retain(|(t, s, _)| !(ocho(*t) && s == "X07USDT"));
+    falla(corre(5, Some(p), "0.5"), "X07USDT a las 8 UTC");
+    // A media mañana sólo pagan algunos, y los demás no tienen que constar
+    let mut p = pagan(desde, hasta, 0.);
+    p.retain(|(t, s, _)| ocho(*t) || s != "X07USDT");
+    assert_eq!(corre(6, Some(p.clone()), "0.5")?, gratis);
+    p.push(p[0].clone());
+    falla(corre(7, Some(p), "0.5"), "repetido");
     Ok(())
 }
 
