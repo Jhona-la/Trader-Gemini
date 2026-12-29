@@ -910,6 +910,27 @@ mod pruebas {
     use crate::bolsa_cerrada::{DE_GOLPE, DE_SU_DINERO};
     use crate::bosque::HOJA;
 
+    #[test]
+    fn seis_exactos_no_abren_ni_cierran() {
+        let mut notas = puntos(&[0.0; N]);
+        notas[0] = Nota::Puntos(-6.0);
+        notas[1] = Nota::Puntos(6.0);
+        let mut lleva = [0.0; N];
+        lleva[0] = 0.1;
+        let (p, _) = sueltos().pesos(&notas, T, &lleva, &[true; N], 0.1).unwrap();
+        assert_eq!((p[0], p[1]), (0.1, 0.0));
+    }
+
+    #[test]
+    fn diez_millones_ya_duplican_la_orden() {
+        let mut d = sueltos();
+        d.contratos[0].mueve = 10_000_000.0;
+        let mut notas = vec![Nota::Fuera; N];
+        notas[0] = Nota::Sitio(30.0, 46.0);
+        let v = d.coge(&notas, 45.0, 150.0);
+        assert_eq!((v.len(), v[0].0, v[0].1), (1, 0, 300.0));
+    }
+
     mod en_vivo;
 
     const N: usize = 20;

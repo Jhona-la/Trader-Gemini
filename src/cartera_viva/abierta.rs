@@ -999,6 +999,12 @@ mod pruebas {
     use serde_json::json;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+    #[test]
+    fn hueco_bloqueado_y_escala_en_puntos() {
+        assert!(hueco((100.0, 100.0)).is_nan());
+        assert!((hueco((99.0, 101.0)) - 100.0).abs() < 1e-10);
+    }
+
     /// Lunes 14 de septiembre de 2026, 02:00 UTC: las diez de la noche del domingo en Nueva York.
     const T: u64 = 1_789_351_200_000;
     const TODOS: usize = 20;
