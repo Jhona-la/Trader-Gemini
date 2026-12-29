@@ -38,7 +38,7 @@ type Resultado<T> = Result<T, Box<dyn std::error::Error>>;
 const MINUTO: u64 = 60_000;
 const HORA: u64 = 60 * MINUTO;
 const DIA: u64 = 24 * HORA;
-const VERSION: &str = "e640c935-noche-3";
+const VERSION: &str = "e640c935-noche-5";
 const ESTRATEGIA: &str = "bolsa_abierta";
 
 fn fecha_utc(t: u64) -> Resultado<NaiveDate> {
@@ -75,6 +75,7 @@ struct Identidad {
     desde: u64,
     hasta: u64,
     dinero: String,
+    base: String,
     aprendido: String,
     regla: String,
     opciones: String,
@@ -91,6 +92,7 @@ impl Identidad {
             desde: c.desde,
             hasta: c.hasta,
             dinero: c.dinero.to_string(),
+            base: c.base.to_string(),
             aprendido: o.modelo.clone(),
             regla: o.regla.clone(),
             opciones: o.opciones.clone(),

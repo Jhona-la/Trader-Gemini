@@ -456,16 +456,21 @@ impl Marca {
 
     fn una(&mut self, i: usize, [compra, venta, ultimo]: [f64; 3], indice: f64) -> f64 {
         self.ultimos[i] = ultimo;
-        let hueco = (compra + venta) / 2.0 - indice;
-        if indice <= 0.0 || !hueco.is_finite() {
+        if indice.is_nan() || indice <= 0.0 {
             return ultimo;
         }
-        // Treinta segundos iguales tienen catorce y medio de edad media; esto, los mismos
+        // Treinta segundos iguales tienen catorce y medio de edad media; esto, los mismos. Un libro sin un lado no cuenta
         let media = &mut self.separa[i];
-        *media = match media.is_finite() {
-            true => *media + (hueco - *media) / 15.5,
-            false => hueco,
-        };
+        if compra > 0.0 && venta > compra {
+            let hueco = (compra + venta) / 2.0 - indice;
+            *media = match media.is_finite() {
+                true => *media + (hueco - *media) / 15.5,
+                false => hueco,
+            };
+        }
+        if media.is_nan() {
+            return ultimo;
+        }
         let mut tres = [ultimo, indice, indice + *media];
         tres.sort_by(f64::total_cmp);
         tres[1]
@@ -1718,7 +1723,10 @@ impl Bolsa for Grabada {
             let foto = instante(&e.libro, e.segundo, self.propias * self.columnas);
             for (i, s) in self.monedas.iter().enumerate() {
                 if let Some(f) = foto {
-                    let p = f64::from(f[self.de[i] * self.columnas + 2]);
+                    let p = match e.marca {
+                        Some(_) => e.marcas[i],
+                        None => f64::from(f[self.de[i] * self.columnas + 2]),
+                    };
                     if p.is_finite() && p > 0. {
                         c.marcas.insert(s.clone(), (ahora, p));
                     }
@@ -2178,7 +2186,8 @@ impl Bolsa for Grabada {
             c.fotos[0].patrimonio = e.patrimonio();
         }
         let mut patrimonio = e.patrimonio();
-        if let Some(c) = self.canal() {
+        // La cuenta de verdad va con la marca aunque los precios lleguen por el canal
+        if let (Some(c), None) = (self.canal(), &e.marca) {
             let m = c.grabada().unwrap_or_default();
             patrimonio = e.saldo;
             for (s, &(q, p)) in abiertas.clone() {
@@ -3144,6 +3153,26 @@ pub(super) mod pruebas_cola {
         .await;
     }
 
+    // Se oye un trato a 99 con la marca en 100: la cuenta de Binance sigue a la marca.
+    #[tokio::test(start_paused = true)]
+    async fn la_cuenta_va_con_la_marca_aunque_se_oigan_los_tratos() {
+        for (hay, gana) in [(true, 0.0), (false, -2.0)] {
+            let mut b = dos(true);
+            let e = b.estado.get_mut().unwrap();
+            e.marca = hay.then(|| Marca::nueva(2));
+            e.posiciones[0] = (2.0, 100.0);
+            let saldo = e.saldo;
+            b.reproduce(async {
+                let (_, mut rx) = b.canal().unwrap().sigue_precios(None).unwrap();
+                assert_eq!(rx.recv().await.unwrap().2, 99.);
+                hasta(&b, 500).await;
+                let c = b.cuenta(false).await.unwrap();
+                assert_eq!(c.patrimonio - saldo, gana);
+            })
+            .await;
+        }
+    }
+
     // Sin leer la primera foto de la hora siguiente, el último aviso llega 280 ms tarde.
     #[tokio::test(start_paused = true)]
     async fn ultimo_indice_llega_antes_del_cambio_de_hora() {
@@ -3684,6 +3713,18 @@ mod pruebas_movimiento {
         }
         assert!((m.una(0, [89.0, 91.0, 90.0], 100.0) - 90.0).abs() < 0.01);
         assert_eq!(Marca::nueva(1).una(0, [89.0, 91.0, 90.0], 90.0), 90.0);
+        // Un segundo sin un lado del libro no cuenta: un trato suelto sigue sin mover la marca
+        for libro in [
+            [0.0, 101.0, 100.0],
+            [99.0, 0.0, 100.0],
+            [f64::NAN, 101.0, 100.0],
+        ] {
+            let mut m = Marca::nueva(1);
+            assert_eq!(m.una(0, libro, 100.0), 100.0);
+            assert_eq!(m.una(0, [99.0, 101.0, 100.0], 100.0), 100.0);
+            m.una(0, libro, 100.0);
+            assert_eq!(m.una(0, [99.0, 101.0, 90.0], 100.0), 100.0);
+        }
     }
 
     #[tokio::test(start_paused = true)]

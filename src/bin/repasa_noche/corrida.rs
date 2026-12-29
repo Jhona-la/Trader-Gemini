@@ -321,7 +321,7 @@ pub(super) struct Lectura {
     /// Hora, contrato y tipo de cada pago por mantener.
     pub(super) pagos: Vec<(u64, String, f64)>,
     /// Con cuánto empezó el día UTC: de ahí sale el freno.
-    base: f64,
+    pub(super) base: f64,
     evidencia: String,
     muestras: usize,
     mayor_pausa_ms: u64,
@@ -593,7 +593,7 @@ pub(super) fn con_escalon(
                 }
             }
         }
-        let (Some(&(desde, dinero, posiciones)), Some(&(hasta, final_real, finales))) =
+        let (Some(&(desde, dinero, posiciones)), Some(&(hasta, _, finales))) =
             (datos.first(), datos.last())
         else {
             continue;
@@ -630,11 +630,14 @@ pub(super) fn con_escalon(
         let evidencia = huella(&ruta).map_err(|e| format!("sin evidencia de llenados: {e}"))?;
         let registro: Registro = lee_json(&ruta)?;
         let pagos = registro.pagos.clone();
-        let (base, frenada) = registro.dia;
+        let (base, frenada, abiertas) = registro.empieza;
         if frenada || !base.is_finite() || base <= 0. {
             return Err("empezó con el freno echado o sin base del día".into());
         }
-        let volumen = registro.concilia(desde, hasta, finales)?;
+        if abiertas != 0 {
+            return Err("empezó con órdenes ya puestas".into());
+        }
+        let (volumen, ganado) = registro.concilia(desde, hasta, finales)?;
         if huella(&ruta)? != evidencia {
             return Err("cambiaron los llenados".into());
         }
@@ -646,7 +649,8 @@ pub(super) fn con_escalon(
             desde,
             hasta,
             dinero,
-            final_real,
+            // En la cuenta también gana y pierde el otro motor: aquí sólo entra lo de estos contratos
+            final_real: dinero + ganado,
             muestras: datos.len(),
             mayor_pausa_ms,
             salida: nombre,
@@ -663,12 +667,15 @@ struct Registro {
     desde: u64,
     hasta: u64,
     inicial: BTreeMap<String, f64>,
-    cierre: BTreeMap<String, f64>,
+    /// Lo que se lleva al acabar, y a qué marca.
+    cierre: BTreeMap<String, (f64, f64)>,
     ordenes: Vec<(String, String, f64, f64)>,
     ejecuciones: Vec<(u64, String, String, String, f64, f64, f64)>,
     pagos: Vec<(u64, String, f64)>,
-    /// La base del freno al empezar, y si ya estaba echado.
-    dia: (f64, bool),
+    /// Lo que cobró la cuenta, o pagó si es negativo, en cada pago por mantener de lo que llevaba.
+    cobros: Vec<(u64, String, f64)>,
+    /// Al empezar: la base del freno, si ya estaba echado, y cuántas órdenes había puestas.
+    empieza: (f64, bool, usize),
 }
 impl Registro {
     fn concilia(
@@ -676,7 +683,7 @@ impl Registro {
         desde: u64,
         hasta: u64,
         finales: Option<usize>,
-    ) -> Resultado<BTreeMap<String, f64>> {
+    ) -> Resultado<(BTreeMap<String, f64>, f64)> {
         if (self.desde, self.hasta) != (desde, hasta)
             || !self.inicial.is_empty()
             || finales != Some(self.cierre.len())
@@ -694,6 +701,29 @@ impl Registro {
             {
                 return Err("pago inválido o repetido".into());
             }
+        }
+        let mut ganado = 0.;
+        let mut cobros = BTreeMap::new();
+        for (t, s, x) in &self.cobros {
+            if !x.is_finite() || cobros.insert((t / HORA, s), x).is_some() {
+                return Err("cobro inválido o repetido".into());
+            }
+            ganado += x;
+        }
+        // Un cobro por cada pago de lo que se llevaba a esa hora, y con el signo que toca
+        for (t, s, tipo) in &self.pagos {
+            let antes = (self.ejecuciones.iter()).filter(|e| e.1 == *s && e.0 <= t / HORA * HORA);
+            let paga = antes.map(|e| e.4).sum::<f64>() * tipo;
+            let cobra = cobros.remove(&(t / HORA, s)).copied().unwrap_or(0.);
+            if match paga.abs() > 1e-15 {
+                true => paga * cobra >= 0.,
+                false => cobra != 0.,
+            } {
+                return Err(format!("no cuadra lo que {s} pagó por mantener").into());
+            }
+        }
+        if !cobros.is_empty() {
+            return Err("cobro sin pago".into());
         }
         let mut pendientes = BTreeMap::new();
         for (s, o, q, coste) in self.ordenes {
@@ -726,6 +756,7 @@ impl Registro {
             }
             *resto -= q;
             *gasto -= coste;
+            ganado -= q * p + coste;
             *posiciones.entry(s.clone()).or_default() += q;
             *volumen.entry(s).or_default() += q.abs() * p;
         }
@@ -736,15 +767,16 @@ impl Registro {
             return Err("orden sin conciliar: faltan cantidades o costes".into());
         }
         posiciones.retain(|_, q| q.abs() > 1e-10);
+        ganado += self.cierre.values().map(|(q, p)| q * p).sum::<f64>();
         if posiciones.len() != self.cierre.len()
-            || self
-                .cierre
-                .iter()
-                .any(|(s, q)| *q == 0. || posiciones.get(s).is_none_or(|x| (x - q).abs() > 1e-10))
+            || self.cierre.iter().any(|(s, (q, p))| {
+                !(*p > 0.) || *q == 0. || posiciones.get(s).is_none_or(|x| (x - q).abs() > 1e-10)
+            })
             || volumen.values().any(|v| !v.is_finite())
+            || !ganado.is_finite()
         {
             return Err("posición final sin explicar".into());
         }
-        Ok(volumen)
+        Ok((volumen, ganado))
     }
 }
