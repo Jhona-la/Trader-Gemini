@@ -1399,19 +1399,85 @@ impl Cuenta {
 }
 
 // Esta rama de join3 no espera ni libros ni señales. Soltar el estado antes de la red.
+// Un cierre ya decidido no depende de estimar otra vez el patrimonio.
+fn piso_para_contraste(piso: Option<f64>, salida: bool) -> Option<f64> {
+    piso.filter(|_| !salida)
+}
+
+#[test]
+fn salida_no_pide_segunda_foto_por_marcas() {
+    assert_eq!(piso_para_contraste(Some(80.), true), None);
+    assert_eq!(piso_para_contraste(Some(80.), false), Some(80.));
+    assert_eq!(piso_para_contraste(None, false), None);
+}
+
+// Sólo se reutiliza el contraste si la evidencia que lo provocó sigue idéntica.
+#[derive(PartialEq)]
+struct EvidenciaDiaria {
+    patrimonio: f64,
+    piso: f64,
+    posiciones: BTreeMap<(String, String), (f64, f64)>,
+    precios: BTreeMap<String, (u64, f64)>,
+}
+
+impl EvidenciaDiaria {
+    fn nueva(c: &Cuenta, comun: &Comun, piso: f64) -> Self {
+        let precios = c
+            .riesgo_diario
+            .keys()
+            .filter_map(|(s, _)| Some((s.clone(), *comun.revision.precios_diarios.get(s)?)))
+            .collect();
+        Self {
+            patrimonio: c.patrimonio,
+            piso,
+            posiciones: c.riesgo_diario.clone(),
+            precios,
+        }
+    }
+}
+
+#[test]
+fn cambia_la_evidencia_aunque_se_repita_el_sello() {
+    let mut c = Cuenta::default();
+    c.patrimonio = 100.;
+    c.riesgo_diario
+        .insert(("A".into(), "LONG".into()), (1., 100.));
+    let mut comun = Comun::default();
+    comun.revision.precios_diarios.insert("A".into(), (10, 89.));
+    let previa = EvidenciaDiaria::nueva(&c, &comun, 80.);
+    assert!(previa == EvidenciaDiaria::nueva(&c, &comun, 80.));
+    comun.revision.precios_diarios.insert("A".into(), (10, 88.));
+    assert!(previa != EvidenciaDiaria::nueva(&c, &comun, 80.));
+    comun.revision.precios_diarios.insert("A".into(), (10, 89.));
+    c.patrimonio = 99.;
+    assert!(previa != EvidenciaDiaria::nueva(&c, &comun, 80.));
+}
+
 async fn cuenta_con_marcas(
     b: &impl Bolsa,
     estado: &Mutex<Comun>,
     contrastar: bool,
     piso: Option<f64>,
+    previa: &mut Option<(Instant, EvidenciaDiaria)>,
 ) -> (Resultado<Cuenta>, Option<u64>) {
+    let mut nueva = None;
     let foto = b.cuenta(contrastar).await;
     let alerta = piso.filter(|_| !contrastar).and_then(|limite| {
         let c = foto.as_ref().ok()?;
         let ahora = b.ahora();
         let comun = oido::abre(estado);
         if !c.riesgo_diario.is_empty() {
-            return comun.contraste_diario(c, ahora, limite);
+            let sello = comun.contraste_diario(c, ahora, limite)?;
+            let datos = EvidenciaDiaria::nueva(c, &comun, limite);
+            if c.patrimonio >= limite
+                && previa.as_ref().is_some_and(|(t, anterior)| {
+                    t.elapsed() < Duration::from_secs(5) && anterior == &datos
+                })
+            {
+                return None;
+            }
+            nueva = Some(datos);
+            return Some(sello);
         }
         comun.alerta_diaria(c, ahora, limite).then_some(())?;
         c.posiciones
@@ -1422,8 +1488,23 @@ async fn cuenta_con_marcas(
             })
             .max()
     });
+    if contrastar || foto.is_err() {
+        *previa = None;
+    }
     if alerta.is_some() {
-        (b.cuenta(true).await, alerta)
+        {
+            let confirmada = b.cuenta(true).await;
+            *previa = nueva
+                .filter(|datos| {
+                    confirmada.as_ref().is_ok_and(|c| {
+                        c.patrimonio >= datos.piso
+                            && c.patrimonio == datos.patrimonio
+                            && c.riesgo_diario == datos.posiciones
+                    })
+                })
+                .map(|datos| (Instant::now(), datos));
+            (confirmada, alerta)
+        }
     } else {
         (foto, None)
     }
@@ -3236,11 +3317,6 @@ impl Testnet {
                 .ok()
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok());
             let mut c = oido::abre(&self.estado_api);
-            if ruta == CONDICIONALES {
-                if let Some(lista) = lista.as_ref().and_then(Value::as_array) {
-                    c.contrastar_paradas(lista);
-                }
-            }
             let r = &mut c.revision;
             let Some(filas) = lista.as_ref().and_then(Value::as_array) else {
                 r.ultima = None;
@@ -3272,8 +3348,18 @@ impl Testnet {
     }
 
     async fn privada(&self, ruta: &'static str) -> Resultado<String> {
-        self.leer(Peticion::privada(Metodo::Get, ruta, String::new())?)
-            .await
+        // La lista sólo puede contradecir acuses anteriores a la petición.
+        let previas =
+            (ruta == CONDICIONALES).then(|| oido::abre(&self.estado_api).confirmadas_antes());
+        let texto = self
+            .leer(Peticion::privada(Metodo::Get, ruta, String::new())?)
+            .await?;
+        if let Some(ids) = previas.filter(|ids| !ids.is_empty()) {
+            if let Ok(lista) = serde_json::from_str::<Vec<Value>>(&texto) {
+                oido::abre(&self.estado_api).contrastar_previas(&lista, &ids);
+            }
+        }
+        Ok(texto)
     }
 
     async fn filas_de(&self, ruta: &'static str) -> Resultado<Value> {
@@ -3284,9 +3370,6 @@ impl Testnet {
     fn separa(&self, ruta: &str, texto: &str) -> Resultado<Value> {
         let texto = texto.replace(self.prefijo(), PREFIJO);
         let mut v: Value = serde_json::from_str(&texto).map_err(|_| format!("{ruta} ilegible"))?;
-        if ruta == CONDICIONALES {
-            oido::abre(&self.estado_api).contrastar_paradas(filas(&v)?);
-        }
         if self.papel != Papel::Solo {
             // Antes de separar, también se ve la posición que ambos catálogos descartarían.
             if matches!(ruta, CUENTA | BREVE) {
@@ -5931,6 +6014,7 @@ async fn vigilar<B: Bolsa>(
     };
     let mut calculos = JoinSet::<Calculo>::new();
     let mut indicadores = JoinSet::new();
+    let mut contraste_previo = None;
     let mut marcas = JoinSet::new();
     let mut actualizar = Instant::now();
     let mut tablas = JoinSet::<Resultado<Tablas>>::new();
@@ -6422,9 +6506,15 @@ async fn vigilar<B: Bolsa>(
             .inicio
             .filter(|_| !diario.frenada)
             .map(|base| base * motor.freno.map_or_else(|| queda(motor.tamano), |x| 1. - x));
+        let piso = piso_para_contraste(
+            piso,
+            diario.liquidando
+                || config.alto.exists()
+                || config.hasta.is_some_and(|h| inicio >= h) && !config.relevo,
+        );
         let estado = b.comun();
         let lectura = futures_util::future::join3(
-            cuenta_con_marcas(b.as_ref(), &estado, contrastar, piso),
+            cuenta_con_marcas(b.as_ref(), &estado, contrastar, piso, &mut contraste_previo),
             async {
                 if let Some((v, _)) = locales {
                     leer_libros(&v, inicio)
@@ -6705,6 +6795,9 @@ async fn vigilar<B: Bolsa>(
                         motor.liquidar(ahora, &fuera, &reglas, &mut pedidos)?;
                     }
                 }
+            }
+            if desde.is_some() && !iniciada && decidida {
+                motor.reducir_sin_lista(ahora, c, &reglas, &mut pedidos)?;
             }
             if let Some(h) = desde.filter(|_| {
                 iniciada

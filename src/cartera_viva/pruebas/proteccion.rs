@@ -1307,7 +1307,7 @@ async fn de_la_marca_al_primer_cierre_con_ochenta_ms_de_red() {
         if antes {
             tokio::time::sleep(Duration::from_millis(29_999)).await;
         }
-        let (foto, alerta) = cuenta_con_marcas(&b, &m.comun, antes, Some(40.)).await;
+        let (foto, alerta) = cuenta_con_marcas(&b, &m.comun, antes, Some(40.), &mut None).await;
         assert_eq!(alerta, (!antes).then_some(T));
         let pedidos = paso(&mut m, T, &foto.unwrap(), None);
         assert!(pedidos[0].no_abre() && pedidos[0].precio.is_none());
@@ -1833,6 +1833,24 @@ pub(super) async fn altas_con_reloj_en_tres_tandas() {
     }
     assert!(m.registro.con_reloj("R21000X0"));
     assert!(b.plaza.lock().unwrap().vencen.contains_key("R21000X0"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn lista_normal_caida_no_prorroga_relevo() {
+    let (b, mut m) = iniciar();
+    m.indice = 1;
+    oido::abre(&m.comun).oscuras = Some(2.);
+    b.plaza.lock().unwrap().posiciones.insert(A.into(), 0.6);
+    let c = b.cuenta(true).await.unwrap();
+    let reglas = b.contratos().await.unwrap();
+    let mut pedidos = Vec::new();
+    m.plazo_entrega(T, true);
+    for (avance, cantidad) in [(119, 0), (1, 1), (1, 1)] {
+        tokio::time::advance(Duration::from_secs(avance)).await;
+        m.reducir_sin_lista(T, &c, &reglas, &mut pedidos).unwrap();
+        assert_eq!(pedidos.len(), cantidad);
+    }
+    assert!(pedidos[0].no_abre());
 }
 
 #[tokio::test(start_paused = true)]

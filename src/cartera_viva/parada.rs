@@ -88,16 +88,27 @@ impl Comun {
         }
     }
 
-    pub(super) fn contrastar_paradas(&mut self, lista: &[Value]) {
+    pub(super) fn confirmadas_antes(&self) -> BTreeSet<String> {
+        self.coberturas
+            .values()
+            .flat_map(|v| v.iter())
+            .filter(|(_, dato)| dato.1 > 0)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    pub(super) fn contrastar_previas(&mut self, lista: &[Value], ids: &BTreeSet<String>) {
         if self.oscuras.is_none() {
             return;
         }
         for (s, v) in &self.coberturas {
             for id in v.keys() {
-                if !lista.iter().any(|f| {
-                    f["algoStatus"] == "NEW"
-                        && leer(f).is_some_and(|(k, i, _)| k == s.as_str() && i == id.as_str())
-                }) {
+                if ids.contains(id)
+                    && !lista.iter().any(|f| {
+                        f["algoStatus"] == "NEW"
+                            && leer(f).is_some_and(|(k, i, _)| k == s.as_str() && i == id.as_str())
+                    })
+                {
                     self.caducadas.insert(id.clone());
                 }
             }
@@ -262,6 +273,29 @@ impl Motor {
         self.entrega.map_or(t, |(desde, _)| desde)
     }
 
+    // Sólo reducir. Sin lista normal nunca se firma la entrega.
+    pub(super) fn reducir_sin_lista(
+        &mut self,
+        ahora: u64,
+        cuenta: &Cuenta,
+        reglas: &Mapa<Reglas>,
+        pedidos: &mut Vec<Pedido>,
+    ) -> Resultado<()> {
+        if self.indice != 1
+            || !self
+                .inicio_relevo
+                .is_some_and(|u| u.elapsed() >= Duration::from_secs(120))
+        {
+            return Ok(());
+        }
+        let mut sin = cuenta.clone();
+        {
+            let comun = oido::abre(&self.comun);
+            sin.posiciones.retain(|s, q| !comun.cubierta(s, *q, ahora));
+        }
+        self.liquidar(ahora, &sin, reglas, pedidos)
+    }
+
     pub(super) async fn entregar<B: Bolsa>(
         &mut self,
         b: &Arc<B>,
@@ -357,10 +391,6 @@ impl Motor {
             }
         }
         let oscuras = oido::abre(&self.comun).oscuras.is_some();
-        if oscuras {
-            let lista = oido::abre(m);
-            oido::abre(&self.comun).contrastar_paradas(&lista);
-        }
         let viva = |v: &&Value| (!entrega && !oscuras) || v["algoStatus"] == "NEW";
         for (s, id, x) in oido::abre(m).iter().filter(viva).filter_map(leer) {
             if !seguros.get(s).is_some_and(|a| a.vivas.contains_key(id)) {
@@ -643,6 +673,21 @@ async fn enviar<B: Bolsa>(b: Arc<B>, s: String, (m, id, q): Orden) -> Acuse {
 }
 
 #[test]
+fn lista_anterior_al_acuse_no_lo_invalida() {
+    let mut c = Comun::default();
+    c.oscuras = Some(2.);
+    c.coberturas
+        .insert("A".into(), Mapa::from([("id".into(), (95., 0))]));
+    let antes = c.confirmadas_antes();
+    c.coberturas.get_mut("A").unwrap().get_mut("id").unwrap().1 = 10;
+    c.contrastar_previas(&[], &antes);
+    assert!(c.cubierta("A", 1., 11));
+    let despues = c.confirmadas_antes();
+    c.contrastar_previas(&[], &despues);
+    assert!(!c.cubierta("A", 1., 12));
+}
+
+#[test]
 fn cambio_de_referencia_sin_hueco() {
     let mut c = Comun::default();
     c.oscuras = Some(2.);
@@ -706,7 +751,8 @@ pub(super) fn caduca_y_no_resucita() {
         publicar(&comun, "A", &a);
         assert_eq!(oido::abre(&comun).libre_oscuras("B", 1000), Some(100.));
         if lista {
-            oido::abre(&comun).contrastar_paradas(&[]);
+            let anteriores = oido::abre(&comun).confirmadas_antes();
+            oido::abre(&comun).contrastar_previas(&[], &anteriores);
         } else {
             oido::abre(&comun).aviso_parada(&serde_json::json!({"caid":id,"X":"EXPIRED"}));
         }

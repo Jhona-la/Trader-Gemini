@@ -2179,7 +2179,8 @@ async fn dos_caidas_desde_la_primera_foto() {
         monedas.revisar_marcas().await;
         // La respuesta centinela prueba la petición incluso si falla la red.
         responder(&bolsa, CUENTA, Err("contraste solicitado".into()));
-        let (respuesta, aviso) = cuenta_con_marcas(&bolsa, &bolsa.comun(), false, Some(80.)).await;
+        let (respuesta, aviso) =
+            cuenta_con_marcas(&bolsa, &bolsa.comun(), false, Some(80.), &mut None).await;
         assert_eq!(aviso, Some(t), "faltó contraste con {otro} y TOPE {tope:?}");
         assert_eq!(respuesta.unwrap_err(), "contraste solicitado");
         assert!(oido::abre(bolsa.respuestas.as_ref().unwrap()).is_empty());
