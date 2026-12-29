@@ -221,7 +221,7 @@ pub async fn comprobar(
         cupo: Gobernador::nuevo(),
         inicio: Instant::now(),
     };
-    if let Err(causa) = revisar(&mut lector, &mut h, alta, apartados).await {
+    if let Err(causa) = revisar(&mut lector, &mut h, huella, alta, apartados).await {
         h.anotar(false, format!("Lectura incompleta · {causa}"));
     }
     h.terminar();
@@ -264,6 +264,7 @@ fn fecha(t: u64) -> Option<String> {
 async fn revisar(
     l: &mut Lector<'_, impl Fuente>,
     h: &mut Hoja,
+    huella: &str,
     alta: Option<&str>,
     apartados: &str,
 ) -> DatoLeido<()> {
@@ -360,7 +361,15 @@ async fn revisar(
         );
     }
     let joven = antiguedad(h, alta, ahora);
-    let capital = garantia(h, &foto, &activos, ahora);
+    let mut capital = garantia(h, &foto, &activos, ahora);
+    if let Some(ruta) = ensayo::ruta() {
+        let sobra = ensayo::sobra(&ruta, huella);
+        h.anotar(
+            sobra.is_ok(),
+            format!("Ensayo de {} dólares · {sobra:?}", ensayo::DOLARES),
+        );
+        capital = capital.and_then(|x| ensayo::capital(x, &sobra));
+    }
     h.cuenta["respaldo_usdt"] = json!(capital);
     let (mut cuenta, sin_cruce) = posiciones(h, &foto, &riesgo);
     if !apartados.is_empty() {

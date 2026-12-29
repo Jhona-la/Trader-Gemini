@@ -63,6 +63,7 @@ mod cerrada;
 pub mod comprobacion;
 mod contrato;
 mod cupo;
+mod ensayo;
 mod fuera;
 mod gemelos;
 mod guardado;
@@ -149,6 +150,8 @@ pub struct Configuracion<'a> {
     /// Lo que puede perder la cuenta en el día antes de cerrarlo todo, en partes de como empezó, de 0,05 a 0,5. Si no se dice, lo
     /// de [`queda`].
     pub freno: Option<f64>,
+    /// Los dólares por debajo de los que se cierra todo y no se vuelve a abrir, ni otro día ni arrancando otra vez con el mismo diario.
+    pub suelo: Option<f64>,
     /// Lleva también los contratos de bolsa mientras la bolsa está cerrada, con otras tantas veces el capital
     /// como mucho.
     pub bolsa: bool,
@@ -209,6 +212,7 @@ impl Default for Configuracion<'_> {
             tamano: 1.0,
             tope: None,
             freno: None,
+            suelo: None,
             bolsa: false,
             tamano_bolsa: None,
             aprendido: None,
@@ -250,6 +254,15 @@ impl Configuracion<'_> {
         }
         if self.freno.is_some_and(|x| !(0.05..=0.5).contains(&x)) {
             return Err("TG_CARTERA_FRENO va de 0,05 a 0,5".into());
+        }
+        if self
+            .suelo
+            .is_some_and(|x| !(1.0..f64::INFINITY).contains(&x))
+        {
+            return Err("TG_CARTERA_SUELO son dólares, uno como poco".into());
+        }
+        if self.suelo.is_some() && self.tope.is_none() {
+            return Err("SUELO necesita TOPE, para que lo sepan los dos motores".into());
         }
         // Con más de ocho, sólo si a cada contrato se le mira el salto
         let hasta = if self.en_uno.is_some() { 14.0 } else { 8.0 };
@@ -1363,6 +1376,12 @@ struct Diario {
     inicio: Option<f64>,
     frenada: bool,
     liquidando: bool,
+    // La cuenta bajó de lo firmado: no se quita sola.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    agotada: bool,
+    /// Lo que se apartó al empezar un [`ensayo`]. Manda sobre la opción y sobre su archivo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    aparte: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     vuelta: Option<Vuelta>,
 }
@@ -2466,7 +2485,7 @@ enum Respuesta {
 const CRUZARIA: i64 = -5022;
 /// Con estos códigos la orden pudo entrar: fallo interno, desconexión, respuesta inesperada, tiempo
 /// agotado e identificador repetido.
-const DUDOSOS: [i64; 5] = [-1000, -1001, -1006, -1007, -4116];
+const DUDOSOS: [i64; 6] = [-1003, -1000, -1001, -1006, -1007, -4116];
 /// Lo que descansa una moneda tras un rechazo, para no repetirlo cada cinco segundos. Si le rechazan
 /// también la siguiente, el doble, y así hasta media hora: Testnet no admite más XPL y se le pedía cada minuto.
 const CASTIGO_MS: u64 = 60_000;
@@ -2703,6 +2722,7 @@ struct Gobernador {
     /// Los de Binance, que cuentan lo que gasta todo el PC.
     topes: [usize; 3],
     pagos: VentanaUso,
+    revision_pendiente: bool,
     pausa_hasta: u64,
     archivo: Option<PathBuf>,
 }
@@ -2790,6 +2810,7 @@ impl Gobernador {
                 ventana_ms: 300_000,
                 origen: OrigenLimite::RespaldoLg12,
             }),
+            revision_pendiente: false,
             pausa_hasta: 0,
             archivo: None,
         }
@@ -2813,6 +2834,7 @@ impl Gobernador {
             }
         };
         self.pausa_hasta = ahora.saturating_add(resta).max(self.pausa_hasta);
+        self.revision_pendiente |= resta > 0;
         self.archivo = Some(ruta);
     }
 
@@ -2879,6 +2901,31 @@ impl Gobernador {
         Some(r)
     }
 
+    fn frenar(&mut self, ahora: u64, espera: u64) {
+        // Binance no castiga más de tres días: un plazo mayor está mal escrito, y dejaría sin poder cerrar
+        let espera = espera.min(3 * MS_POR_DIA_UTC);
+        self.pausa_hasta = self.pausa_hasta.max(ahora.saturating_add(espera));
+        self.revision_pendiente = true;
+    }
+
+    fn exceso(cuerpo: &str, utc: u64, respaldo: u64) -> Option<u64> {
+        let v: Value = serde_json::from_str(cuerpo).ok()?;
+        if v["code"].as_i64() != Some(-1003) {
+            return None;
+        }
+        let fin = v["msg"]
+            .as_str()
+            .and_then(|s| s.split_once("banned until "))
+            .and_then(|(_, s)| {
+                s.split(|c: char| !c.is_ascii_digit())
+                    .next()?
+                    .parse::<u64>()
+                    .ok()
+            });
+        let queda = fin.unwrap_or(0).saturating_sub(utc);
+        Some(respaldo.max(if queda > 3 * MS_POR_DIA_UTC { 0 } else { queda }))
+    }
+
     fn cabeceras(
         &mut self,
         estado: u16,
@@ -2886,16 +2933,18 @@ impl Gobernador {
         ruta: &str,
         ahora: u64,
     ) -> Desenlace {
-        if classify_rate_limit_or_ban(estado, h).is_some() {
+        if estado == 503 || classify_rate_limit_or_ban(estado, h).is_some() {
             let espera = h
                 .get("Retry-After")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.parse::<u64>().ok())
                 .filter(|n| *n > 0)
-                .unwrap_or(if estado == 418 { 1_800 } else { 60 });
-            self.pausa_hasta = self
-                .pausa_hasta
-                .max(ahora.saturating_add(espera.saturating_mul(1000)));
+                .unwrap_or(match estado {
+                    418 => 1_800,
+                    503 => 1,
+                    _ => 60,
+                });
+            self.frenar(ahora, espera.saturating_mul(1000));
             return Desenlace::LimiteExchange;
         }
         let leer = |clave: &str| h.get(clave)?.to_str().ok()?.parse::<usize>().ok();
@@ -2925,6 +2974,8 @@ enum Papel {
 type Respuestas = std::collections::VecDeque<(Metodo, &'static str, Resultado<String>)>;
 
 struct Testnet {
+    /// Lo que no cuenta de la cuenta, si es un [`ensayo`].
+    sobra: f64,
     #[cfg(test)]
     local: Option<std::net::SocketAddr>,
     condiciones: Mutex<Option<(Instant, Mapa<f64>)>>,
@@ -2980,6 +3031,7 @@ impl Testnet {
         let cliente =
             data_pipeline::http_cliente::cliente_compartido().ok_or("no hay cliente HTTP")?;
         Ok(Self {
+            sobra: 0.0,
             papel: Papel::Solo,
             #[cfg(test)]
             local: None,
@@ -3008,6 +3060,7 @@ impl Testnet {
     fn en_dos(self) -> Resultado<(Self, Self)> {
         let clave = self.clave.to_str().map_err(|_| "clave inválida")?;
         let bolsa = Self {
+            sobra: self.sobra,
             papel: Papel::Bolsa,
             paradas: (std::env::var("TG_CARTERA_BOLSA_PARADA").as_deref() == Ok("1"))
                 .then(Mutex::default),
@@ -3070,6 +3123,12 @@ impl Testnet {
     fn reservar_conjunto(&self, p: &Peticion, ahora: u64) -> Resultado<Option<Reserva>> {
         let mut mesa = self.presupuesto(TESTNET)?;
         let mut senal = self.presupuesto(MERCADO)?;
+        if p.ruta == ORDEN
+            && p.prioridad == CallPriority::Alta
+            && (mesa.revision_pendiente || senal.revision_pendiente)
+        {
+            return Ok(None);
+        }
         let peso = mesa.puerta.uso_local(ahora)[0] + senal.puerta.uso_local(ahora)[0];
         let tope = if p.prioridad == CallPriority::Critica {
             PESO
@@ -3200,7 +3259,31 @@ impl Testnet {
         }
         let r = respuesta.map_err(|_| format!("sin respuesta de {}", p.ruta))?;
         let estado = r.status().as_u16();
+        let espera = r
+            .headers()
+            .get("Retry-After")
+            .and_then(|h| h.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|s| *s > 0);
         let cuerpo = r.text().await.map_err(|_| "cuerpo de respuesta perdido")?;
+        if cuerpo.contains("-1003") {
+            let utc = Gobernador::pared()?;
+            let respaldo = if matches!(estado, 418 | 429 | 503) {
+                0
+            } else {
+                espera.unwrap_or(60).saturating_mul(1000)
+            };
+            if let Some(ms) = Gobernador::exceso(&cuerpo, utc, respaldo) {
+                let mut g = self.presupuesto(p.origen())?;
+                let t = self.transcurrido();
+                // Con cabeceras de veto ya se registró el plazo. El cuerpo puede ampliarlo.
+                if ms > 0 {
+                    g.frenar(t, ms);
+                    g.guardar_pausa(t, utc)?;
+                }
+                return Err("límite de Binance -1003".into());
+            }
+        }
         let _ = RED.try_with(|r| *r.borrow_mut()[3].get_or_insert_with(Instant::now));
         Ok(Some((estado, cuerpo)))
     }
@@ -3690,7 +3773,14 @@ impl Bolsa for Testnet {
     async fn cuenta(&self, contrastar: bool) -> Resultado<Cuenta> {
         let canal = self.canal().filter(|c| !c.solo_senal);
         let privada = || canal.map(|c| oido::abre(&c.privada));
-        if let Some(c) = privada().and_then(|mut p| p.cuenta(contrastar, self.ahora())) {
+        // Una lectura empezada antes de que acabe la espera no la levanta
+        let revisiones = [TESTNET, MERCADO].map(|origen| {
+            let g = oido::abre(&self.gobernador[usize::from(origen == MERCADO)]);
+            (g.revision_pendiente && self.transcurrido() >= g.pausa_hasta).then_some(g.pausa_hasta)
+        });
+        let contrastar = contrastar || revisiones.iter().any(Option::is_some);
+        if let Some(mut c) = privada().and_then(|mut p| p.cuenta(contrastar, self.ahora())) {
+            c.patrimonio -= self.sobra;
             return Ok(c);
         }
         let (reserva, en_usdc) = (self.reserva()?, self.en_usdc()?);
@@ -3757,6 +3847,15 @@ impl Bolsa for Testnet {
         if let Some(mut p) = privada() {
             p.comparar(&cuenta, &texto, en_usdc.solo_usdt())?;
         }
+        for (i, vencimiento) in revisiones.into_iter().enumerate() {
+            if let Some(fin) = vencimiento {
+                let mut g = oido::abre(&self.gobernador[i]);
+                if g.pausa_hasta == fin {
+                    g.revision_pendiente = false;
+                }
+            }
+        }
+        cuenta.patrimonio -= self.sobra;
         Ok(cuenta)
     }
 
@@ -4448,6 +4547,9 @@ struct Motor {
     choques: Mapa<u32>,
     tamano: f64,
     freno: Option<f64>,
+    suelo: Option<f64>,
+    /// La lectura anterior ya estaba por debajo.
+    bajo: bool,
     /// Las órdenes puestas, para no llegar a las que Binance no deja.
     comun: Arc<Mutex<Comun>>,
     indice: usize,
@@ -4494,6 +4596,8 @@ impl Motor {
             choques: Mapa::new(),
             tamano: 1.0,
             freno: None,
+            suelo: None,
+            bajo: false,
             comun: Arc::default(),
             indice: 0,
             protege: false,
@@ -4996,7 +5100,7 @@ impl Motor {
                     && (v.quitar || v.paso == Paso::Preguntar || v.cambio.is_some())
             })
             .collect();
-        cola.sort_by_key(|(_, v)| v.turno);
+        cola.sort_by_key(|(_, v)| (!(v.quitar && v.paso == Paso::Esperar), v.turno));
         for (&id, v) in cola.into_iter().take(maximo) {
             let s = &self.registro.pendientes[&id];
             // Si Mesa pide GET y DELETE juntos, sólo se quita tras confirmar que sigue viva.
@@ -5163,6 +5267,14 @@ impl Motor {
         d.vuelta = None;
     }
 
+    /// Por debajo de esto se cierra todo: lo del día o el suelo, lo que llegue antes.
+    fn piso(&self) -> Option<f64> {
+        let d = &self.registro.diario;
+        let parte = self.freno.map_or_else(|| queda(self.tamano), |x| 1. - x);
+        let base = d.inicio.filter(|_| !d.frenada)?;
+        Some((base * parte).max(self.suelo.unwrap_or(0.0)))
+    }
+
     fn toca_volver(&self, ahora: u64) -> bool {
         matches!((self.espera, self.registro.diario.vuelta),
             (Some(n), Some(Vuelta::Desde(t))) if dia_utc(t) == dia_utc(ahora) && ahora.saturating_sub(t) >= n)
@@ -5273,9 +5385,27 @@ impl Motor {
             let nueva = !self.registro.diario.frenada || self.registro.diario.dia != Some(dia);
             permite =
                 (self.registro.diario).observar(ahora, c.patrimonio, referencia, previo, queda);
-            if c.solo_cierre {
+            let d = &mut self.registro.diario;
+            // La primera vez se vuelve a preguntar: esto no tiene vuelta
+            let bajo = self.suelo.is_some_and(|x| c.patrimonio < x);
+            let seguro = bajo && self.bajo;
+            self.bajo = bajo;
+            self.contrastar_cuenta |= bajo && !seguro;
+            {
+                let mut comun = oido::abre(&self.comun);
+                comun.agotada |= seguro || d.agotada;
+                if comun.agotada && !d.agotada {
+                    eprintln!(
+                        "SUELO {:.2}: se cierra todo y no se vuelve a abrir",
+                        c.patrimonio
+                    );
+                    d.agotada = true;
+                }
+            }
+            permite &= !bajo;
+            if c.solo_cierre || d.agotada {
                 permite = false;
-                self.registro.diario.frenada = true;
+                d.frenada = true;
             }
             if self.registro.diario.frenada && !c.posiciones.is_empty() {
                 self.registro.diario.liquidando = true;
@@ -5283,7 +5413,12 @@ impl Motor {
             let vuelve = self.toca_volver(ahora);
             let d = &mut self.registro.diario;
             if self.espera.is_some() && d.frenada && d.dia == Some(dia) {
-                if c.solo_cierre || c.dobles || c.patrimonio <= 0.0 || !c.patrimonio.is_finite() {
+                if c.solo_cierre
+                    || d.agotada
+                    || c.dobles
+                    || c.patrimonio <= 0.0
+                    || !c.patrimonio.is_finite()
+                {
                     d.vuelta = None;
                 } else if vuelve {
                     d.inicio = Some(c.patrimonio);
@@ -5370,13 +5505,18 @@ impl Motor {
             }
         }
         let parada = libros.is_empty() || self.revisar_abiertas() || self.contrastar_cuenta;
-        let mut salida = self.gestionar(ahora, libros, parada, None)?;
+        // Reservar primero los huecos de las posiciones libres de órdenes pendientes.
+        let mut salida = Vec::new();
         if self.registro.diario.liquidando {
             if let Some(c) = cuenta {
                 self.liquidar(ahora, c, reglas, &mut salida)?;
             }
         }
-        Ok(salida)
+        if salida.is_empty() {
+            self.gestionar(ahora, libros, parada, None)
+        } else {
+            Ok(salida)
+        }
     }
 }
 
@@ -5781,6 +5921,43 @@ pub async fn ejecutar(
         };
         Testnet::estreno(&foto, &abiertas, &condicionales)?;
     }
+    let pide = ensayo::ruta();
+    let cierra = config.hasta == Some(1);
+    let aparte = match (
+        ensayo::toca(
+            registro.diario.aparte,
+            pide.as_deref(),
+            &cuenta,
+            retoma || reanuda,
+            cierra,
+            reparto::activo(),
+        )?,
+        pide,
+    ) {
+        (ensayo::Toca::Esto(x), _) => Some(x),
+        (ensayo::Toca::Estrenar, Some(ruta)) => {
+            let pisa = |r: &Path| se_pisan(&ruta, r);
+            if [config.estado, config.alto, &estado].into_iter().any(pisa)
+                || config.velas.is_some_and(pisa)
+            {
+                return Err("el ensayo pide un archivo para él solo".into());
+            }
+            b.contratos().await?;
+            let total = b.cuenta(true).await?.patrimonio;
+            Some(ensayo::estrena(&ruta, &cuenta, total)?)
+        }
+        _ => None,
+    };
+    registro.diario.aparte = aparte;
+    let mut config = config;
+    if let Some(x) = aparte {
+        println!("ENSAYO de {} dólares, aparte {x:.2}", ensayo::DOLARES);
+        b.sobra = x;
+        // Lo que dice quien la arranca es de la cuenta entera
+        if let Some((_, total)) = &mut config.referencia {
+            *total -= x;
+        }
+    }
     let (b, bolsa) = if config.bolsa {
         let (mut b, mut bolsa) = b.en_dos()?;
         let (de_bolsa, de_monedas) = que_oye(&config);
@@ -5802,7 +5979,6 @@ pub async fn ejecutar(
             reserva.comprobar(s)?;
         }
     }
-    let mut config = config;
     let seis = Receta::Seis(Arc::new(seis.clone()), config.parejas);
     let Some(mut bolsa) = bolsa else {
         recibir(
@@ -5837,6 +6013,8 @@ pub async fn ejecutar(
         println!("BOLSA SIN {:?}", ajustes.quita);
     }
     let mut suyo = Registro::leer(&estado, cuenta)?;
+    let agotada = registro.diario.agotada || suyo.diario.agotada;
+    (registro.diario.agotada, suyo.diario.agotada) = (agotada, agotada);
     {
         let mut comun = oido::abre(&b.estado_api);
         if comun.empresas.is_some() {
@@ -6067,6 +6245,7 @@ async fn vigilar<B: Bolsa>(
     };
     let mut motor = Motor::nuevo(registro, b.ahora());
     (motor.tamano, motor.freno) = (config.tamano, config.freno);
+    motor.suelo = config.suelo;
     if config.tope.is_some() {
         motor.comun = b.comun();
         if receta.es_bolsa() {
@@ -6570,14 +6749,9 @@ async fn vigilar<B: Bolsa>(
                 let _ = bolsa.datos(Dato::Libros).await;
             });
         }
-        let diario = &motor.registro.diario;
-        let piso = diario
-            .inicio
-            .filter(|_| !diario.frenada)
-            .map(|base| base * motor.freno.map_or_else(|| queda(motor.tamano), |x| 1. - x));
         let piso = piso_para_contraste(
-            piso,
-            diario.liquidando
+            motor.piso(),
+            motor.registro.diario.liquidando
                 || config.alto.exists()
                 || config.hasta.is_some_and(|h| inicio >= h) && !config.relevo,
         );
@@ -7579,6 +7753,51 @@ mod pruebas {
         m.respuesta(&p, Err("dudosa".into()), 6_220);
         let q = unico(cotiza(&mut m, 7_500, 100.25), Metodo::Get);
         assert!(acuse(&q, "PARTIALLY_FILLED", 0.0, 0.65, 0.35).is_err());
+    }
+
+    #[test]
+    fn cuarenta_cierres_antes_de_las_consultas() {
+        let mut m = motor();
+        m.registro.diario.dia = Some(dia_utc(T));
+        m.registro.diario.frenada = true;
+        m.registro.diario.liquidando = true;
+        let mut c = cuenta(0., INICIO);
+        let mut reglas = contratos();
+        for i in 0..40 {
+            let s = format!("X{i:02}USDT");
+            c.posiciones.insert(s.clone(), 0.5);
+            reglas.insert(s, reglas_prueba());
+        }
+        for id in 100..116 {
+            m.registro.pendientes.insert(id, format!("Y{id}USDT"));
+            m.seguimiento.insert(id, Seguimiento::nuevo(T, false, None));
+        }
+        let mut vistos = BTreeSet::new();
+        for n in [0, 16, 16, 8] {
+            let pedidos = m
+                .decidir(Foto {
+                    ahora: T + 5000,
+                    cuenta: Some(&c),
+                    objetivo: None,
+                    reglas: &reglas,
+                    libros: &libro(T + 5000),
+                    referencia: Some((dia_utc(T), INICIO)),
+                    confiable: true,
+                })
+                .unwrap();
+            assert_eq!(pedidos.len(), n);
+            for p in pedidos.iter().take(n) {
+                assert_eq!(p.metodo, Metodo::Post);
+                assert!(p.no_abre() && vistos.insert(p.simbolo.clone()));
+                c.posiciones.remove(&p.simbolo);
+                m.olvidar(p.id);
+            }
+            if n == 0 {
+                assert!(pedidos.is_empty());
+                m.preguntar_todo(5000);
+            }
+        }
+        assert_eq!(vistos.len(), 40);
     }
 
     #[test]
@@ -8925,6 +9144,52 @@ mod pruebas {
         assert_eq!(espera_bolsa(true, Some("240")), Some(14_400_000));
     }
 
+    /// Por debajo del suelo se cierra todo aunque el freno del día no haya saltado, y no se vuelve a entrar: ni con la vuelta de la
+    /// bolsa, ni otro día con más dinero, ni arrancando otra vez con ese diario y sin suelo. El caso que debe fallar: que la
+    /// medianoche lo borre, como borra el freno.
+    #[test]
+    fn por_debajo_del_suelo_no_se_vuelve_a_abrir() {
+        let mut m = con_vuelta();
+        m.freno = Some(0.2);
+        assert_eq!(m.piso(), Some(160.0));
+        m.suelo = Some(190.0);
+        assert_eq!(m.piso(), Some(190.0));
+        assert!(pide_abrir(&mut m, T, 190.0));
+        // Una lectura suelta no lo deja escrito: pide otra, y mientras tanto no se abre
+        assert!(!pide_abrir(&mut m, T + 1000, 189.99));
+        assert!(m.contrastar_cuenta && !m.registro.diario.agotada);
+        assert!(pide_abrir(&mut m, T + 2000, 190.0));
+        for ms in [3000, 4000] {
+            assert!(!pide_abrir(&mut m, T + ms, 189.99));
+            assert_eq!(m.registro.diario.agotada, ms == 4000);
+        }
+        let texto = serde_json::to_string(&m.registro.diario).unwrap();
+        for mut m in [m, con_vuelta()] {
+            m.registro.diario = serde_json::from_str(&texto).unwrap();
+            for horas in [3, 24, 72] {
+                assert!(!pide_abrir(&mut m, T + horas * HORA_MS, 500.0), "{horas}");
+            }
+        }
+        for (patrimonio, cierra) in [(960.0, false), (959.99, true)] {
+            let mut m = motor();
+            m.suelo = Some(960.0);
+            let c = cuenta(0.02, patrimonio);
+            assert!(paso(&mut m, T, &c, None).is_empty());
+            m.contrastar_cuenta = false;
+            let p = paso(&mut m, T + 1000, &c, None);
+            assert_eq!(p.iter().any(|p| p.consulta.contains("type=MARKET")), cierra);
+        }
+        for (x, vale) in [(1.0, true), (0.99, false), (f64::NAN, false)] {
+            let c = Configuracion {
+                suelo: Some(x),
+                tope: Some(14.0),
+                ..Default::default()
+            };
+            assert_eq!(c.limites().is_ok(), vale, "{x}");
+            assert!(Configuracion { tope: None, ..c }.limites().is_err());
+        }
+    }
+
     // Quitar «d.inicio = Some(c.patrimonio)» dejaría el listón en 200.
     #[test]
     fn vuelta_espera_desde_la_ultima_orden_y_mide_desde_el_patrimonio_al_volver() {
@@ -9327,6 +9592,44 @@ mod pruebas {
         assert_eq!(colocar_pagos(&evento, S, T, T, &mut pagos).unwrap(), None);
         assert_eq!(pagos[0], -0.001);
         assert!(pagos[1..].iter().all(|x| x.is_nan()));
+    }
+
+    #[test]
+    fn al_volver_solo_reducir_hasta_contrastar() {
+        for estado in [429, 418, 503, 400] {
+            let b = Testnet::nueva("simulada", "simulado").unwrap();
+            let mut h = reqwest::header::HeaderMap::new();
+            h.insert("retry-after", "7".parse().unwrap());
+            let mut g = b.presupuesto(TESTNET).unwrap();
+            if estado == 400 {
+                let cuerpo = r#"{"code":-1003,"msg":"IP banned until 8000."}"#;
+                let ms = Gobernador::exceso(cuerpo, 1000, 0).unwrap();
+                g.frenar(100, ms);
+                assert!(interpretar(&primero(&mut motor()), estado, cuerpo).is_err());
+                // Un plazo en otra unidad no para la cartera para siempre
+                let raro = r#"{"code":-1003,"msg":"banned until 1800000000000000."}"#;
+                assert_eq!(Gobernador::exceso(raro, 1000, 60_000), Some(60_000));
+                let mut otro = Gobernador::nuevo();
+                otro.frenar(100, u64::MAX);
+                assert_eq!(otro.pausa_hasta, 100 + 3 * MS_POR_DIA_UTC);
+            } else {
+                let _ = g.cabeceras(estado, &h, ORDEN, 100);
+            }
+            drop(g);
+            let alta =
+                Peticion::privada(Metodo::Post, ORDEN, primero(&mut motor()).consulta).unwrap();
+            let cierre = Peticion::privada(
+                Metodo::Post,
+                ORDEN,
+                Pedido::cierre(S, 0.25, 18, Some(reglas_prueba()))
+                    .unwrap()
+                    .consulta,
+            )
+            .unwrap();
+            assert!(b.reservar_conjunto(&cierre, 7099).unwrap().is_none());
+            assert!(b.reservar_conjunto(&alta, 7100).unwrap().is_none());
+            assert!(b.reservar_conjunto(&cierre, 7100).unwrap().is_some());
+        }
     }
 
     #[test]
@@ -9881,6 +10184,22 @@ mod pruebas {
             let p = &primera[0];
             assert!(p.no_abre() && p.simbolo == S);
             m.respuesta(p, interpretar(p, estado, r#"{"code":-2019}"#), 100);
+            // El único hueco va primero a las doce posiciones sin orden.
+            for ms in 1..=12 {
+                let v = decidir(&mut m, T + ms * 500, &c);
+                assert_eq!(v.len(), 1);
+                let otra = &v[0];
+                assert!(otra.metodo == Metodo::Post && otra.no_abre() && otra.simbolo != S);
+                assert!(c.posiciones.remove(&otra.simbolo).is_some());
+                m.respuesta(
+                    otra,
+                    Ok(Respuesta::Parte {
+                        llenado: 0.25,
+                        sigue: false,
+                    }),
+                    ms * 500,
+                );
+            }
             // Las otras 15 siguen en vuelo. El gobernador se prueba aparte.
             for ms in [10_099, 10_100] {
                 let v = decidir(&mut m, T + ms, &c);

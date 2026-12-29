@@ -566,7 +566,7 @@ async fn un_saldo_posterior_no_cubre_un_llenado_atrasado() {
 
 #[tokio::test(start_paused = true)]
 async fn solo_cambian_las_filas_del_aviso_y_a_los_treinta_segundos_manda_la_red() {
-    let b = plaza();
+    let mut b = plaza();
     b.origen_utc.store(T, std::sync::atomic::Ordering::Relaxed);
     responder(&b, CUENTA, red("0", "1000"));
     b.cuenta(false).await.unwrap();
@@ -606,6 +606,12 @@ async fn solo_cambian_las_filas_del_aviso_y_a_los_treinta_segundos_manda_la_red(
     assert_eq!((nueva.posiciones[S], nueva.patrimonio), (0.5, 990.0));
     let leida = b.cuenta(false).await.unwrap();
     assert_eq!((leida.posiciones[S], leida.patrimonio), (0.5, 990.0));
+    // En un ensayo, lo que sobra no cuenta: ni por el canal ni preguntando
+    b.sobra = 940.0;
+    assert_eq!(b.cuenta(false).await.unwrap().patrimonio, 50.0);
+    advance(Duration::from_secs(30)).await;
+    responder(&b, BREVE, red("0.5", "985"));
+    assert_eq!(b.cuenta(false).await.unwrap().patrimonio, 45.0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1163,6 +1169,24 @@ fn dos_motores(tope: Option<f64>) -> (Motor, Motor) {
     comun.fotos = vec![cuenta(0.0, 50.0); 2];
     drop(comun);
     (a, b)
+}
+
+/// El suelo es de la cuenta: lo ve el motor de las monedas y cierra también el de la bolsa, aunque éste lea ya más dinero.
+#[test]
+fn el_suelo_que_ve_un_motor_cierra_los_dos() {
+    let (mut a, mut b) = dos_motores(Some(14.));
+    for m in [&mut a, &mut b] {
+        m.suelo = Some(48.);
+        m.contrastar_cuenta = false;
+    }
+    let mercado = |p: &[Pedido]| p.iter().any(|p| p.consulta.contains("type=MARKET"));
+    for t in [T, T + 1000] {
+        paso(&mut a, t, &cuenta(0., 47.99), None);
+        a.contrastar_cuenta = false;
+    }
+    assert!(a.registro.diario.agotada && !b.registro.diario.agotada);
+    let p = paso(&mut b, T + 2000, &cuenta(0.02, 49.), None);
+    assert!(b.registro.diario.agotada && mercado(&p));
 }
 
 #[test]

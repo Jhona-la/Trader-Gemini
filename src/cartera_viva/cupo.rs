@@ -21,6 +21,8 @@ pub(super) struct Estado {
     #[cfg(test)]
     pub(super) vetos_simulados: [u64; 6],
     pub(super) lados: Option<LimiteLados>,
+    /// Un motor vio la cuenta por debajo del suelo: vale para los dos.
+    pub(super) agotada: bool,
     pub(super) sentidos: Mapa<f64>,
     ciclo: Option<u64>,
     pedido: u64,
