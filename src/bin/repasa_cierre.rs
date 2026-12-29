@@ -257,6 +257,9 @@ struct Dado {
 /// Lo que dio cada manera en los cierres de unos cuantos archivos.
 fn lee_caminos(textos: &[String]) -> Resultado<Vec<(Manera, Dado)>> {
     let mut dados: Vec<(Manera, Dado)> = Vec::new();
+    if textos.iter().any(|t| t.trim().is_empty()) {
+        return Err("archivo de caminos vacío".into());
+    }
     for linea in textos.iter().flat_map(|t| t.lines()) {
         let campos: Vec<_> = linea.split_whitespace().collect();
         let numeros = |x: &[&str]| (x.iter().map(|x| x.parse())).collect::<Result<Vec<f64>, _>>();
@@ -506,6 +509,13 @@ fn dolares(x: f64) -> String {
     }
 }
 
+fn admite_comparacion(cuenta: bool, mismo: bool) -> Resultado<()> {
+    if cuenta && !mismo {
+        return Err("falta el modelo de la corrida real".into());
+    }
+    Ok(())
+}
+
 /// Lo que ganó el programa en un cierre y lo que tenía que haber ganado: para leerlo y para apuntarlo. `None` si no estuvo en
 /// marcha. `cuenta`, si era con dinero de verdad.
 fn compara(
@@ -538,6 +548,7 @@ fn compara(
         debia *= 1.0 + con.como_el_programa_con(&h.corrida, false)?.gana;
     }
     let (gana, debia) = (gana - 1.0, debia - 1.0);
+    admite_comparacion(cuenta, mismo)?;
     if cuenta {
         let linea = format!("verdad {gana:.6} {debia:.6}\n");
         write_atomic(&c.de("verdad", dia, "txt"), linea.as_bytes())?;
@@ -891,6 +902,20 @@ fn main() {
 #[cfg(test)]
 mod pruebas {
     use super::*;
+
+    #[test]
+    fn un_archivo_vacio_no_es_un_cierre() {
+        let mut dias = vec![caminos(&[50.0]); 7];
+        dias.push(String::new());
+        assert!(lee_caminos(&dias).is_err());
+    }
+
+    #[test]
+    fn el_sustituto_no_calibra_dinero_real() {
+        assert!(admite_comparacion(true, false).is_err());
+        assert!(admite_comparacion(true, true).is_ok());
+        assert!(admite_comparacion(false, false).is_ok());
+    }
 
     #[test]
     fn la_marcha_reduce_en_el_instante_exacto() {

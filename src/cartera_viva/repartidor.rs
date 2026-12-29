@@ -463,6 +463,16 @@ mod pruebas {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn se_liquida_el_resto_en_el_limite_del_trozo() {
+        assert_eq!(a_trozos(0.0, 160.0, Some(100.0)), 0.0);
+    }
+
+    #[test]
+    fn conserva_el_escalon_en_el_noventa_por_ciento() {
+        assert_eq!(toca(&[0.0, 700.0], 630.0, Some(1)), 1);
+    }
+
     fn lee(v: Value) -> Option<Repartidor> {
         Repartidor::lee(v.to_string().as_bytes())
     }

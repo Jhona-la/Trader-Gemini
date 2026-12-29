@@ -9506,6 +9506,96 @@ mod pruebas {
 
     /// El caso que debe fallar: que lo que se pide no llegue al motor y siga saltando en el 10 %.
     #[test]
+    fn ensayo_de_cincuenta_con_suelo_y_tope() {
+        let neto = ensayo::capital(6400., &Ok(Some(6350.))).unwrap();
+        assert_eq!(neto, 50.);
+        let mut compartida = Comun::default();
+        compartida.tope = Some(2.);
+        compartida.fotos = vec![cuenta(0., neto), cuenta(0., neto)];
+        for foto in &mut compartida.fotos {
+            foto.posiciones.clear();
+        }
+        assert_eq!(compartida.libre_para("X", T), Some(100.));
+        let mut diario = Diario::default();
+        assert!(diario.observar(T, 45., Some((dia_utc(T), neto)), None, queda(14.)));
+        assert!(!diario.observar(T + 1, 44.99, None, None, queda(14.)));
+        let mut m = con_vuelta();
+        m.registro.diario.inicio = Some(neto);
+        m.freno = Some(0.5);
+        m.suelo = Some(35.);
+        let _ = pide_abrir(&mut m, T, 35.);
+        assert!(!m.bajo);
+        assert!(!pide_abrir(&mut m, T + 1000, 34.99));
+        assert!(!m.registro.diario.agotada);
+        assert!(!pide_abrir(&mut m, T + 2000, 34.99));
+        assert!(m.registro.diario.agotada);
+    }
+
+    #[cfg(feature = "repaso-noche")]
+    #[test]
+    fn cambios_archivados_entran_a_su_hora() {
+        let c = Configuracion {
+            bolsa: true,
+            ..Default::default()
+        };
+        let versiones = [
+            (
+                "CAMBIO HECHO numero=1 desde=1000 entra=1400 hasta=None {}".into(),
+                serde_json::json!({"numero":1,"desde":1000,"entorno":{"TG_CARTERA_BOLSA_EN_UNO":"0.5"}}),
+            ),
+            (
+                "CAMBIO HECHO numero=2 desde=2000 entra=2000 hasta=Some(9000000) {}".into(),
+                serde_json::json!({"numero":2,"desde":2000,"entorno":{"TG_CARTERA_HASTA":"9000000"}}),
+            ),
+        ];
+        let cambios = Cambios::grabados(&c, &Mapa::new(), &versiones, 0)
+            .unwrap()
+            .unwrap();
+        // El primero se dejó tarde: vale desde que entró, no desde la hora que pedía
+        assert!(cambios.tomar(1399, 0).is_none());
+        assert_eq!(cambios.tomar(1400, 0).unwrap().ajustes.en_uno, Some(0.5));
+        assert!(cambios.tomar(1999, 1).is_none());
+        let segundo = cambios.tomar(2000, 1).unwrap();
+        assert_eq!(segundo.hasta, Some(9000000));
+        assert_eq!(segundo.ajustes.en_uno, Some(0.5));
+        assert!(cambios.completo());
+        // El que alargó la corrida horas antes de empezar a repetir ya manda, aunque el plazo de entonces esté a punto de vencer
+        let c = Configuracion {
+            hasta: Some(4_000_000),
+            ..c
+        };
+        let valores = Mapa::from([("TG_CARTERA_HASTA".into(), "4000000".into())]);
+        let mut largas = versiones.clone();
+        largas[0].0 = largas[0].0.replace("None", "Some(4000000)");
+        for (empieza, manda, hasta) in [(3_999_000, 2, 9_000_000), (1500, 1, 4_000_000)] {
+            let cambios = Cambios::grabados(&c, &valores, &largas, empieza)
+                .unwrap()
+                .unwrap();
+            let p = cambios.tomar(empieza, 0).unwrap();
+            assert_eq!((p.hecho.numero, p.hasta), (manda, Some(hasta)));
+            assert_eq!(cambios.completo(), manda == 2);
+        }
+        // Uno que entra antes que el anterior o antes de su hora no pudo hacerse así, y sin la hora en que entró no se sabe
+        for (a, b) in [
+            ("desde=2000 entra=2000", "desde=1000 entra=1400"),
+            ("entra=2000", "entra=1999"),
+            ("entra=2000 ", ""),
+        ] {
+            let mut mal = versiones.clone();
+            mal[1].0 = mal[1].0.replace(a, b);
+            assert_ne!(mal[1].0, versiones[1].0);
+            if a.starts_with("desde") {
+                mal[1].1["desde"] = serde_json::json!(1000);
+            }
+            assert!(
+                Cambios::grabados(&Configuracion { hasta: None, ..c }, &Mapa::new(), &mal, 0)
+                    .is_err(),
+                "{b}"
+            );
+        }
+    }
+
+    #[test]
     fn el_freno_del_dia_salta_donde_se_diga() {
         for (freno, aguanta, salta) in [
             (None, 90.0, 89.9),

@@ -1087,6 +1087,23 @@ mod pruebas {
     use serde_json::json;
     use tokio_tungstenite::tungstenite::protocol::Role;
 
+    #[tokio::test(start_paused = true)]
+    async fn la_misma_secuencia_local_conserva_la_primera_venta() {
+        let (c, o) = mesa_de_prueba();
+        assert!(o.recibe(1, LIBRO));
+        assert!(o.recibe(1, &LIBRO.replace("401.20", "405.20")));
+        assert_eq!(c.libros(None).unwrap()[0]["askPrice"], "401.20");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn el_mismo_sello_no_corrige_un_indice_valido() {
+        let o = abierto();
+        o.rellena(&mirada(7., 8., (9., 10.)));
+        assert!(o.recibe(0, INDICE_DE));
+        assert!(o.recibe(0, &INDICE_DE.replace("400.25", "405.25")));
+        assert_eq!(o.mirada().unwrap().indices[T], 400.25);
+    }
+
     // De la documentación de Binance USD-M (Market y Public), con otro contrato
     const INDICE_DE: &str = r#"{"stream":"tslausdt@markPrice@1s","data":{"e":"markPriceUpdate","E":1562305380000,"s":"TSLAUSDT","p":"401.5","i":"400.25","P":"400.1","r":"0.0001","T":1562306400000}}"#;
     const TRATO: &str = r#"{"stream":"tslausdt@aggTrade","data":{"e":"aggTrade","E":123456789,"s":"TSLAUSDT","a":5933014,"p":"401.10","q":"1","f":100,"l":105,"T":123456785,"m":true}}"#;

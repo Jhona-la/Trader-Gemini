@@ -304,7 +304,7 @@ fn escenario(raiz: &Path, caso: Caso) -> Resultado<NaiveDate> {
         }
         if caso == Caso::Cambio && i == 100 {
             texto.push_str(&format!(
-                "CAMBIO HECHO numero=1 desde={t} hasta=None {{}}\n"
+                "CAMBIO HECHO numero=1 desde={t} entra={t} hasta=None {{}}\n"
             ));
         }
         if i == 1 {
@@ -848,7 +848,7 @@ fn si_falla_la_ultima_no_sale_media_sesion_y_con_parte_cero_no_hay_real() -> Res
     let p = sesiones::Plan::lee(&libro, &ruta, &o, &c)?;
     let s = Simulacion {
         volumen: BTreeMap::new(),
-        identidad: Identidad::nueva(noche, &c, &o, "inventado"),
+        identidad: Identidad::nueva(noche, &c, &o, "inventado")?,
         patrimonio: 1000.,
         decisiones: 2,
     };
@@ -1516,5 +1516,149 @@ fn sin_sitio_en_cada_reemplazo_y_reintento() -> Resultado<()> {
         let otro = dirige::historia_confirmada(&dir.join("SESIONES.csv"), b"{}");
         assert!(otro.unwrap_err().to_string().contains("otro libro"));
     }
+    Ok(())
+}
+
+#[test]
+fn todas_las_opciones_estan_clasificadas() {
+    let pagina = include_str!("../../../docs/OPCIONES_DE_LA_CARTERA.md");
+    let opciones: Vec<_> = (pagina.lines())
+        .filter_map(|l| l.strip_prefix("| ")?.split(' ').next())
+        .filter(|x| x.starts_with("TG_CARTERA_"))
+        .collect();
+    assert!(opciones.len() > 40, "{}", opciones.len());
+    let falta = |x: &str| {
+        let e = corrida::se_repite(x).err().map(|e| e.to_string());
+        e.is_some_and(|e| e.contains("sin clasificar"))
+    };
+    assert_eq!(opciones.into_iter().find(|x| falta(x)), None);
+    assert!(falta("TG_CARTERA_INVENTADA"));
+}
+
+#[test]
+fn inventada_aparta_el_dia_y_la_nombra() -> Resultado<()> {
+    let raiz = temporal()?;
+    let noche = escenario(&raiz, Caso::Cambio)?;
+    let ruta = raiz.join("salidas/configuracion.json");
+    let mut config: Value = lee_json(&ruta)?;
+    config["entorno"]["TG_CARTERA_INVENTADA"] = json!(1);
+    guarda_json(&ruta, &config)?;
+    assert!(repasar(&raiz, noche)
+        .unwrap_err()
+        .to_string()
+        .contains("TG_CARTERA_INVENTADA"));
+    let apuntes = diario(&raiz.join("repaso"))?;
+    assert_eq!(apuntes[0].estado, "excluida");
+    assert!(apuntes[0]
+        .motivo
+        .as_deref()
+        .unwrap()
+        .contains("TG_CARTERA_INVENTADA"));
+    Ok(())
+}
+
+#[test]
+fn cincuenta_netos_y_tope_solo_con_constancia() -> Resultado<()> {
+    let raiz = temporal()?;
+    let noche = escenario(&raiz, Caso::Completa)?;
+    let dir = raiz.join("salidas");
+    let ruta = dir.join("configuracion.json");
+    let mut config: Value = lee_json(&ruta)?;
+    for (n, x) in [
+        ("ENSAYO", "reserva.json"),
+        ("TOPE", "2"),
+        ("SUELO", "35"),
+        ("FRENO", "0.1"),
+        ("VIGIA", "1"),
+        ("SEIS", "1"),
+    ] {
+        config["entorno"][format!("TG_CARTERA_{n}")] = json!(x);
+    }
+    guarda_json(&ruta, &config)?;
+    let o = corrida::Opciones::lee(&ruta, &dir)?;
+    let (inicio, fin) = corrida::ventana(noche)?;
+    let archivo = dir.join(format!("llenados-{inicio}.json"));
+    let mut registro: Value = lee_json(&archivo)?;
+    let salida = dir.join("salida_20260913_190000.txt");
+    let texto = fs::read_to_string(&salida)?
+        .replace("1000.0000", "50.0000")
+        .replace("1010.0000", "60.0000");
+    fs::write(
+        &salida,
+        format!("ENSAYO de 50 dólares, aparte 6350.00\n{texto}"),
+    )?;
+    registro["empieza"] = json!([50, false, 0]);
+    let lee = || corrida::lectura(&dir, &o, inicio, fin);
+    assert!(lee().unwrap_err().to_string().contains("TOPE"));
+    registro["otro_motor"] = json!(true);
+    guarda_json(&archivo, &registro)?;
+    assert!(lee().unwrap_err().to_string().contains("TOPE"));
+    registro["otro_motor"] = json!(false);
+    guarda_json(&archivo, &registro)?;
+    let c = lee()?;
+    assert_eq!((c.dinero, c.base, c.final_real), (50., 50., 60.));
+    // Sin el anuncio de la reserva no se sabe con cuánto se operó; y si sobra un dólar, lo puso otro
+    let texto = fs::read_to_string(&salida)?;
+    for (cambia, por, dice) in [
+        ("ENSAYO de 50", "Ensayo de 50", "TG_CARTERA_ENSAYO"),
+        ("60.0000", "61.0000", "TG_CARTERA_TOPE"),
+    ] {
+        fs::write(&salida, texto.replace(cambia, por))?;
+        let e = lee().unwrap_err().to_string();
+        assert!(e.contains(dice), "{e}");
+    }
+    fs::write(&salida, texto)?;
+    repasar(&raiz, noche)?;
+    Ok(())
+}
+
+/// El tope entre los dos motores y lo que puede quedar sin parada llegan al motor que se repite: sin otro motor el tope no estorba,
+/// y si a oscuras no cabe ni la orden más pequeña, no se abre.
+#[test]
+fn el_tope_y_lo_que_queda_a_oscuras_mandan_en_el_repaso() -> Resultado<()> {
+    let raiz = temporal()?;
+    let noche = escenario(&raiz, Caso::Completa)?;
+    fs::write(raiz.join("semana.bin"), con_senal())?;
+    declara(
+        &raiz,
+        json!({"reglas":[{"desde":0,"dolares":300,"cruza":[15,50],"gana":0}]}),
+        "cuenta",
+    )?;
+    let salidas = raiz.join("salidas");
+    let configuracion = salidas.join("configuracion.json");
+    let (desde, hasta) = corrida::ventana(noche)?;
+    let llenados = salidas.join(format!("llenados-{desde}.json"));
+    let (mut x, original): (Value, Value) = (lee_json(&llenados)?, lee_json(&configuracion)?);
+    x["pagos"] = json!(pagan(desde, hasta, 0.));
+    x["otro_motor"] = json!(false);
+    guarda_json(&llenados, &x)?;
+    let opera = |entorno: &[(&str, &str)]| -> Resultado<f64> {
+        let mut c = original.clone();
+        for (k, v) in entorno {
+            c["entorno"][format!("TG_CARTERA_{k}")] = json!(v);
+        }
+        guarda_json(&configuracion, &c)?;
+        let carpeta = raiz.join(format!("tope-{}", entorno.len()));
+        let mut p = mercado::Publicos::nuevos(&carpeta);
+        p.inventados = true;
+        let t = Trabajo {
+            libro: None,
+            grabacion: &raiz.join("grabacion"),
+            salidas: &salidas,
+            configuracion: &configuracion,
+            carpeta: &carpeta,
+            noche,
+        };
+        t.repasa(&mut p)?;
+        let hecho = diario(&carpeta)?.remove(0).par.ok_or("sin par")?;
+        Ok(hecho.simulacion.volumen.values().sum())
+    };
+    let libre = opera(&[])?;
+    let con_tope = opera(&[("TOPE", "14")])?;
+    let a_oscuras = opera(&[("TOPE", "14"), ("A_OSCURAS", "0.001")])?;
+    assert!(
+        libre > 0. && con_tope > 0.8 * libre && a_oscuras == 0.,
+        "{libre} {con_tope} {a_oscuras}"
+    );
     Ok(())
 }

@@ -47,6 +47,7 @@ struct Orden {
     entorno: Mapa<String>,
 }
 
+#[cfg_attr(feature = "repaso-noche", derive(Clone))]
 pub(super) struct Lote {
     pub(super) hecho: Arc<Hecho>,
     desde: u64,
@@ -66,6 +67,10 @@ fn plazo(antes: Option<u64>, nuevo: Option<u64>, t: u64) -> Resultado<()> {
 
 #[derive(Default)]
 struct Cola {
+    #[cfg(feature = "repaso-noche")]
+    siguientes: std::collections::VecDeque<Arc<Lote>>,
+    #[cfg(feature = "repaso-noche")]
+    ultimo_grabado: u64,
     vigente: Option<Arc<Lote>>,
     pendiente: Option<Arc<Lote>>,
     anterior: Option<u64>,
@@ -88,6 +93,94 @@ pub(super) struct Lector {
 }
 
 impl Cambios {
+    /// Reconstruye los lotes en orden, sin sondeo ni entorno del ordenador actual. Los que ya habían entrado a la hora en que se
+    /// `empieza` mandan desde el principio, con su plazo, sin volver a pedir permiso.
+    #[cfg(feature = "repaso-noche")]
+    pub fn grabados(
+        c: &Configuracion<'_>,
+        valores: &BTreeMap<String, String>,
+        versiones: &[(String, Value)],
+        empieza: u64,
+    ) -> Resultado<Option<Self>> {
+        if versiones.is_empty() {
+            return Ok(None);
+        }
+        let cambios = Self::nuevo(PathBuf::new());
+        let inicial = NOMBRES
+            .into_iter()
+            .filter_map(|k| Some((k.into(), valores.get(k)?.clone())))
+            .collect();
+        let mut lector = cambios.lector(c, inicial, None)?;
+        let mut lotes = std::collections::VecDeque::new();
+        let mut anterior = 0;
+        for (anuncio, orden) in versiones {
+            let error = |e: String| format!("TG_CARTERA_CAMBIA {anuncio}: {e}");
+            lector
+                .aplicar(serde_json::to_vec(orden).map_err(|e| e.to_string()), 0)
+                .map_err(error)?;
+            let mut cola = oido::abre(&cambios.cola);
+            let p = cola
+                .pendiente
+                .take()
+                .ok_or_else(|| error("falta lote".into()))?;
+            // Si el archivo llegó después de su hora, entró entonces y no antes
+            let entra: u64 = (anuncio.split_whitespace())
+                .find_map(|x| x.strip_prefix("entra=")?.parse().ok())
+                .ok_or_else(|| error("no consta cuándo entró".into()))?;
+            let (n, desde, hasta) = (p.hecho.numero, p.desde, p.hasta);
+            let huellas: Mapa<_> = p
+                .hecho
+                .entorno
+                .iter()
+                .filter(|(k, _)| k.ends_with("_SHA256"))
+                .map(|(k, v)| (k.clone(), v))
+                .collect();
+            if entra <= anterior
+                || entra < desde
+                || *anuncio
+                    != format!("CAMBIO HECHO numero={n} desde={desde} entra={entra} hasta={hasta:?} {huellas:?}")
+                || p.ajustes.semana.as_ref().is_some_and(|m| m.hasta > desde)
+                || p.ajustes.sabe.as_ref().is_some_and(|m| m.hasta > desde)
+            {
+                return Err(error("hora, versión o huella incompatible".into()));
+            }
+            plazo(cola.anterior, hasta, entra).map_err(error)?;
+            anterior = entra;
+            let p = Arc::new(Lote {
+                desde: entra,
+                ..Lote::clone(&p)
+            });
+            cola.anterior = hasta;
+            cola.vigente = Some(p.clone());
+            lotes.push_back(p);
+        }
+        let ultimo_grabado = lotes.back().unwrap().hecho.numero;
+        let mut vigente = None;
+        while lotes.front().is_some_and(|p| p.desde <= empieza) {
+            vigente = lotes.pop_front();
+        }
+        let pendiente = lotes.pop_front();
+        *oido::abre(&cambios.cola) = Cola {
+            anterior: vigente.as_ref().map_or(c.hasta, |p| p.hasta),
+            vigente,
+            pendiente,
+            ultimo_grabado,
+            siguientes: lotes,
+            ..Default::default()
+        };
+        Ok(Some(cambios))
+    }
+
+    #[cfg(feature = "repaso-noche")]
+    pub(super) fn completo(&self) -> bool {
+        let c = oido::abre(&self.cola);
+        c.pendiente.is_none()
+            && c.siguientes.is_empty()
+            && c.vigente
+                .as_ref()
+                .is_some_and(|p| p.hecho.numero == c.ultimo_grabado)
+    }
+
     pub fn nuevo(ruta: PathBuf) -> Self {
         Self {
             ruta,
@@ -200,8 +293,12 @@ impl Cambios {
                         .map(|(k, v)| (k.clone(), v))
                         .collect();
                     let (n, desde, hasta) = (p.hecho.numero, p.desde, p.hasta);
-                    println!("CAMBIO HECHO numero={n} desde={desde} hasta={hasta:?} {huellas:?}");
+                    println!("CAMBIO HECHO numero={n} desde={desde} entra={t} hasta={hasta:?} {huellas:?}");
                     c.vigente = Some(p);
+                    #[cfg(feature = "repaso-noche")]
+                    {
+                        c.pendiente = c.siguientes.pop_front();
+                    }
                 }
                 Err(e) => rechazo(e),
             }
@@ -229,6 +326,10 @@ impl Lector {
             }
             r => r.map_err(|e| e.to_string()),
         };
+        self.aplicar(lectura, t)
+    }
+
+    fn aplicar(&mut self, lectura: Resultado<Vec<u8>>, t: u64) -> Resultado<()> {
         let atras = self.rechazo_desde.is_some_and(|h| t < h);
         if self.visto.as_ref() == Some(&lectura) && !atras {
             return Ok(());
@@ -374,6 +475,37 @@ impl Ronda {
         for (i, s) in self.nombres.iter().enumerate() {
             if v.ajustes.quita.contains(s) {
                 self.mesa.quiero(i, 0.);
+            }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "repaso-noche"))]
+#[test]
+fn cambios_archivados_validan_el_plazo_al_entrar() {
+    let c = Configuracion {
+        bolsa: true,
+        hasta: Some(4_000_000),
+        ..Default::default()
+    };
+    let orden = serde_json::json!({
+        "numero": 1, "desde": 1000, "entorno": {"TG_CARTERA_HASTA": "9000000"}
+    });
+    // El cambio se pidió a tiempo. A los 400000 ms queda exactamente una hora.
+    for (entra, vale) in [(399_999, true), (400_000, false), (400_001, false)] {
+        let aviso =
+            format!("CAMBIO HECHO numero=1 desde=1000 entra={entra} hasta=Some(9000000) {{}}");
+        let versiones = [(aviso, orden.clone())];
+        for empieza in [0, entra, 3_999_000] {
+            let resultado = Cambios::grabados(&c, &Mapa::new(), &versiones, empieza);
+            if vale {
+                let cambios = resultado.unwrap().unwrap();
+                assert_eq!(cambios.completo(), empieza >= entra);
+                let lote = cambios.tomar(empieza.max(entra), 0).unwrap();
+                assert_eq!(lote.hasta, Some(9_000_000));
+                assert!(cambios.completo());
+            } else {
+                assert!(matches!(resultado, Err(e) if e.contains("HASTA vencida")));
             }
         }
     }
