@@ -5930,17 +5930,17 @@ pub async fn ejecutar(
             &cuenta,
             retoma || reanuda,
             cierra,
+            reparto::activo(),
         )?,
         pide,
     ) {
         (ensayo::Toca::Esto(x), _) => Some(x),
         (ensayo::Toca::Estrenar, Some(ruta)) => {
             let pisa = |r: &Path| se_pisan(&ruta, r);
-            if reparto::activo()
-                || [config.estado, config.alto, &estado].into_iter().any(pisa)
+            if [config.estado, config.alto, &estado].into_iter().any(pisa)
                 || config.velas.is_some_and(pisa)
             {
-                return Err("el ensayo pide la cuenta entera y un archivo para él solo".into());
+                return Err("el ensayo pide un archivo para él solo".into());
             }
             b.contratos().await?;
             let total = b.cuenta(true).await?.patrimonio;

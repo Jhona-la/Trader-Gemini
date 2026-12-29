@@ -42,18 +42,23 @@ pub(super) enum Toca {
 }
 
 /// Manda el diario: un ensayo empezado sigue siéndolo aunque ya no se pida o el archivo diga otra cosa. Para sólo cerrar no se
-/// empieza ninguno.
+/// empieza ninguno. Con la cuenta repartida entre dos programas no hay ensayo, ni nuevo ni empezado: se quitaría dos veces.
 pub(super) fn toca(
     diario: Option<f64>,
     ruta: Option<&Path>,
     cuenta: &str,
     hay_diario: bool,
     cierra: bool,
+    repartida: bool,
 ) -> Resultado<Toca> {
+    let ruta = ruta.filter(|_| !cierra);
+    if repartida && !cierra && (diario.is_some() || ruta.is_some()) {
+        return Err("el ensayo pide la cuenta entera".into());
+    }
     if let Some(x) = diario {
         return Ok(Toca::Esto(x));
     }
-    let Some(ruta) = ruta.filter(|_| !cierra) else {
+    let Some(ruta) = ruta else {
         return Ok(Toca::Nada);
     };
     if hay_diario {
@@ -98,7 +103,13 @@ mod pruebas {
         let huella = "abcdef0123456789";
         assert_eq!(sobra(&ruta, huella), Ok(None));
         let arranca = |diario, pide: bool, hay, cierra| {
-            toca(diario, pide.then_some(ruta.as_path()), huella, hay, cierra)
+            let ruta = pide.then_some(ruta.as_path());
+            toca(diario, ruta, huella, hay, cierra, false)
+        };
+        // Repartida: ni nuevo, ni empezado, ni con el archivo de otra vez. Cerrar, siempre
+        let repartida = |diario, pide: bool, cierra| {
+            let ruta = pide.then_some(ruta.as_path());
+            toca(diario, ruta, huella, false, cierra, true)
         };
         assert_eq!(arranca(None, false, false, false), Ok(Toca::Nada));
         assert_eq!(arranca(None, true, false, false), Ok(Toca::Estrenar));
@@ -108,6 +119,12 @@ mod pruebas {
         assert!(estrena(&ruta, huella, 49.99).is_err() && !ruta.exists());
         assert_eq!(estrena(&ruta, huella, 6_400.0), Ok(6_350.0));
         assert_eq!(arranca(None, true, false, false), Ok(Toca::Esto(6_350.0)));
+        assert!(repartida(None, true, false).is_err());
+        assert!(repartida(Some(6_000.0), false, false).is_err());
+        assert_eq!(repartida(None, false, false), Ok(Toca::Nada));
+        assert_eq!(repartida(None, true, true), Ok(Toca::Nada));
+        let cerrando = repartida(Some(6_000.0), true, true);
+        assert_eq!(cerrando, Ok(Toca::Esto(6_000.0)));
         for pide in [true, false] {
             let sigue = arranca(Some(6_000.0), pide, true, false);
             assert_eq!(sigue, Ok(Toca::Esto(6_000.0)));
