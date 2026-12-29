@@ -29,7 +29,7 @@
 use chrono::{DateTime, Datelike, Utc};
 use quantum_engine::{
     cartera_viva::{
-        repaso::{en_uno, Camino, Cierre, Corrida, Manera, Visto, SUELTA},
+        repaso::{en_uno, Camino, Cierre, Corrida, Manera, Visto, JUNTOS, SUELTA},
         Cierra,
     },
     model_manifest::{sha256_hex, write_atomic},
@@ -182,6 +182,7 @@ fn da_por_vigente(c: &Carpeta, dia: &str) -> Resultado<()> {
             "TG_CARTERA_BOLSA_PIERDE": quita.to_string(),
             "TG_CARTERA_BOLSA_EN_UNO": format!("{:.4}", en_uno(*quita)),
             "TG_CARTERA_BOLSA_SUELTA": SUELTA.to_string(),
+            "TG_CARTERA_BOLSA_JUNTOS": JUNTOS.to_string(),
             "solo_con_la_regla": *aversion > 0.0})
     };
     let decidido = lo_decidido(c, dia)?;
@@ -432,6 +433,7 @@ struct Marcha {
     /// Lo más que ponía en un contrato y lo que se podía llevar su peor salto, si cada uno llevaba lo suyo.
     cada_uno: Option<[f64; 2]>,
     suelta: Option<f64>,
+    juntos: Option<usize>,
     /// Las reglas que dijo para la bolsa cerrada, y desde cuándo mandó cada una, si las llevaba según el dinero.
     cierra: Vec<(u64, Cierra)>,
     huella: Option<String>,
@@ -455,6 +457,7 @@ impl Marcha {
                     m.cada_uno = numero(en_uno).zip(pierde).map(<[f64; 2]>::from);
                 }
                 ["BOLSA", "SUELTA", x, ..] => m.suelta = numero(x),
+                ["BOLSA", "JUNTOS", x, ..] => m.juntos = x.trim_end_matches(':').parse().ok(),
                 ["BOLSA", "CERRADA", ms, "CON", _, "DOLARES", regla] => {
                     match ms.parse().ok().zip(Cierra::lee(regla)) {
                         Some(x) => m.cierra.push(x),
@@ -542,6 +545,7 @@ fn lo_que_hizo(carpeta: &Path, cierre: &Cierre) -> Resultado<Vec<DeVerdad>> {
                             veces: m.veces.ok_or("el programa no dijo cuánto ponía")?,
                             cada_uno: m.cada_uno,
                             suelta: m.suelta,
+                            juntos: m.juntos,
                             cierra: m.cierra.clone(),
                             pone: m.pone.clone(),
                             desde,
@@ -932,6 +936,7 @@ fn simula(archivos: [&str; 3], cuenta: f64, veces: f64, como: Option<&str>) -> R
         veces,
         cada_uno: pierde.map(|x| [en_uno(x), x]),
         suelta: como.map(|_| SUELTA),
+        juntos: como.map(|_| JUNTOS),
         cierra: match regla {
             Some(ruta) => {
                 let regla = Cierra::lee(&fs::read_to_string(ruta)?).ok_or("la regla no vale")?;
@@ -1286,7 +1291,7 @@ mod pruebas {
         salida(
             "salida_2.txt",
             format!(
-                "BOLSA APRENDIDO hasta=1 sha256=abc\nBOLSA EN UNO 0.56 PIERDE 0.09: cada contrato, lo suyo\nBOLSA SUELTA 0.05: si todo se mueve\nBOLSA PONE abierta=1 cerrada=0.5 caduca={3}\n{}BOLSA SALE YA BBB: de 2 a 1\nBOLSA TAMANO 7 veces 2000.00: 0 monedas\nBOLSA CERRADA {} CON 2000 DOLARES {{\"desde\":0.0,\"veces\":null,\"margen\":0.2}}\nBOLSA CERRADA {} CON 6000 DOLARES {{\"desde\":5000,\"aversion\":12,\"garantia\":0.9}}\nBOLSA CERRADA {2} CON 6000 DOLARES {{\"veces\":0}}\nBOLSA PONE abierta=1 cerrada=0 caduca=no\n{4}",
+                "BOLSA APRENDIDO hasta=1 sha256=abc\nBOLSA EN UNO 0.56 PIERDE 0.09: cada contrato, lo suyo\nBOLSA SUELTA 0.05: si todo se mueve\nBOLSA JUNTOS 48: con posición en tantos\nBOLSA PONE abierta=1 cerrada=0.5 caduca={3}\n{}BOLSA SALE YA BBB: de 2 a 1\nBOLSA TAMANO 7 veces 2000.00: 0 monedas\nBOLSA CERRADA {} CON 2000 DOLARES {{\"desde\":0.0,\"veces\":null,\"margen\":0.2}}\nBOLSA CERRADA {} CON 6000 DOLARES {{\"desde\":5000,\"aversion\":12,\"garantia\":0.9}}\nBOLSA CERRADA {2} CON 6000 DOLARES {{\"veces\":0}}\nBOLSA PONE abierta=1 cerrada=0 caduca=no\n{4}",
                 // Pone la mitad, y el archivo ha caducado: la mitad de la mitad
                 dice(300, 8000.0),
                 minuto(300),
@@ -1321,6 +1326,7 @@ mod pruebas {
             (None, Some([0.56, 0.09]))
         );
         assert_eq!((c.suelta, otro.corrida.suelta), (None, Some(0.05)));
+        assert_eq!((c.juntos, otro.corrida.juntos), (None, Some(48)));
         // Cada regla con la hora en que empezó a mandar. La que no se entiende no cuenta
         let regla = |x: &str| Cierra::lee(x).unwrap();
         let (una, luego) = (

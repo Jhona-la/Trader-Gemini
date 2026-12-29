@@ -61,6 +61,7 @@ Un nombre que empiece por TG_CARTERA_ y no esté aquí, o un interruptor que no 
 | TG_CARTERA_RELEVO | Con HASTA mayor que 1 omite RECOGE y entrega tras comprobar órdenes, paradas y temporizadores. Tras 120 s de lecturas seguidas cierra solo lo descubierto de bolsa. El entrante acepta reducciones, impide reabrir esos contratos de bolsa durante la sesión y cierra lo excluido por TG_CARTERA_BOLSA_QUITA. Una posición nueva, mayor o invertida, ALTO o HASTA=1 fuerzan el cierre de todo | Cierre habitual al vencer | `0`, `1` o vacío | Otro valor impide arrancar |
 | TG_CARTERA_RECOGE | Minutos antes de HASTA en que ya no entra nada | 0: a la hora se cruza todo | 0 a 60 | Más de 60: no arranca |
 | TG_CARTERA_BOLSA_CONTRATOS | En cuántos contratos de bolsa hay órdenes a la vez | Según el ritmo: 35 cerrada, 20/25/28/33 abierta | 10 a 40 | Fuera de rango: no arranca |
+| TG_CARTERA_BOLSA_JUNTOS | En cuántos contratos de bolsa hay posición a la vez, contando los que están entrando. Binance se guarda dejar en sólo cerrar a la cuenta con posición u orden en 50 o más. No cuenta las monedas | Sin límite | 10 a 49 | Fuera de rango: no arranca |
 | TG_CARTERA_BOLSA_DELANTE | Con la bolsa abierta, orden un escalón por delante del mejor precio | Off | `1` | Sin bolsa abierta no hace nada |
 
 ## Archivos y salidas

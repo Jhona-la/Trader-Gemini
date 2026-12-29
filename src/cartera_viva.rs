@@ -177,6 +177,8 @@ pub struct Configuracion<'a> {
     /// En cuántos contratos de bolsa se tienen órdenes a la vez, de 10 a 40. Si no se dice, los que deja Binance según cada
     /// cuánto se decide.
     pub contratos_bolsa: Option<usize>,
+    /// En cuántos contratos de bolsa se tiene posición a la vez, de 10 a 49. Si no se dice, en los que haga falta.
+    pub juntos_bolsa: Option<usize>,
     /// Los contratos de bolsa que no se operan en esta corrida, separados por comas.
     pub quita_bolsa: Option<&'a str>,
     /// Los contratos de bolsa en los que no se abre con la bolsa abierta, porque ahí no pagan, separados por comas.
@@ -224,6 +226,7 @@ impl Default for Configuracion<'_> {
             dolares_semana: None,
             delante_bolsa: false,
             contratos_bolsa: None,
+            juntos_bolsa: None,
             quita_bolsa: None,
             quita_semana: None,
             repartidor: None,
@@ -299,6 +302,9 @@ impl Configuracion<'_> {
         if (self.contratos_bolsa).is_some_and(|n| !(10..=40).contains(&n)) {
             return Err("se tienen órdenes en 10 a 40 contratos de bolsa a la vez".into());
         }
+        if (self.juntos_bolsa).is_some_and(|n| !(10..=49).contains(&n)) {
+            return Err("se tiene posición en 10 a 49 contratos de bolsa a la vez".into());
+        }
         if self.recoge > 60 {
             return Err("se empieza a recoger una hora antes como mucho".into());
         }
@@ -373,6 +379,7 @@ fn ajustes(config: &Configuracion<'_>) -> Resultado<cerrada::Ajustes> {
         dolares: config.dolares_semana,
         delante: config.delante_bolsa,
         contratos: config.contratos_bolsa,
+        juntos: config.juntos_bolsa,
         quita: config.quita_bolsa.map_or(Ok(BTreeSet::new()), lista)?,
         quita_semana: match config.repartidor {
             Some(r) => r.quita.clone(),
@@ -4755,6 +4762,9 @@ pub async fn ejecutar(
         println!(
             "BOLSA SUELTA {x}: si todo se mueve a la vez, lo que sobra a un lado sale cruzando"
         );
+    }
+    if let Some(n) = ajustes.juntos {
+        println!("BOLSA JUNTOS {n}: con posición en tantos contratos, no entra en otro");
     }
     if !ajustes.quita.is_empty() {
         println!("BOLSA SIN {:?}", ajustes.quita);

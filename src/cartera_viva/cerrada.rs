@@ -215,6 +215,9 @@ pub(super) struct Ajustes {
     pub(super) delante: bool,
     /// En cuántos contratos se tienen órdenes a la vez, si no es en los de siempre.
     pub(super) contratos: Option<usize>,
+    /// En cuántos contratos se tiene posición a la vez, contando los que están entrando. Binance se guarda dejar en sólo cerrar
+    /// a quien tenga algo en cincuenta o más.
+    pub(super) juntos: Option<usize>,
     /// Los que esta vez no se operan: el día que una acción se parte, su contrato puede valer la mitad durante una hora.
     pub(super) quita: BTreeSet<String>,
     /// Los que con la bolsa abierta no pagan, según lo que dejaron las noches anteriores. PREREGISTRO_LOS_QUE_NO_PAGAN.md.
@@ -311,6 +314,7 @@ impl Default for Ajustes {
             repartidor: None,
             delante: false,
             contratos: None,
+            juntos: None,
             quita: BTreeSet::new(),
             quita_semana: BTreeSet::new(),
             resultados: None,
@@ -939,6 +943,8 @@ impl Vivo {
                 0.0
             };
         }
+        // Los que ya se llevan tienen su sitio, aunque se estén cerrando
+        let mut con_algo = cuenta.posiciones.values().filter(|q| **q != 0.0).count();
         for i in orden {
             let (s, precio, p) = (&self.nombres[i], precios[i], &mut pesos[i]);
             let Some(r) = reglas.get(s).filter(|_| precio > 0.0 && p.is_finite()) else {
@@ -984,10 +990,13 @@ impl Vivo {
                 gana.remove(s);
             }
             if hace_falta(i, *p) {
-                if con_orden.len() >= self.contratos() && !con_orden.contains(s.as_str()) {
+                let nuevo = cuenta.posiciones.get(s).is_none_or(|q| *q == 0.0);
+                let lleno = nuevo && (self.ajustes.juntos).is_some_and(|n| con_algo >= n);
+                if lleno || con_orden.len() >= self.contratos() && !con_orden.contains(s.as_str()) {
                     *p = p.signum() * hay / total;
                     continue;
                 }
+                con_algo += usize::from(nuevo);
                 con_orden.insert(s);
             }
             libre -= (ocupa / cuenta.palanca(s, ocupa) - usado).max(0.0);
@@ -1826,6 +1835,37 @@ pub(super) mod pruebas {
     }
 
     #[test]
+    fn no_se_llega_a_los_contratos_con_los_que_binance_deja_solo_cerrar() {
+        let (mut v, mirada, reglas) = escenario(0.35);
+        let mut c = con_palanca(20, 1000.0);
+        let pesos = |v: &Vivo, c: &Cuenta| -> Vec<f64> {
+            let q = v.pesos(&mirada, v.mirado, c, &reglas, &mut Memoria::default());
+            let q = q.unwrap();
+            v.nombres.iter().map(|s| q.pesos[s].0 * 700.0).collect()
+        };
+        let piden = |p: &[f64]| (0..TODOS).filter(|i| p[*i] != 0.0).collect::<Vec<_>>();
+        let todos = pesos(&v, &c);
+        v.ajustes.juntos = Some(4);
+        let cuatro = pesos(&v, &c);
+        assert_eq!(piden(&cuatro), [16, 17, 18, 19]);
+        // Ya los tiene: al contrario que con las órdenes, no hace sitio, y lo que se lleva se puede completar
+        for i in piden(&cuatro) {
+            c.posiciones
+                .insert(v.nombres[i].clone(), 0.5 * cuatro[i] / 100.0);
+        }
+        assert_eq!(pesos(&v, &c), cuatro);
+        // Uno que sale ocupa sitio hasta que no queda nada. Una posición a cero no ocupa
+        let sale = &v.nombres[0];
+        let q = c.posiciones.remove(&v.nombres[19]).unwrap();
+        (c.posiciones).insert(sale.clone(), -todos[0].signum() * 0.35);
+        let ahora = pesos(&v, &c);
+        assert!(ahora[0] * todos[0] >= 0.0 && ahora[19] == 0.0);
+        c.posiciones.insert(sale.clone(), 0.0);
+        assert_eq!(pesos(&v, &c)[19].signum(), q.signum());
+        assert_eq!(piden(&pesos(&v, &c)).len(), 4);
+    }
+
+    #[test]
     fn el_mantenimiento_se_calcula_con_deduccion_y_no_recorta_la_posicion() {
         let (v, mirada, reglas) = escenario(0.35);
         let mut c = con_palanca(20, 1000.0);
@@ -1965,6 +2005,7 @@ pub(super) mod pruebas {
         repartidor: None,
         delante: false,
         contratos: None,
+        juntos: None,
         quita: BTreeSet::new(),
         quita_semana: BTreeSet::new(),
         resultados: None,

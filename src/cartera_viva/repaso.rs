@@ -31,6 +31,9 @@ const COLA: f64 = 0.226;
 const PALANCA: (u8, f64) = (10, 0.05);
 /// La parte de la cuenta que se puede llevar en una hora que todo se mueva a la vez: antes de eso, lo que sobra se suelta.
 pub const SUELTA: f64 = 0.05;
+/// En cuántos contratos como mucho se tiene posición a la vez. Binance se guarda dejar en sólo cerrar a quien tenga posición u orden
+/// en cincuenta o más.
+pub const JUNTOS: usize = 48;
 /// Las velas de una hora que trae cada contrato, hasta que cierra la bolsa.
 const DE_ANTES: usize = 337;
 const PASOS_POR_HORA: usize = (HORA_MS / CADA_MS) as usize;
@@ -109,6 +112,7 @@ pub struct Corrida {
     pub veces: f64,
     pub cada_uno: Option<[f64; 2]>,
     pub suelta: Option<f64>,
+    pub juntos: Option<usize>,
     pub cierra: Vec<(u64, Cierra)>,
     /// La parte de la cuenta que ponía, y desde cuándo. Con cero no abría nada.
     pub pone: Vec<(u64, f64)>,
@@ -712,6 +716,7 @@ impl<'a> Visto<'a> {
                 en_uno: Some(en_uno(quita)),
                 pierde: quita,
                 suelta: Some(SUELTA),
+                juntos: Some(JUNTOS),
                 ..Default::default()
             };
             let vivos = self.vivos(&self.fotos, &ajustes);
@@ -735,6 +740,7 @@ impl<'a> Visto<'a> {
             en_uno: corrida.cada_uno.map(|[en_uno, _]| en_uno),
             pierde: corrida.cada_uno.map_or(QUITA, |[_, pierde]| pierde),
             suelta: corrida.suelta,
+            juntos: corrida.juntos,
             ..Default::default()
         };
         let vivos = self.vivos(&fotos, &ajustes);
@@ -1090,6 +1096,7 @@ mod pruebas {
             veces: 7.0,
             cada_uno: Some([0.56, 0.09]),
             suelta,
+            juntos: None,
             cierra: Vec::new(),
             pone: Vec::new(),
             desde: CIERRA,
@@ -1442,6 +1449,7 @@ mod pruebas {
             veces: 1.0,
             cada_uno: None,
             suelta: None,
+            juntos: None,
             cierra: Vec::new(),
             pone: Vec::new(),
             desde: CIERRA,
@@ -1485,6 +1493,16 @@ mod pruebas {
         assert!(
             vuelve.trozos[..12] == partes.trozos[..12] && vuelve.trozos[12] != partes.trozos[12]
         );
+        // Con sitio para tres se llena menos, y con sitio para todos es lo mismo
+        let en = |n| {
+            let corrida = Corrida {
+                juntos: Some(n),
+                ..corrida(todos.clone())
+            };
+            visto.como_el_programa(&corrida).unwrap()
+        };
+        assert!(en(3).llenas < dio.llenas && en(3).llenas >= 3);
+        assert_eq!(en(todos.len()), dio);
         // La que llega cuando ya abrió no cambia nada
         assert_eq!(con(vec![(CIERRA + 49 * HORA_MS, regla)]), dio);
         let despues = (CIERRA + 49 * HORA_MS, Cierra::default());
