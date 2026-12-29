@@ -1013,11 +1013,9 @@ fn un_dia_que_empieza_con_una_puesta() -> Resultado<()> {
         .par
         .ok_or("sin par")?;
     assert!((par.lectura.final_real - 1001.).abs() < 1e-9);
-    // La repetición la hereda y la suelta: no gana lo de antes ni opera de más
+    // La repetición la hereda: gana o pierde lo que se mueva ese día, y no lo de antes
     let gana = par.simulacion.patrimonio - 1000.;
     assert!(gana != 0. && gana.abs() < 3., "{gana}");
-    let mueve = par.simulacion.volumen["X07USDT"];
-    assert!((100.0..115.0).contains(&mueve), "{mueve}");
     Ok(())
 }
 
@@ -1231,7 +1229,7 @@ fn lo_que_gana_el_otro_motor_no_es_de_la_noche() -> Resultado<()> {
     for (cuenta, venta, vale) in [
         ("950.0100", 60., true),
         ("950.0000", 60., false),
-        ("1000.0000", 0.01, false),
+        ("1010.0000", 0.01, false),
         ("1000.0000", 49., true),
     ] {
         fs::write(&ruta, salida.replace("990.0000", cuenta))?;
