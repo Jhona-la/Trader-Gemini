@@ -4248,10 +4248,32 @@ impl Comun {
             return self.cupo.reservar(s, cierre);
         };
         (p.metodo == Metodo::Put || !self.reservas.contains_key(s)).then_some(())?;
+        #[cfg(test)]
+        if self.medir_simulacion && self.libre_para(s, t).is_none() {
+            let sin_cobertura = self.oscuras.is_some()
+                && (!self.retirando.is_empty()
+                    || self
+                        .coberturas
+                        .values()
+                        .any(|v| v.keys().any(|id| self.caducadas.contains(id)))
+                    || self.libre_oscuras(s, t).is_none());
+            self.vetos_simulados[if sin_cobertura { 2 } else { 5 }] += 1;
+        }
         let libre = self.libre_para(s, t)?;
         let inicial = (r.mesa.posicion(i).abs(), 0.0);
         let (base, anterior) = self.reservas.get(s).copied().unwrap_or(inicial);
         let cabe = en_lotes(f, q.min(libre.max(0.0) / m));
+        #[cfg(test)]
+        if self.medir_simulacion
+            && cabe < q
+            && !(cabe >= f.min_qty
+                && cabe * m <= libre
+                && cabe * precio >= f.min_notional
+                && (p.precio.is_some() || cabe * compra >= f.min_notional * 1.02))
+        {
+            let oscuras = self.libre_oscuras(s, t).is_some_and(|x| x == libre);
+            self.vetos_simulados[if oscuras { 2 } else { 1 }] += 1;
+        }
         (cabe >= f.min_qty && cabe * m <= libre && cabe * precio >= f.min_notional).then_some(())?;
         // El recorte también tiene que pasar el margen del libro, además del mínimo a la marca.
         (p.precio.is_some() || cabe * compra >= f.min_notional * 1.02).then_some(())?;
@@ -4847,6 +4869,17 @@ impl Motor {
                     || self.registro.diario.sin_abrir.contains(s)
                     || self.protege && seguros.get(s).is_some_and(|a| a.bloqueada(ahora))
                 {
+                    #[cfg(test)]
+                    if comun.medir_simulacion {
+                        let causa = if !comun.permitida(s) {
+                            0
+                        } else if !comun.plaza_vigente(s, ahora) {
+                            5
+                        } else {
+                            3
+                        };
+                        comun.vetos_simulados[causa] += 1;
+                    }
                     r.mesa.no_abre(i);
                 }
             }
@@ -4995,6 +5028,10 @@ impl Motor {
             let lleno = salida.len() == cupo
                 || frenada
                 || !p.no_abre() && comun.oscuras.is_some() && !self.registro.con_reloj(&p.simbolo);
+            #[cfg(test)]
+            if comun.medir_simulacion && lleno && salida.len() < cupo && !frenada && !p.no_abre() {
+                comun.vetos_simulados[4] += 1;
+            }
             let mut admite = |p: &mut Pedido, r: Option<&mut Ronda>| {
                 comun.admite(p, ahora, r, i, compra).is_some()
             };
