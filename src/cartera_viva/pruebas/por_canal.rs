@@ -1,6 +1,68 @@
 use super::*;
 use tokio::time::advance;
 
+#[tokio::test(start_paused = true)]
+async fn red_muda_y_giro_hace_dos_segundos() {
+    let b = plaza();
+    b.origen_utc.store(T, std::sync::atomic::Ordering::Relaxed);
+    let canal = b.canal().unwrap();
+    responder(&b, CUENTA, red("0.25", "1000"));
+    b.cuenta(false).await.unwrap();
+    let viejo = Pedido::cierre(S, 0.25, 20, Some(reglas_prueba())).unwrap();
+    assert!(oido::abre(&canal.privada).admite_salida(&viejo));
+    responder(&b, CUENTA, Err(format!("{CUENTA} devolvió HTTP 408")));
+    let error = b.cuenta(true).await.err().unwrap();
+    assert!(falta_transporte(&error));
+    assert!(falta_transporte(&format!("sin respuesta de {BREVE}")));
+    assert!(!falta_transporte("cuenta y positionRisk discrepan"));
+    b.actualizar(
+        &json!({"e":"ACCOUNT_UPDATE","T":T+1,"E":T+2,"a":{"B":[],"P":[
+        {"s":S,"ps":"LONG","pa":"0","ep":"0","up":"0"},
+        {"s":S,"ps":"SHORT","pa":"-0.3","ep":"100","up":"0"}]}}),
+    )
+    .unwrap();
+    advance(Duration::from_secs(2)).await;
+    let mut m = motor();
+    let mut pedidos = Vec::new();
+    m.liquidar_por_canal(canal, T + 2000, &contratos(), &mut pedidos)
+        .unwrap();
+    assert!(pedidos.is_empty());
+    m.registro.diario.liquidando = true;
+    m.liquidar_por_canal(canal, T + 2000, &contratos(), &mut pedidos)
+        .unwrap();
+    let p = pedidos.iter().find(|p| p.simbolo == S).unwrap();
+    assert_eq!(p.esperado, Some((Lado::Compra, 0.3)));
+    assert!(p.consulta.contains("positionSide=SHORT"));
+    assert!(pedidos.iter().all(Pedido::no_abre));
+    let alta = primero(&mut motor());
+    let privada = oido::abre(&canal.privada);
+    assert!(privada.admite_salida(p));
+    let parcial = Pedido::cierre(S, -0.1, 21, Some(reglas_prueba())).unwrap();
+    assert!(privada.admite_salida(&parcial));
+    let exceso = Pedido::cierre(S, -0.4, 22, Some(reglas_prueba())).unwrap();
+    assert!(!privada.admite_salida(&exceso));
+    assert!(!privada.admite_salida(&viejo));
+    assert!(!privada.admite_salida(&alta));
+    drop(privada);
+    advance(Duration::from_secs(1)).await;
+    assert!(!oido::abre(&canal.privada).admite_salida(p));
+    oido::abre(&canal.privada).latido();
+    assert!(oido::abre(&canal.privada).para_salir().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn la_voz_no_alarga_los_dos_minutos() {
+    let b = plaza();
+    responder(&b, CUENTA, red("0.25", "1000"));
+    b.cuenta(false).await.unwrap();
+    for segundo in 1..=120 {
+        advance(Duration::from_secs(1)).await;
+        let mut privada = oido::abre(&b.canal().unwrap().privada);
+        privada.latido();
+        assert_eq!(privada.para_salir().is_some(), segundo < 120);
+    }
+}
+
 // Binance USD-M, User Data Streams. Las cantidades y los identificadores son los de la mesa de prueba.
 fn orden(t: u64, estado: &str, total: &str) -> Value {
     json!({"e":"ORDER_TRADE_UPDATE","E":t+1,"T":t,"o":{

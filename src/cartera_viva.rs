@@ -1479,6 +1479,12 @@ fn cambia_la_evidencia_aunque_se_repita_el_sello() {
     assert!(previa != EvidenciaDiaria::nueva(&c, &comun, 80.));
 }
 
+fn falta_transporte(error: &str) -> bool {
+    [CUENTA, BREVE].iter().any(|ruta| {
+        error == format!("sin respuesta de {ruta}") || error == format!("{ruta} devolvió HTTP 408")
+    })
+}
+
 async fn cuenta_con_marcas(
     b: &impl Bolsa,
     estado: &Mutex<Comun>,
@@ -5242,6 +5248,23 @@ impl Motor {
         salida
     }
 
+    // Nunca pasar esta foto a decidir, cuidar, a_cero ni al relevo.
+    fn liquidar_por_canal(
+        &mut self,
+        canal: &oido::Canal,
+        ahora: u64,
+        reglas: &Mapa<Reglas>,
+        pedidos: &mut Vec<Pedido>,
+    ) -> Resultado<()> {
+        if self.registro.diario.liquidando && !canal.solo_senal {
+            let foto = oido::abre(&canal.privada).para_salir().cloned();
+            if let Some(c) = foto {
+                self.liquidar(ahora, &c, reglas, pedidos)?;
+            }
+        }
+        Ok(())
+    }
+
     fn liquidar(
         &mut self,
         ahora: u64,
@@ -6870,6 +6893,11 @@ async fn vigilar<B: Bolsa>(
         if let Some(Ok(nuevas)) = llegan {
             recibe_tramos(nuevas, &mut tramos, &mut pedir_tramos);
         }
+        let muda = cuenta.as_ref().is_err_and(|e| falta_transporte(e));
+        if let Some(canal) = privado.filter(|_| cuenta.is_err() && !muda) {
+            // Un 408 posterior no debe rehabilitar una base que pudo discrepar.
+            oido::abre(&canal.privada).invalidar_salida();
+        }
         sin_cuenta = cuenta.is_err();
         let cuenta = match cuenta {
             Ok(c) if motor.cero_dudoso(&c) => {
@@ -7097,6 +7125,9 @@ async fn vigilar<B: Bolsa>(
                 }
             }
         }
+        if let Some(canal) = privado.filter(|_| muda && decidida) {
+            motor.liquidar_por_canal(canal, ahora, &reglas, &mut pedidos)?;
+        }
         motor.renovar(&b, ahora, fin);
         #[cfg(any(test, feature = "repaso-noche"))]
         b.mide(despierta, extra, objetivo.as_ref(), &pedidos);
@@ -7105,7 +7136,9 @@ async fn vigilar<B: Bolsa>(
         }
         camino.lectura = (pedido_libros, inicio);
         camino.libros = libros;
-        camino.mandar(&mut motor, pedidos, ahora).await;
+        camino
+            .mandar_lote(&mut motor, pedidos, ahora, sin_cuenta)
+            .await;
         let d = &motor.registro.diario;
         if let (true, Some(Vuelta::Usada), Some(x)) = (vuelve, d.vuelta, d.inicio) {
             println!("BOLSA VUELVE {ahora} patrimonio={x:.4}");
@@ -7167,6 +7200,16 @@ impl<B: Bolsa> Camino<'_, B> {
     }
 
     async fn mandar(&mut self, motor: &mut Motor, pedidos: Vec<Pedido>, ahora: u64) {
+        self.mandar_lote(motor, pedidos, ahora, false).await;
+    }
+
+    async fn mandar_lote(
+        &mut self,
+        motor: &mut Motor,
+        pedidos: Vec<Pedido>,
+        ahora: u64,
+        sin_cuenta: bool,
+    ) {
         let decision = Instant::now();
         let (cierres, altas): (Vec<_>, Vec<_>) = pedidos.into_iter().partition(Pedido::no_abre);
         {
@@ -7222,22 +7265,29 @@ impl<B: Bolsa> Camino<'_, B> {
                         COTIZACION_VIEJA_MS.checked_sub(inicio.saturating_sub(c.hora_ms))?;
                     Some(pedido + Duration::from_millis(resto))
                 });
-                let respuesta = if !respaldo || !vigente || !p.puede_salir(ahora, t, libro) {
-                    Ok(Respuesta::SinTurno)
-                } else if p.no_abre() && p.precio.is_none() {
-                    if let Some(u) = marca_freno.filter(|_| p.esperado.is_some()) {
-                        eprintln!(
-                            "FRENO marca={u} cierre={} demora_ms={}",
-                            p.simbolo,
-                            t.saturating_sub(u)
-                        );
-                    }
-                    bolsa.orden(&p).await
-                } else if let Some(fin) = vence.filter(|fin| Instant::now() <= *fin) {
-                    VENCE_LIBRO.scope(fin, bolsa.orden(&p)).await
-                } else {
-                    Ok(Respuesta::SinTurno)
-                };
+                // La voz o el lado pudieron cambiar desde la decisión. GET y DELETE siguen.
+                let seguro = !sin_cuenta
+                    || matches!(p.metodo, Metodo::Get | Metodo::Delete)
+                    || bolsa
+                        .canal()
+                        .is_some_and(|c| !c.solo_senal && oido::abre(&c.privada).admite_salida(&p));
+                let respuesta =
+                    if !seguro || !respaldo || !vigente || !p.puede_salir(ahora, t, libro) {
+                        Ok(Respuesta::SinTurno)
+                    } else if p.no_abre() && p.precio.is_none() {
+                        if let Some(u) = marca_freno.filter(|_| p.esperado.is_some()) {
+                            eprintln!(
+                                "FRENO marca={u} cierre={} demora_ms={}",
+                                p.simbolo,
+                                t.saturating_sub(u)
+                            );
+                        }
+                        bolsa.orden(&p).await
+                    } else if let Some(fin) = vence.filter(|fin| Instant::now() <= *fin) {
+                        VENCE_LIBRO.scope(fin, bolsa.orden(&p)).await
+                    } else {
+                        Ok(Respuesta::SinTurno)
+                    };
                 (p, respuesta, RED.with(|r| *r.borrow()))
             }));
         };
