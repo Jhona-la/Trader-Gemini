@@ -645,7 +645,7 @@ pub(super) fn con_escalon(
                 if l.starts_with("CAMBIO HECHO ") {
                     let t = l
                         .split_whitespace()
-                        .find_map(|x| x.strip_prefix("desde="))
+                        .find_map(|x| x.strip_prefix("entra="))
                         .and_then(|s| s.parse::<u64>().ok());
                     if t.is_some_and(|t| t >= fin) {
                         continue;

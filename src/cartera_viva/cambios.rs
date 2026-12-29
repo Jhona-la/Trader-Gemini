@@ -47,6 +47,7 @@ struct Orden {
     entorno: Mapa<String>,
 }
 
+#[cfg_attr(feature = "repaso-noche", derive(Clone))]
 pub(super) struct Lote {
     pub(super) hecho: Arc<Hecho>,
     desde: u64,
@@ -120,6 +121,10 @@ impl Cambios {
                 .pendiente
                 .take()
                 .ok_or_else(|| error("falta lote".into()))?;
+            // Si el archivo llegó después de su hora, entró entonces y no antes
+            let entra: u64 = (anuncio.split_whitespace())
+                .find_map(|x| x.strip_prefix("entra=")?.parse().ok())
+                .ok_or_else(|| error("no consta cuándo entró".into()))?;
             let (n, desde, hasta) = (p.hecho.numero, p.desde, p.hasta);
             let huellas: Mapa<_> = p
                 .hecho
@@ -128,15 +133,20 @@ impl Cambios {
                 .filter(|(k, _)| k.ends_with("_SHA256"))
                 .map(|(k, v)| (k.clone(), v))
                 .collect();
-            if desde <= anterior
+            if entra <= anterior
+                || entra < desde
                 || *anuncio
-                    != format!("CAMBIO HECHO numero={n} desde={desde} hasta={hasta:?} {huellas:?}")
+                    != format!("CAMBIO HECHO numero={n} desde={desde} entra={entra} hasta={hasta:?} {huellas:?}")
                 || p.ajustes.semana.as_ref().is_some_and(|m| m.hasta > desde)
                 || p.ajustes.sabe.as_ref().is_some_and(|m| m.hasta > desde)
             {
                 return Err(error("hora, versión o huella incompatible".into()));
             }
-            anterior = desde;
+            anterior = entra;
+            let p = Arc::new(Lote {
+                desde: entra,
+                ..Lote::clone(&p)
+            });
             cola.anterior = hasta;
             cola.vigente = Some(p.clone());
             lotes.push_back(p);
@@ -275,7 +285,7 @@ impl Cambios {
                         .map(|(k, v)| (k.clone(), v))
                         .collect();
                     let (n, desde, hasta) = (p.hecho.numero, p.desde, p.hasta);
-                    println!("CAMBIO HECHO numero={n} desde={desde} hasta={hasta:?} {huellas:?}");
+                    println!("CAMBIO HECHO numero={n} desde={desde} entra={t} hasta={hasta:?} {huellas:?}");
                     c.vigente = Some(p);
                     #[cfg(feature = "repaso-noche")]
                     {

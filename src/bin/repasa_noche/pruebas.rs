@@ -304,7 +304,7 @@ fn escenario(raiz: &Path, caso: Caso) -> Resultado<NaiveDate> {
         }
         if caso == Caso::Cambio && i == 100 {
             texto.push_str(&format!(
-                "CAMBIO HECHO numero=1 desde={t} hasta=None {{}}\n"
+                "CAMBIO HECHO numero=1 desde={t} entra={t} hasta=None {{}}\n"
             ));
         }
         if i == 1 {

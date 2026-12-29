@@ -9514,29 +9514,39 @@ mod pruebas {
         };
         let versiones = [
             (
-                "CAMBIO HECHO numero=1 desde=1000 hasta=None {}".into(),
+                "CAMBIO HECHO numero=1 desde=1000 entra=1400 hasta=None {}".into(),
                 serde_json::json!({"numero":1,"desde":1000,"entorno":{"TG_CARTERA_BOLSA_EN_UNO":"0.5"}}),
             ),
             (
-                "CAMBIO HECHO numero=2 desde=2000 hasta=Some(9000000) {}".into(),
+                "CAMBIO HECHO numero=2 desde=2000 entra=2000 hasta=Some(9000000) {}".into(),
                 serde_json::json!({"numero":2,"desde":2000,"entorno":{"TG_CARTERA_HASTA":"9000000"}}),
             ),
         ];
         let cambios = Cambios::grabados(&c, &Mapa::new(), &versiones)
             .unwrap()
             .unwrap();
-        assert!(cambios.tomar(999, 0).is_none());
-        assert_eq!(cambios.tomar(1000, 0).unwrap().ajustes.en_uno, Some(0.5));
+        // El primero se dejó tarde: vale desde que entró, no desde la hora que pedía
+        assert!(cambios.tomar(1399, 0).is_none());
+        assert_eq!(cambios.tomar(1400, 0).unwrap().ajustes.en_uno, Some(0.5));
         assert!(cambios.tomar(1999, 1).is_none());
         let segundo = cambios.tomar(2000, 1).unwrap();
         assert_eq!(segundo.hasta, Some(9000000));
         assert_eq!(segundo.ajustes.en_uno, Some(0.5));
         assert!(cambios.completo());
-        // Uno que empieza antes que el anterior no pudo hacerse así
-        let mut mal = versiones.clone();
-        mal[1].0 = mal[1].0.replace("desde=2000", "desde=1000");
-        mal[1].1["desde"] = serde_json::json!(1000);
-        assert!(Cambios::grabados(&c, &Mapa::new(), &mal).is_err());
+        // Uno que entra antes que el anterior o antes de su hora no pudo hacerse así, y sin la hora en que entró no se sabe
+        for (a, b) in [
+            ("desde=2000 entra=2000", "desde=1000 entra=1400"),
+            ("entra=2000", "entra=1999"),
+            ("entra=2000 ", ""),
+        ] {
+            let mut mal = versiones.clone();
+            mal[1].0 = mal[1].0.replace(a, b);
+            assert_ne!(mal[1].0, versiones[1].0);
+            if a.starts_with("desde") {
+                mal[1].1["desde"] = serde_json::json!(1000);
+            }
+            assert!(Cambios::grabados(&c, &Mapa::new(), &mal).is_err(), "{b}");
+        }
     }
 
     #[test]
