@@ -562,7 +562,7 @@ impl Canal {
     }
 
     /// Lo último que se oyó, por viejo que sea: la plaza de mentira contesta con lo que tiene grabado.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "repaso-noche"))]
     pub(super) fn grabada(&self) -> Option<Mirada> {
         self.oido()?.mirada()
     }
