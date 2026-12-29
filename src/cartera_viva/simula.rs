@@ -456,16 +456,21 @@ impl Marca {
 
     fn una(&mut self, i: usize, [compra, venta, ultimo]: [f64; 3], indice: f64) -> f64 {
         self.ultimos[i] = ultimo;
-        let hueco = (compra + venta) / 2.0 - indice;
-        if indice <= 0.0 || !hueco.is_finite() {
+        if indice.is_nan() || indice <= 0.0 {
             return ultimo;
         }
-        // Treinta segundos iguales tienen catorce y medio de edad media; esto, los mismos
+        // Treinta segundos iguales tienen catorce y medio de edad media; esto, los mismos. Un libro sin un lado no cuenta
         let media = &mut self.separa[i];
-        *media = match media.is_finite() {
-            true => *media + (hueco - *media) / 15.5,
-            false => hueco,
-        };
+        if compra > 0.0 && venta > compra {
+            let hueco = (compra + venta) / 2.0 - indice;
+            *media = match media.is_finite() {
+                true => *media + (hueco - *media) / 15.5,
+                false => hueco,
+            };
+        }
+        if media.is_nan() {
+            return ultimo;
+        }
         let mut tres = [ultimo, indice, indice + *media];
         tres.sort_by(f64::total_cmp);
         tres[1]
@@ -1718,7 +1723,10 @@ impl Bolsa for Grabada {
             let foto = instante(&e.libro, e.segundo, self.propias * self.columnas);
             for (i, s) in self.monedas.iter().enumerate() {
                 if let Some(f) = foto {
-                    let p = f64::from(f[self.de[i] * self.columnas + 2]);
+                    let p = match e.marca {
+                        Some(_) => e.marcas[i],
+                        None => f64::from(f[self.de[i] * self.columnas + 2]),
+                    };
                     if p.is_finite() && p > 0. {
                         c.marcas.insert(s.clone(), (ahora, p));
                     }
@@ -3684,6 +3692,18 @@ mod pruebas_movimiento {
         }
         assert!((m.una(0, [89.0, 91.0, 90.0], 100.0) - 90.0).abs() < 0.01);
         assert_eq!(Marca::nueva(1).una(0, [89.0, 91.0, 90.0], 90.0), 90.0);
+        // Un segundo sin un lado del libro no cuenta: un trato suelto sigue sin mover la marca
+        for libro in [
+            [0.0, 101.0, 100.0],
+            [99.0, 0.0, 100.0],
+            [f64::NAN, 101.0, 100.0],
+        ] {
+            let mut m = Marca::nueva(1);
+            assert_eq!(m.una(0, libro, 100.0), 100.0);
+            assert_eq!(m.una(0, [99.0, 101.0, 100.0], 100.0), 100.0);
+            m.una(0, libro, 100.0);
+            assert_eq!(m.una(0, [99.0, 101.0, 90.0], 100.0), 100.0);
+        }
     }
 
     #[tokio::test(start_paused = true)]
