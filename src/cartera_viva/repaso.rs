@@ -186,10 +186,9 @@ impl Contrato {
         [cierre, dinero]
     }
 
-    /// El salto de precio más pequeño que se vio.
+    /// Rejilla del catálogo, sin inferirla de operaciones futuras.
     fn escalon(&self) -> f64 {
-        let saltos = self.tratos.windows(2).map(|w| w[1][1].abs_diff(w[0][1]));
-        f64::from(saltos.filter(|x| *x > 0).min().unwrap_or(1)) / self.decimales
+        self.filtro.map_or(1.0 / self.decimales, |f| f.tick_size)
     }
 
     /// Lo que se sabía cada quince segundos, y lo que le habría pasado a una orden puesta entonces.
@@ -221,6 +220,7 @@ impl Contrato {
         };
         (1..).map(move |k| {
             let (ultimo, ve) = hasta(k * CADA_MS, Some(&mut sigue));
+            sigue.visible = sigue.pasa;
             let (_, hay) = hasta(k * CADA_MS + TARDA_MS, Some(&mut sigue));
             std::mem::replace(&mut sigue, Paso::nuevo(ultimo, ve, hay))
         })
@@ -237,8 +237,10 @@ struct Paso {
     libro: [f64; 2],
     rechaza: [bool; 2],
     /// Dólares negociados a ese precio o más allá, mientras espera: hasta la última operación que lo pasa de largo, y todos.
-    pasa: [f32; 2],
-    toca: [f32; 2],
+    pasa: [f64; 2],
+    toca: [f64; 2],
+    /// De lo de `pasa`, lo que ya se sabía al decidir otra vez. Lo del segundo que tarda la orden se llena, pero se sabe después.
+    visible: [f64; 2],
 }
 
 impl Paso {
@@ -248,6 +250,7 @@ impl Paso {
             ultimo,
             libro: [0, 1].map(|l| if rechaza[l] { hay[l] } else { ve[l] }),
             rechaza,
+            visible: [0.0; 2],
             pasa: [0.0; 2],
             toca: [0.0; 2],
         }
@@ -257,7 +260,7 @@ impl Paso {
         for (lado, signo) in [(0, 1.0), (1, -1.0)] {
             let mas_alla = (self.libro[lado] - t.precio) * signo;
             if mas_alla > -0.5 * escalon {
-                self.toca[lado] += t.dolares;
+                self.toca[lado] += f64::from(t.dolares);
             }
             if mas_alla > 0.5 * escalon {
                 self.pasa[lado] = self.toca[lado];
@@ -281,7 +284,7 @@ struct Orden {
 impl Orden {
     /// Lo que se le llena en un paso, con su signo.
     fn espera(&mut self, p: &Paso, lote: f64) -> f64 {
-        let nuestro = |x: f32| NOS_TOCA * f64::from(x);
+        let nuestro = |x: f64| NOS_TOCA * x;
         let mut llena = 0.0;
         if p.pasa[self.lado] > 0.0 {
             let cabe = (self.le_toca + nuestro(p.pasa[self.lado])) / self.precio;
@@ -297,6 +300,22 @@ impl Orden {
             llena
         } else {
             -llena
+        }
+    }
+
+    /// Lo que se le llena en un paso, en dos: lo que ya se sabe al decidir otra vez y lo del segundo que tarda la orden, que se
+    /// sabe después. Al acabar ya no se decide y se sabe todo.
+    fn llena(&mut self, p: &Paso, lote: f64, acaba: bool) -> [f64; 2] {
+        let sabido = Paso {
+            pasa: p.visible,
+            ..*p
+        };
+        let sabido = self.clone().espera(&sabido, lote);
+        let todo = self.espera(p, lote);
+        if acaba {
+            [todo, 0.0]
+        } else {
+            [sabido, todo - sabido]
         }
     }
 }
@@ -554,6 +573,10 @@ pub struct Visto<'a> {
     dicen: Vec<Vec<f64>>,
 }
 
+fn primer_paso(ms: u64, inicio: u64) -> usize {
+    ms.saturating_sub(inicio).div_ceil(CADA_MS) as usize
+}
+
 impl<'a> Visto<'a> {
     /// Lo que dice `sabe` en unos pasos, uno de cada tantos.
     fn dice(
@@ -612,7 +635,7 @@ impl<'a> Visto<'a> {
     pub fn como_el_programa_con(&self, corrida: &Corrida, con_pagos: bool) -> Resultado<Camino> {
         let suyos = |s: &str| corrida.contratos.contains(s);
         let fotos = self.cierre.fotos(&self.velas, suyos)?;
-        let paso = |ms: u64| (ms.saturating_sub(self.cierre.empieza) / CADA_MS) as usize;
+        let paso = |ms| primer_paso(ms, self.cierre.empieza);
         let entre = paso(corrida.desde).max(1)..paso(corrida.hasta).min(self.dicen.len());
         let vivos = self.vivos(&fotos, corrida.veces, corrida.cada_uno);
         let cierra: Vec<_> = (corrida.cierra.iter())
@@ -711,6 +734,7 @@ impl<'a> Visto<'a> {
         };
         let mut pendientes = lista.iter().peekable();
         let (mut neto, mut despues) = (0.0, Vec::new());
+        let mut en_viaje = Vec::new();
         for k in 1..=fin {
             let mut hay = cuenta;
             let ahora = k as u64 * CADA_MS;
@@ -726,11 +750,16 @@ impl<'a> Visto<'a> {
             }
             for (j, i, filtro) in &suyos {
                 if let Some(o) = &mut ordenes[*i] {
-                    let llena = o.espera(&self.paso(k - 1)[*j], filtro.step_size);
+                    let p = &self.paso(k - 1)[*j];
+                    let [llena, viaja] = o.llena(p, filtro.step_size, k >= entre.end);
+                    if viaja != 0.0 {
+                        en_viaje.push((*i, viaja, o.precio, filtro.step_size));
+                    }
+                    let algo = llena != 0.0 || viaja != 0.0;
+                    llenas += u32::from(algo && o.falta < 0.5 * filtro.step_size);
                     if llena != 0.0 {
                         let queda = tiene[*i] + llena;
                         dio[*i] -= llena * o.precio;
-                        llenas += u32::from(o.falta < 0.5 * filtro.step_size);
                         let nombre = &todos[*i].nombre;
                         if queda.abs() > 0.5 * filtro.step_size {
                             tiene[*i] = queda;
@@ -759,9 +788,8 @@ impl<'a> Visto<'a> {
                 let vivo = &mut vivos[k / PASOS_POR_HORA];
                 vivo.cierra = (cierra.iter().rfind(|(desde, _)| *desde <= k))
                     .map_or_else(Cierra::default, |(_, regla)| *regla);
-                // Hasta que lo dijo por primera vez, lo primero que dijo
                 let parte = pone.iter().rfind(|(desde, _)| *desde <= k);
-                vivo.parte = parte.or(pone.first()).map_or(1.0, |x| x.1);
+                vivo.parte = parte.map_or(if pone.is_empty() { 1.0 } else { 0.0 }, |x| x.1);
                 if let Ok(q) = self.decide(vivo, k, &lleva) {
                     let suyo = vivo.dinero(&lleva);
                     let (dinero, abre) = (suyo * veces, vivo.parte > 0.0);
@@ -770,6 +798,17 @@ impl<'a> Visto<'a> {
                         let orden = vivo.minima(&todos[*i].nombre, suyo);
                         quiere[*i] = meta(*filtro, tiene[*i], toca, precios[*i], abre, orden);
                     }
+                }
+            }
+            for (i, extra, precio, lote) in en_viaje.drain(..) {
+                dio[i] -= extra * precio;
+                tiene[i] += extra;
+                let nombre = &todos[i].nombre;
+                if tiene[i].abs() > 0.5 * lote {
+                    lleva.posiciones.insert(nombre.clone(), tiene[i]);
+                } else {
+                    tiene[i] = 0.0;
+                    lleva.posiciones.remove(nombre);
                 }
             }
             for (j, i, filtro) in &suyos {
@@ -840,6 +879,72 @@ mod pruebas {
 
     /// Sábado 19 de diciembre de 2026, 01:00 UTC: acaba de cerrar.
     const CIERRA: u64 = 1_797_642_000_000;
+
+    #[test]
+    fn los_cambios_no_se_adelantan() {
+        assert_eq!(primer_paso(15_000, 0), 1);
+        assert_eq!(primer_paso(15_001, 0), 2);
+    }
+
+    #[test]
+    fn ni_el_salto_ni_la_cantidad_vienen_del_futuro() {
+        let mut c = Contrato {
+            nombre: "UNO".into(),
+            filtro: None,
+            vuelve_antes: None,
+            velas: [vec![10.0; HORAS], vec![1e6; HORAS]],
+            decimales: 1.0,
+            tratos: vec![[1, 10, (-1f32).to_bits()], [30_500, 8, (-100f32).to_bits()]],
+        };
+        let p = c.pasos(0.0).nth(1).unwrap();
+        c.tratos.push([60_000, 9, 1f32.to_bits()]);
+        assert_eq!(p.libro, c.pasos(0.0).nth(1).unwrap().libro);
+        assert_eq!((p.visible[0], p.pasa[0]), (0.0, 100.0));
+    }
+
+    #[test]
+    fn dos_tratos_no_compran_un_lote_por_redondeo() {
+        let mut p = Paso::nuevo(10.0, [10.0, 11.0], [10.0, 11.0]);
+        for dolares in [50.0_f32, f32::from_bits(50f32.to_bits() - 1)] {
+            p.pasa_por(
+                &Trato {
+                    ms: 1,
+                    precio: 9.0,
+                    dolares,
+                    vende: true,
+                },
+                1.0,
+            );
+        }
+        let mut o = Orden {
+            lado: 0,
+            precio: 10.0,
+            falta: 2.0,
+            le_toca: 0.0,
+        };
+        assert_eq!(o.espera(&p, 1.0), 0.0);
+    }
+
+    #[test]
+    fn lo_del_segundo_de_viaje_se_sabe_despues() {
+        let orden = |lado| Orden {
+            lado,
+            precio: 10.0,
+            falta: 5.0,
+            le_toca: 0.0,
+        };
+        // A 10 dólares y con la décima parte de lo que pasa, 200 son dos y 500 son cinco
+        let mut p = Paso::nuevo(10.0, [10.0; 2], [10.0; 2]);
+        (p.visible, p.pasa, p.toca) = ([200.0; 2], [500.0; 2], [500.0; 2]);
+        for (lado, acaba, espera) in [
+            (0, false, [2.0, 3.0]),
+            (1, false, [-2.0, -3.0]),
+            (0, true, [5.0, 0.0]),
+        ] {
+            let mut o = orden(lado);
+            assert_eq!((o.llena(&p, 1.0, acaba), o.falta), (espera, 0.0));
+        }
+    }
 
     /// Un cierre con los contratos de mentira de `cerrada`. Se negocian un milisegundo antes de cada decisión: uno compra y el
     /// siguiente vende. Antes, dos veces seguidas con el salto de precio más pequeño.
