@@ -316,9 +316,11 @@ impl Series {
                     self.presentes[i] += 1;
                 }
                 let (min, max) = (f(&libro, j * 5 + 3), f(&libro, j * 5 + 4));
-                if segundo == 0 && h > self.grabada {
-                    // Trae lo del último segundo de la hora anterior, que se acaba de cerrar sin él
-                    if nueva && marca.is_finite() {
+                if segundo == 0 {
+                    // Trae lo del último segundo de la hora anterior, que se acaba de cerrar sin él. La publicada ya está entera
+                    let de_cinta =
+                        h > self.grabada && self.ultima_publica.is_some_and(|u| h - 1 > u);
+                    if de_cinta && marca.is_finite() {
                         let v = &mut self.velas[vela - 1];
                         v[0] = marca as f64;
                         v[1] = v[1].max(if max.is_finite() { max } else { marca } as f64);

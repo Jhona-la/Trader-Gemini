@@ -1019,6 +1019,18 @@ fn un_dia_que_empieza_con_una_puesta() -> Resultado<()> {
     Ok(())
 }
 
+/// La primera foto de la cinta trae el último segundo de la víspera, que ya está publicada: ni es de hoy ni la cambia.
+#[test]
+fn la_cinta_no_empieza_con_lo_de_ayer() -> Resultado<()> {
+    let dir = temporal()?;
+    let velas = mercado::dos_horas(&dir, |s| match s {
+        0 => [90., 80., 120.],
+        _ => [100.; 3],
+    })?;
+    assert_eq!(velas, [[100.; 3]; 2]);
+    Ok(())
+}
+
 /// Un trato a las 04:59:59 sale en la primera foto de las 05:00, y es de la hora de las 04.
 #[test]
 fn el_ultimo_segundo_cierra_su_hora_y_no_la_siguiente() -> Resultado<()> {

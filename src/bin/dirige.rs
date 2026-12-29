@@ -1,7 +1,7 @@
 //! dirige LIBRO.json SESIONES.csv CARPETA SALDO PICO
 //! Reconstruye todo al cierre. No conecta con la cartera ni da órdenes.
 use chrono::NaiveDate;
-use quantum_engine::cartera_viva::Repartidor;
+use quantum_engine::cartera_viva::{Cierra, Repartidor};
 use risk_engine::director::{repartir, Cuenta, Director, Escala, Par};
 use risk_engine::tamano_cartera::CIERRES_AL_ANO;
 use risk_engine::ville_e_process::VilleEProcess;
@@ -178,6 +178,16 @@ fn preparar(lista: &mut [Escalon], noche: bool, quita: &[String]) -> Resultado<(
                 Repartidor::distintas(e.reglas.iter().map(|r| r.texto.get())),
                 "dos identificadores para la misma regla nocturna",
             )?;
+        } else {
+            let mut vistas = Vec::new();
+            for r in &e.reglas {
+                let regla = Cierra::lee(r.texto.get()).ok_or("cierre inválido")?;
+                exige(
+                    !vistas.contains(&regla),
+                    "dos identificadores para el mismo cierre",
+                )?;
+                vistas.push(regla);
+            }
         }
         e.apuestas = vec![nueva()?; e.reglas.len()];
     }
@@ -643,6 +653,17 @@ mod pruebas {
         copia["senal"] = json!(0);
         reglas[1]["texto"] = copia;
         assert!(leer_libro(&serde_json::to_vec(&libro).unwrap()).is_err());
+    }
+
+    #[test]
+    fn detecta_dos_nombres_para_el_mismo_cierre() {
+        let mut libro: Value = serde_json::from_str(LIBRO).unwrap();
+        let reglas = libro["cierre"][0]["reglas"].as_array_mut().unwrap();
+        let mut copia = reglas[0].clone();
+        copia["id"] = json!("otro_nombre");
+        reglas.push(copia);
+        let error = leer_libro(&serde_json::to_vec(&libro).unwrap()).err();
+        assert!(error.unwrap().to_string().contains("mismo cierre"));
     }
 
     fn mesa(n: usize) -> Escalon {
