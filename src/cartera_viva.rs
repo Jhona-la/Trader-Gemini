@@ -261,6 +261,9 @@ impl Configuracion<'_> {
         {
             return Err("TG_CARTERA_SUELO son dólares, uno como poco".into());
         }
+        if self.suelo.is_some() && self.tope.is_none() {
+            return Err("SUELO necesita TOPE, para que lo sepan los dos motores".into());
+        }
         // Con más de ocho, sólo si a cada contrato se le mira el salto
         let hasta = if self.en_uno.is_some() { 14.0 } else { 8.0 };
         if !(1.0..=hasta).contains(&self.tamano_bolsa.unwrap_or(1.0)) {
@@ -1376,6 +1379,9 @@ struct Diario {
     // La cuenta bajó de lo firmado: no se quita sola.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     agotada: bool,
+    /// Lo que se apartó al empezar un [`ensayo`]. Manda sobre la opción y sobre su archivo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    aparte: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     vuelta: Option<Vuelta>,
 }
@@ -2896,6 +2902,8 @@ impl Gobernador {
     }
 
     fn frenar(&mut self, ahora: u64, espera: u64) {
+        // Binance no castiga más de tres días: un plazo mayor está mal escrito, y dejaría sin poder cerrar
+        let espera = espera.min(3 * MS_POR_DIA_UTC);
         self.pausa_hasta = self.pausa_hasta.max(ahora.saturating_add(espera));
         self.revision_pendiente = true;
     }
@@ -2914,7 +2922,8 @@ impl Gobernador {
                     .parse::<u64>()
                     .ok()
             });
-        Some(respaldo.max(fin.unwrap_or(0).saturating_sub(utc)))
+        let queda = fin.unwrap_or(0).saturating_sub(utc);
+        Some(respaldo.max(if queda > 3 * MS_POR_DIA_UTC { 0 } else { queda }))
     }
 
     fn cabeceras(
@@ -4539,6 +4548,8 @@ struct Motor {
     tamano: f64,
     freno: Option<f64>,
     suelo: Option<f64>,
+    /// La lectura anterior ya estaba por debajo.
+    bajo: bool,
     /// Las órdenes puestas, para no llegar a las que Binance no deja.
     comun: Arc<Mutex<Comun>>,
     indice: usize,
@@ -4586,6 +4597,7 @@ impl Motor {
             tamano: 1.0,
             freno: None,
             suelo: None,
+            bajo: false,
             comun: Arc::default(),
             indice: 0,
             protege: false,
@@ -5374,13 +5386,23 @@ impl Motor {
             permite =
                 (self.registro.diario).observar(ahora, c.patrimonio, referencia, previo, queda);
             let d = &mut self.registro.diario;
-            if !d.agotada && self.suelo.is_some_and(|x| c.patrimonio < x) {
-                eprintln!(
-                    "SUELO {:.2}: se cierra todo y no se vuelve a abrir",
-                    c.patrimonio
-                );
-                d.agotada = true;
+            // La primera vez se vuelve a preguntar: esto no tiene vuelta
+            let bajo = self.suelo.is_some_and(|x| c.patrimonio < x);
+            let seguro = bajo && self.bajo;
+            self.bajo = bajo;
+            self.contrastar_cuenta |= bajo && !seguro;
+            {
+                let mut comun = oido::abre(&self.comun);
+                comun.agotada |= seguro || d.agotada;
+                if comun.agotada && !d.agotada {
+                    eprintln!(
+                        "SUELO {:.2}: se cierra todo y no se vuelve a abrir",
+                        c.patrimonio
+                    );
+                    d.agotada = true;
+                }
             }
+            permite &= !bajo;
             if c.solo_cierre || d.agotada {
                 permite = false;
                 d.frenada = true;
@@ -5899,28 +5921,42 @@ pub async fn ejecutar(
         };
         Testnet::estreno(&foto, &abiertas, &condicionales)?;
     }
-    if let Some(ruta) = ensayo::ruta() {
-        let pisa = |r: &Path| se_pisan(&ruta, r);
-        if reparto::activo()
-            || [config.estado, config.alto, &estado].into_iter().any(pisa)
-            || config.velas.is_some_and(pisa)
-        {
-            return Err("el ensayo pide la cuenta entera y un archivo para él solo".into());
-        }
-        b.sobra = match ensayo::sobra(&ruta, &cuenta)? {
-            Some(x) => x,
-            // Un diario de antes mide el freno con el dinero de la cuenta entera
-            None if retoma || reanuda => return Err("el ensayo empieza sin diario".into()),
-            None => {
-                b.contratos().await?;
-                ensayo::estrena(&ruta, &cuenta, b.cuenta(true).await?.patrimonio)?
+    let pide = ensayo::ruta();
+    let cierra = config.hasta == Some(1);
+    let aparte = match (
+        ensayo::toca(
+            registro.diario.aparte,
+            pide.as_deref(),
+            &cuenta,
+            retoma || reanuda,
+            cierra,
+        )?,
+        pide,
+    ) {
+        (ensayo::Toca::Esto(x), _) => Some(x),
+        (ensayo::Toca::Estrenar, Some(ruta)) => {
+            let pisa = |r: &Path| se_pisan(&ruta, r);
+            if reparto::activo()
+                || [config.estado, config.alto, &estado].into_iter().any(pisa)
+                || config.velas.is_some_and(pisa)
+            {
+                return Err("el ensayo pide la cuenta entera y un archivo para él solo".into());
             }
-        };
-        println!(
-            "ENSAYO de {} dólares, aparte {:.2}",
-            ensayo::DOLARES,
-            b.sobra
-        );
+            b.contratos().await?;
+            let total = b.cuenta(true).await?.patrimonio;
+            Some(ensayo::estrena(&ruta, &cuenta, total)?)
+        }
+        _ => None,
+    };
+    registro.diario.aparte = aparte;
+    let mut config = config;
+    if let Some(x) = aparte {
+        println!("ENSAYO de {} dólares, aparte {x:.2}", ensayo::DOLARES);
+        b.sobra = x;
+        // Lo que dice quien la arranca es de la cuenta entera
+        if let Some((_, total)) = &mut config.referencia {
+            *total -= x;
+        }
     }
     let (b, bolsa) = if config.bolsa {
         let (mut b, mut bolsa) = b.en_dos()?;
@@ -5943,7 +5979,6 @@ pub async fn ejecutar(
             reserva.comprobar(s)?;
         }
     }
-    let mut config = config;
     let seis = Receta::Seis(Arc::new(seis.clone()), config.parejas);
     let Some(mut bolsa) = bolsa else {
         recibir(
@@ -5978,6 +6013,8 @@ pub async fn ejecutar(
         println!("BOLSA SIN {:?}", ajustes.quita);
     }
     let mut suyo = Registro::leer(&estado, cuenta)?;
+    let agotada = registro.diario.agotada || suyo.diario.agotada;
+    (registro.diario.agotada, suyo.diario.agotada) = (agotada, agotada);
     {
         let mut comun = oido::abre(&b.estado_api);
         if comun.empresas.is_some() {
@@ -9118,7 +9155,14 @@ mod pruebas {
         m.suelo = Some(190.0);
         assert_eq!(m.piso(), Some(190.0));
         assert!(pide_abrir(&mut m, T, 190.0));
-        assert!(!pide_abrir(&mut m, T + HORA_MS, 189.99));
+        // Una lectura suelta no lo deja escrito: pide otra, y mientras tanto no se abre
+        assert!(!pide_abrir(&mut m, T + 1000, 189.99));
+        assert!(m.contrastar_cuenta && !m.registro.diario.agotada);
+        assert!(pide_abrir(&mut m, T + 2000, 190.0));
+        for ms in [3000, 4000] {
+            assert!(!pide_abrir(&mut m, T + ms, 189.99));
+            assert_eq!(m.registro.diario.agotada, ms == 4000);
+        }
         let texto = serde_json::to_string(&m.registro.diario).unwrap();
         for mut m in [m, con_vuelta()] {
             m.registro.diario = serde_json::from_str(&texto).unwrap();
@@ -9129,15 +9173,20 @@ mod pruebas {
         for (patrimonio, cierra) in [(960.0, false), (959.99, true)] {
             let mut m = motor();
             m.suelo = Some(960.0);
-            let p = paso(&mut m, T, &cuenta(0.02, patrimonio), None);
+            let c = cuenta(0.02, patrimonio);
+            assert!(paso(&mut m, T, &c, None).is_empty());
+            m.contrastar_cuenta = false;
+            let p = paso(&mut m, T + 1000, &c, None);
             assert_eq!(p.iter().any(|p| p.consulta.contains("type=MARKET")), cierra);
         }
         for (x, vale) in [(1.0, true), (0.99, false), (f64::NAN, false)] {
             let c = Configuracion {
                 suelo: Some(x),
+                tope: Some(14.0),
                 ..Default::default()
             };
             assert_eq!(c.limites().is_ok(), vale, "{x}");
+            assert!(Configuracion { tope: None, ..c }.limites().is_err());
         }
     }
 
@@ -9557,6 +9606,12 @@ mod pruebas {
                 let ms = Gobernador::exceso(cuerpo, 1000, 0).unwrap();
                 g.frenar(100, ms);
                 assert!(interpretar(&primero(&mut motor()), estado, cuerpo).is_err());
+                // Un plazo en otra unidad no para la cartera para siempre
+                let raro = r#"{"code":-1003,"msg":"banned until 1800000000000000."}"#;
+                assert_eq!(Gobernador::exceso(raro, 1000, 60_000), Some(60_000));
+                let mut otro = Gobernador::nuevo();
+                otro.frenar(100, u64::MAX);
+                assert_eq!(otro.pausa_hasta, 100 + 3 * MS_POR_DIA_UTC);
             } else {
                 let _ = g.cabeceras(estado, &h, ORDEN, 100);
             }

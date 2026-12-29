@@ -1171,6 +1171,24 @@ fn dos_motores(tope: Option<f64>) -> (Motor, Motor) {
     (a, b)
 }
 
+/// El suelo es de la cuenta: lo ve el motor de las monedas y cierra también el de la bolsa, aunque éste lea ya más dinero.
+#[test]
+fn el_suelo_que_ve_un_motor_cierra_los_dos() {
+    let (mut a, mut b) = dos_motores(Some(14.));
+    for m in [&mut a, &mut b] {
+        m.suelo = Some(48.);
+        m.contrastar_cuenta = false;
+    }
+    let mercado = |p: &[Pedido]| p.iter().any(|p| p.consulta.contains("type=MARKET"));
+    for t in [T, T + 1000] {
+        paso(&mut a, t, &cuenta(0., 47.99), None);
+        a.contrastar_cuenta = false;
+    }
+    assert!(a.registro.diario.agotada && !b.registro.diario.agotada);
+    let p = paso(&mut b, T + 2000, &cuenta(0.02, 49.), None);
+    assert!(b.registro.diario.agotada && mercado(&p));
+}
+
 #[test]
 fn la_mejor_meta_gana_aunque_llegue_segunda() {
     let (mut a, _) = dos_motores(Some(14.));

@@ -33,6 +33,36 @@ pub(super) fn sobra(ruta: &Path, cuenta: &str) -> Resultado<Option<f64>> {
     Ok(Some(a.sobra))
 }
 
+/// Qué se aparta al arrancar.
+#[derive(Debug, PartialEq)]
+pub(super) enum Toca {
+    Nada,
+    Esto(f64),
+    Estrenar,
+}
+
+/// Manda el diario: un ensayo empezado sigue siéndolo aunque ya no se pida o el archivo diga otra cosa. Para sólo cerrar no se
+/// empieza ninguno.
+pub(super) fn toca(
+    diario: Option<f64>,
+    ruta: Option<&Path>,
+    cuenta: &str,
+    hay_diario: bool,
+    cierra: bool,
+) -> Resultado<Toca> {
+    if let Some(x) = diario {
+        return Ok(Toca::Esto(x));
+    }
+    let Some(ruta) = ruta.filter(|_| !cierra) else {
+        return Ok(Toca::Nada);
+    };
+    if hay_diario {
+        // El freno de ese diario se mide con el dinero de la cuenta entera
+        return Err("el ensayo empieza sin diario".into());
+    }
+    Ok(sobra(ruta, cuenta)?.map_or(Toca::Estrenar, Toca::Esto))
+}
+
 pub(super) fn estrena(ruta: &Path, cuenta: &str, patrimonio: f64) -> Resultado<f64> {
     let sobra = patrimonio - DOLARES;
     if !(0.0..f64::INFINITY).contains(&sobra) {
@@ -67,9 +97,21 @@ mod pruebas {
         let _ = std::fs::remove_file(&ruta);
         let huella = "abcdef0123456789";
         assert_eq!(sobra(&ruta, huella), Ok(None));
+        let arranca = |diario, pide: bool, hay, cierra| {
+            toca(diario, pide.then_some(ruta.as_path()), huella, hay, cierra)
+        };
+        assert_eq!(arranca(None, false, false, false), Ok(Toca::Nada));
+        assert_eq!(arranca(None, true, false, false), Ok(Toca::Estrenar));
+        assert_eq!(arranca(None, true, true, true), Ok(Toca::Nada));
+        assert!(arranca(None, true, true, false).is_err());
         assert_eq!(capital(6_400.0, &sobra(&ruta, huella)), Some(50.0));
         assert!(estrena(&ruta, huella, 49.99).is_err() && !ruta.exists());
         assert_eq!(estrena(&ruta, huella, 6_400.0), Ok(6_350.0));
+        assert_eq!(arranca(None, true, false, false), Ok(Toca::Esto(6_350.0)));
+        for pide in [true, false] {
+            let sigue = arranca(Some(6_000.0), pide, true, false);
+            assert_eq!(sigue, Ok(Toca::Esto(6_000.0)));
+        }
         for (cuenta, vale) in [
             (huella, true),
             ("abcdef", true),
