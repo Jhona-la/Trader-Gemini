@@ -112,7 +112,6 @@ struct Medidas {
     enviadas: u64,
     #[cfg(test)]
     disparadas: u64,
-    #[cfg(test)]
     proxima_marca: u64,
     #[cfg(test)]
     cierres: Vec<(u64, String, String, f64)>,
@@ -399,7 +398,6 @@ fn paso_de(reglas: &Value, s: &str, tipo: &str, clave: &str) -> f64 {
 const COBRA_MAS: f64 = 4e-4 / 3.0;
 
 struct Grabada {
-    #[cfg(test)]
     compartido: Arc<Mutex<Comun>>,
     #[cfg(test)]
     tablas: Option<String>,
@@ -841,7 +839,6 @@ impl Grabada {
                 let (ms, parte) = x.split_once(',').unwrap();
                 (ms.parse().unwrap(), parte.parse().unwrap())
             }),
-            #[cfg(test)]
             compartido: Arc::default(),
             #[cfg(test)]
             tablas: None,
@@ -1715,9 +1712,55 @@ impl Grabada {
     }
 }
 
-impl Bolsa for Grabada {
-    #[cfg(test)]
+#[cfg(feature = "repaso-noche")]
+fn escucha_en_repaso(c: &Configuracion<'_>, cada: u64) -> bool {
+    c.por_precio().is_some() || cada < 15_000 || (c.cambia.is_some() && c.cada_precio)
+}
+
+#[cfg(all(test, feature = "repaso-noche"))]
+#[test]
+fn escucha_antes_de_activar_en_uno() {
+    let cambios = Cambios::nuevo(Default::default());
+    let mut c = Configuracion {
+        bolsa: true,
+        cada_precio: true,
+        cada_semana: Some(30),
+        cambia: Some(&cambios),
+        ..Default::default()
+    };
+    assert!(c.por_precio().is_none());
+    assert!(escucha_en_repaso(&c, 30_000));
+    c.cada_precio = false;
+    assert!(!escucha_en_repaso(&c, 30_000));
+}
+
+impl Grabada {
     async fn revisar_cupo(&self, ahora: u64) {
+        #[cfg(test)]
+        if self.tablas.is_some() {
+            return self.revisar_entero(ahora).await;
+        }
+        if oido::abre(&self.compartido).tope.is_none() {
+            return;
+        }
+        let mut e = self.al_dia();
+        if ahora >= e.medidas.proxima_marca {
+            e.medidas.proxima_marca = ahora.saturating_add(15_000);
+            let mut c = oido::abre(&self.compartido);
+            c.marcas = self
+                .monedas
+                .iter()
+                .cloned()
+                .zip(e.marcas.iter().map(|&p| (ahora, p)))
+                .collect();
+            c.revision.precios_diarios = c.marcas.clone();
+        }
+    }
+}
+
+#[cfg(test)]
+impl Grabada {
+    async fn revisar_entero(&self, ahora: u64) {
         let Some(lista) = &self.paradas else { return };
         if self.tablas.is_none() {
             return;
@@ -1802,8 +1845,13 @@ impl Bolsa for Grabada {
         }
         r.ultima = Some(inicio);
     }
+}
 
-    #[cfg(test)]
+impl Bolsa for Grabada {
+    async fn revisar_cupo(&self, ahora: u64) {
+        Grabada::revisar_cupo(self, ahora).await;
+    }
+
     fn comun(&self) -> Arc<Mutex<Comun>> {
         Arc::clone(&self.compartido)
     }
@@ -2204,11 +2252,7 @@ impl Bolsa for Grabada {
             .iter()
             .zip(&e.posiciones)
             .filter(|(_, p)| p.0 != 0.0);
-        #[cfg(test)]
-        if self.tablas.is_some() {
-            let mut c = oido::abre(&self.compartido);
-            c.fotos[0].patrimonio = e.patrimonio();
-        }
+
         let mut patrimonio = e.patrimonio();
         // La cuenta de verdad va con la marca aunque los precios lleguen por el canal
         if let (Some(c), None) = (self.canal(), &e.marca) {
@@ -2217,6 +2261,10 @@ impl Bolsa for Grabada {
             for (s, &(q, p)) in abiertas.clone() {
                 patrimonio += q * (m.precios.get(s).ok_or("sin foto")? - p);
             }
+        }
+        // Sin posiciones ni reservas del otro motor. Ambos ven el mismo patrimonio neto.
+        if let Some(otra) = oido::abre(&self.compartido).fotos.first_mut() {
+            otra.patrimonio = patrimonio;
         }
         Ok(Cuenta {
             patrimonio,
@@ -2312,6 +2360,7 @@ pub async fn repasa_bolsa(
     dinero: f64,
     inicial: &std::collections::BTreeMap<String, (f64, f64, f64)>,
     paradas: bool,
+    oscuras: Option<f64>,
     mut config: Configuracion<'_>,
 ) -> Resultado<(u64, u64, f64, u64, std::collections::BTreeMap<String, f64>)> {
     config.limites()?;
@@ -2335,10 +2384,16 @@ pub async fn repasa_bolsa(
     config.tamano = receta.veces;
     config.referencia.get_or_insert((dia_utc(desde), dinero));
     let mut grabada = Grabada::abre(carpeta, desde, dinero, true, 0);
+    if config.tope.is_some() {
+        let mut comun = oido::abre(&grabada.compartido);
+        comun.tope = config.tope;
+        comun.oscuras = oscuras;
+        comun.fotos = vec![Cuenta::default(); 2];
+    }
     grabada.tarda = Duration::from_millis(500);
     grabada.paradas = paradas.then(Mutex::default);
     oido::abre(&grabada.estado).marca = Some(Marca::nueva(grabada.monedas.len()));
-    grabada.activa(config.por_precio().is_some() || receta.cada_semana < 15_000);
+    grabada.activa(escucha_en_repaso(&config, receta.cada_semana));
     grabada.contratos().await?;
     if !inicial.is_empty() {
         // Consumir la cinta hasta la foto sin volver a cobrar la hora de apertura.
@@ -2362,6 +2417,9 @@ pub async fn repasa_bolsa(
             fin?;
             return Err("la simulación terminó antes del corte".into());
         }
+    }
+    if config.cambia.is_some_and(|c| !c.completo()) {
+        return Err("TG_CARTERA_CAMBIA: no se aplicaron todas las versiones".into());
     }
     let e = b.al_dia_en(hasta);
     let fin = e.patrimonio();

@@ -66,6 +66,10 @@ fn plazo(antes: Option<u64>, nuevo: Option<u64>, t: u64) -> Resultado<()> {
 
 #[derive(Default)]
 struct Cola {
+    #[cfg(feature = "repaso-noche")]
+    siguientes: std::collections::VecDeque<Arc<Lote>>,
+    #[cfg(feature = "repaso-noche")]
+    ultimo_grabado: u64,
     vigente: Option<Arc<Lote>>,
     pendiente: Option<Arc<Lote>>,
     anterior: Option<u64>,
@@ -88,6 +92,77 @@ pub(super) struct Lector {
 }
 
 impl Cambios {
+    /// Reconstruye los lotes en orden, sin sondeo ni entorno del ordenador actual.
+    #[cfg(feature = "repaso-noche")]
+    pub fn grabados(
+        c: &Configuracion<'_>,
+        valores: &BTreeMap<String, String>,
+        versiones: &[(String, Value)],
+    ) -> Resultado<Option<Self>> {
+        if versiones.is_empty() {
+            return Ok(None);
+        }
+        let cambios = Self::nuevo(PathBuf::new());
+        let inicial = NOMBRES
+            .into_iter()
+            .filter_map(|k| Some((k.into(), valores.get(k)?.clone())))
+            .collect();
+        let mut lector = cambios.lector(c, inicial, None)?;
+        let mut lotes = std::collections::VecDeque::new();
+        let mut anterior = 0;
+        for (anuncio, orden) in versiones {
+            let error = |e: String| format!("TG_CARTERA_CAMBIA {anuncio}: {e}");
+            lector
+                .aplicar(serde_json::to_vec(orden).map_err(|e| e.to_string()), 0)
+                .map_err(error)?;
+            let mut cola = oido::abre(&cambios.cola);
+            let p = cola
+                .pendiente
+                .take()
+                .ok_or_else(|| error("falta lote".into()))?;
+            let (n, desde, hasta) = (p.hecho.numero, p.desde, p.hasta);
+            let huellas: Mapa<_> = p
+                .hecho
+                .entorno
+                .iter()
+                .filter(|(k, _)| k.ends_with("_SHA256"))
+                .map(|(k, v)| (k.clone(), v))
+                .collect();
+            if desde <= anterior
+                || *anuncio
+                    != format!("CAMBIO HECHO numero={n} desde={desde} hasta={hasta:?} {huellas:?}")
+                || p.ajustes.semana.as_ref().is_some_and(|m| m.hasta > desde)
+                || p.ajustes.sabe.as_ref().is_some_and(|m| m.hasta > desde)
+            {
+                return Err(error("hora, versión o huella incompatible".into()));
+            }
+            anterior = desde;
+            cola.anterior = hasta;
+            cola.vigente = Some(p.clone());
+            lotes.push_back(p);
+        }
+        let ultimo_grabado = lotes.back().unwrap().hecho.numero;
+        let pendiente = lotes.pop_front();
+        *oido::abre(&cambios.cola) = Cola {
+            anterior: c.hasta,
+            pendiente,
+            ultimo_grabado,
+            siguientes: lotes,
+            ..Default::default()
+        };
+        Ok(Some(cambios))
+    }
+
+    #[cfg(feature = "repaso-noche")]
+    pub(super) fn completo(&self) -> bool {
+        let c = oido::abre(&self.cola);
+        c.pendiente.is_none()
+            && c.siguientes.is_empty()
+            && c.vigente
+                .as_ref()
+                .is_some_and(|p| p.hecho.numero == c.ultimo_grabado)
+    }
+
     pub fn nuevo(ruta: PathBuf) -> Self {
         Self {
             ruta,
@@ -202,6 +277,10 @@ impl Cambios {
                     let (n, desde, hasta) = (p.hecho.numero, p.desde, p.hasta);
                     println!("CAMBIO HECHO numero={n} desde={desde} hasta={hasta:?} {huellas:?}");
                     c.vigente = Some(p);
+                    #[cfg(feature = "repaso-noche")]
+                    {
+                        c.pendiente = c.siguientes.pop_front();
+                    }
                 }
                 Err(e) => rechazo(e),
             }
@@ -229,6 +308,10 @@ impl Lector {
             }
             r => r.map_err(|e| e.to_string()),
         };
+        self.aplicar(lectura, t)
+    }
+
+    fn aplicar(&mut self, lectura: Resultado<Vec<u8>>, t: u64) -> Resultado<()> {
         let atras = self.rechazo_desde.is_some_and(|h| t < h);
         if self.visto.as_ref() == Some(&lectura) && !atras {
             return Ok(());

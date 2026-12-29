@@ -86,8 +86,13 @@ struct Identidad {
 }
 
 impl Identidad {
-    fn nueva(noche: NaiveDate, c: &corrida::Lectura, o: &corrida::Opciones, mercado: &str) -> Self {
-        Self {
+    fn nueva(
+        noche: NaiveDate,
+        c: &corrida::Lectura,
+        o: &corrida::Opciones,
+        mercado: &str,
+    ) -> Resultado<Self> {
+        Ok(Self {
             noche: noche.to_string(),
             estrategia: ESTRATEGIA.into(),
             origen: o.origen.clone(),
@@ -98,10 +103,14 @@ impl Identidad {
             base: c.base.to_string(),
             aprendido: o.modelo.clone(),
             regla: o.regla.clone(),
-            opciones: o.opciones.clone(),
+            opciones: if c.cambios.is_empty() {
+                o.opciones.clone()
+            } else {
+                firma(&(&o.opciones, &c.cambios))?
+            },
             mercado: mercado.into(),
             version: VERSION.into(),
-        }
+        })
     }
 }
 
@@ -332,7 +341,7 @@ impl Trabajo<'_> {
         let dir = self.carpeta.join(self.noche.to_string());
         let ruta = dir.join("simulado.json");
         if let Some(p) = hecho {
-            let id = Identidad::nueva(self.noche, &c, &o, &p.mercado.huella);
+            let id = Identidad::nueva(self.noche, &c, &o, &p.mercado.huella)?;
             p.simulacion.coteja(&id)?;
             if p.lectura != c {
                 return Err("cambió la salida de una noche ya publicada".into());
@@ -387,7 +396,7 @@ impl Trabajo<'_> {
                 &c,
                 fin,
             ))?;
-        let id = Identidad::nueva(self.noche, &c, &o, &m.huella);
+        let id = Identidad::nueva(self.noche, &c, &o, &m.huella)?;
         if let Some(p) = hecho {
             p.simulacion.coteja(&id)?;
             if firma(&m)? != firma(&p.mercado)? {
@@ -409,6 +418,9 @@ impl Trabajo<'_> {
         let guardar = previa.is_none();
         let (s, sesion) = match (previa, plan.as_ref()) {
             (Some(s), None) => (s, None),
+            (_, Some(_)) if !c.cambios.is_empty() => {
+                return Err("TG_CARTERA_CAMBIA: libro alternativo sin versiones".into())
+            }
             (previa, plan) => o.simula(&operable, &c, &id, previa, plan)?,
         };
         if guardar {

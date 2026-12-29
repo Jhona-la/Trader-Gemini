@@ -9480,6 +9480,66 @@ mod pruebas {
 
     /// El caso que debe fallar: que lo que se pide no llegue al motor y siga saltando en el 10 %.
     #[test]
+    fn ensayo_de_cincuenta_con_suelo_y_tope() {
+        let neto = ensayo::capital(6400., &Ok(Some(6350.))).unwrap();
+        assert_eq!(neto, 50.);
+        let mut compartida = Comun::default();
+        compartida.tope = Some(2.);
+        compartida.fotos = vec![cuenta(0., neto), cuenta(0., neto)];
+        for foto in &mut compartida.fotos {
+            foto.posiciones.clear();
+        }
+        assert_eq!(compartida.libre_para("X", T), Some(100.));
+        let mut diario = Diario::default();
+        assert!(diario.observar(T, 45., Some((dia_utc(T), neto)), None, queda(14.)));
+        assert!(!diario.observar(T + 1, 44.99, None, None, queda(14.)));
+        let mut m = con_vuelta();
+        m.registro.diario.inicio = Some(neto);
+        m.freno = Some(0.5);
+        m.suelo = Some(35.);
+        let _ = pide_abrir(&mut m, T, 35.);
+        assert!(!m.bajo);
+        assert!(!pide_abrir(&mut m, T + 1000, 34.99));
+        assert!(!m.registro.diario.agotada);
+        assert!(!pide_abrir(&mut m, T + 2000, 34.99));
+        assert!(m.registro.diario.agotada);
+    }
+
+    #[cfg(feature = "repaso-noche")]
+    #[test]
+    fn cambios_archivados_entran_a_su_hora() {
+        let c = Configuracion {
+            bolsa: true,
+            ..Default::default()
+        };
+        let versiones = [
+            (
+                "CAMBIO HECHO numero=1 desde=1000 hasta=None {}".into(),
+                serde_json::json!({"numero":1,"desde":1000,"entorno":{"TG_CARTERA_BOLSA_EN_UNO":"0.5"}}),
+            ),
+            (
+                "CAMBIO HECHO numero=2 desde=2000 hasta=Some(9000000) {}".into(),
+                serde_json::json!({"numero":2,"desde":2000,"entorno":{"TG_CARTERA_HASTA":"9000000"}}),
+            ),
+        ];
+        let cambios = Cambios::grabados(&c, &Mapa::new(), &versiones)
+            .unwrap()
+            .unwrap();
+        assert!(cambios.tomar(999, 0).is_none());
+        assert_eq!(cambios.tomar(1000, 0).unwrap().ajustes.en_uno, Some(0.5));
+        assert!(cambios.tomar(1999, 1).is_none());
+        let segundo = cambios.tomar(2000, 1).unwrap();
+        assert_eq!(segundo.hasta, Some(9000000));
+        assert_eq!(segundo.ajustes.en_uno, Some(0.5));
+        assert!(cambios.completo());
+        // Uno que empieza antes que el anterior no pudo hacerse así
+        let mut mal = versiones.clone();
+        mal[1].0 = mal[1].0.replace("desde=2000", "desde=1000");
+        mal[1].1["desde"] = serde_json::json!(1000);
+        assert!(Cambios::grabados(&c, &Mapa::new(), &mal).is_err());
+    }
+
+    #[test]
     fn el_freno_del_dia_salta_donde_se_diga() {
         for (freno, aguanta, salta) in [
             (None, 90.0, 89.9),

@@ -66,6 +66,57 @@ fn hora_local(s: &str) -> Resultado<u64> {
     Ok((t.and_utc().timestamp_millis() + 5 * HORA as i64).try_into()?)
 }
 
+/// Si el repaso cumple esa opción. Falso, si no cambia nada de lo que se opera; error, si la cambia y no sabe. Es aparte de lo que
+/// admite el programa: una opción nueva hay que clasificarla aquí, o el día se aparta.
+pub(super) fn se_repite(clave: &str) -> Resultado<bool> {
+    match clave.strip_prefix("TG_CARTERA_").unwrap_or_default() {
+        "CESTA" | "SALTO" | "VELAS" | "VIGIA" => Ok(false),
+        "EMPRESAS" | "CALENDARIO" | "CALENDARIO_SHA256" => {
+            Err(format!("{clave}: faltan catálogo, tramos y revisión de la cuenta dedicada").into())
+        }
+        "TAMANO"
+        | "TOPE"
+        | "PAREJAS"
+        | "BOLSA_TAMANO"
+        | "BOLSA_EN_UNO"
+        | "BOLSA_PIERDE"
+        | "BOLSA_SEMANA_DOLARES"
+        | "SEIS"
+        | "BOLSA"
+        | "BOLSA_APRENDIDO"
+        | "BOLSA_APRENDIDO_SHA256"
+        | "BOLSA_SEMANA"
+        | "BOLSA_SEMANA_SHA256"
+        | "BOLSA_RESULTADOS"
+        | "BOLSA_RESULTADOS_SHA256"
+        | "BOLSA_APERTURAS"
+        | "BOLSA_APERTURAS_SHA256"
+        | "BOLSA_FAMILIAS"
+        | "BOLSA_FAMILIAS_SHA256"
+        | "BOLSA_QUITA"
+        | "BOLSA_SEMANA_QUITA"
+        | "BOLSA_SEMANA_REGLA"
+        | "BOLSA_SEMANA_REGLA_SHA256"
+        | "BOLSA_CADA"
+        | "BOLSA_SEMANA_CADA"
+        | "BOLSA_CADA_PRECIO"
+        | "BOLSA_PARADA"
+        | "A_OSCURAS"
+        | "FRENO"
+        | "SUELO"
+        | "ENSAYO"
+        | "BOLSA_VUELVE"
+        | "MUEVE"
+        | "HASTA"
+        | "RELEVO"
+        | "RECOGE"
+        | "BOLSA_CONTRATOS"
+        | "BOLSA_DELANTE"
+        | "CAMBIA" => Ok(true),
+        _ => Err(format!("{clave} sin clasificar en el repaso").into()),
+    }
+}
+
 impl Opciones {
     pub(super) fn lee(ruta: &Path, salidas: &Path) -> Resultado<Self> {
         if ruta.extension().and_then(|x| x.to_str()) != Some("json") {
@@ -79,21 +130,24 @@ impl Opciones {
         }
         let original: Original = lee_json(ruta)?;
         if !original.bolsa || original.parejas != 0. {
-            return Err("sin bolsa o con parejas ajenas a la simulación".into());
+            return Err("TG_CARTERA_BOLSA ausente o TG_CARTERA_PAREJAS distintas de cero".into());
         }
         let mut valores = BTreeMap::new();
         for (clave, v) in original.entorno {
             let clave = clave.to_ascii_uppercase();
             if matches!(&*clave, "TG_MONEDAS_BOT" | "TG_PARTE_CAPITAL") {
-                return Err("cuenta repartida".into());
+                return Err(format!("{clave}: cuenta repartida").into());
             }
             if !clave.starts_with("TG_CARTERA_") {
+                continue;
+            }
+            if !se_repite(&clave)? {
                 continue;
             }
             let x = match v {
                 Value::String(x) => x,
                 Value::Number(n) => n.to_string(),
-                _ => return Err("opción con tipo inválido".into()),
+                _ => return Err(format!("{clave} con tipo inválido").into()),
             };
             if valores.insert(clave, x).is_some() {
                 return Err("opción repetida".into());
@@ -123,14 +177,21 @@ impl Opciones {
             opciones: String::new(),
             fin: None,
         };
-        if o.texto("BOLSA") == Some("0")
+        if o.texto("BOLSA").is_some_and(|x| x != "1")
             || o.texto("RELEVO") == Some("1")
             || o.numero::<f64>("PAREJAS")?.unwrap_or(0.) != 0.
         {
-            return Err("la corrida no es una sesión simple de bolsa".into());
+            return Err(
+                "TG_CARTERA_BOLSA, TG_CARTERA_RELEVO o TG_CARTERA_PAREJAS incompatibles".into(),
+            );
         }
-        if o.texto("TOPE").is_some() {
-            return Err("el tope compartido necesita las órdenes del otro motor".into());
+        if o.texto("SEIS").is_some_and(|x| x != "1") {
+            return Err("TG_CARTERA_SEIS apagada".into());
+        }
+        if o.numero::<f64>("A_OSCURAS")?
+            .is_some_and(|x| !x.is_finite() || x <= 0. || o.texto("TOPE").is_none())
+        {
+            return Err("TG_CARTERA_A_OSCURAS requiere valor positivo y TG_CARTERA_TOPE".into());
         }
         o.fin = match o.numero("HASTA")? {
             Some(t) => Some(t),
@@ -166,7 +227,7 @@ impl Opciones {
         for (_, nombre) in FIRMADOS {
             efectivos.remove(&format!("TG_CARTERA_BOLSA_{nombre}"));
         }
-        for nombre in ["VELAS", "VIGIA", "CAMBIA", "HASTA", "SEIS"] {
+        for nombre in ["HASTA", "SEIS", "ENSAYO"] {
             efectivos.remove(&format!("TG_CARTERA_{nombre}"));
         }
         o.opciones = firma(&(&efectivos, o.fin))?;
@@ -268,7 +329,9 @@ impl Opciones {
         let una = |r: Option<&std::sync::Arc<cartera::Repartidor>>| -> Resultado<Ensayo> {
             let trabajo = carpeta.join(format!("motor-{}", uuid::Uuid::now_v7()));
             fs::create_dir(&trabajo)?;
+            let cambios = cartera::Cambios::grabados(&comun, &self.valores, &c.cambios)?;
             let config = cartera::Configuracion {
+                cambia: cambios.as_ref(),
                 estado: &trabajo.join("estado.json"),
                 alto: &trabajo.join("ALTO"),
                 repartidor: r,
@@ -286,6 +349,7 @@ impl Opciones {
                         c.dinero,
                         &c.inicial,
                         self.texto("BOLSA_PARADA") == Some("1"),
+                        self.numero("A_OSCURAS")?,
                         config,
                     ))?;
             if (desde, hasta) != (c.desde, c.hasta) || decisiones == 0 || !patrimonio.is_finite() {
@@ -326,6 +390,8 @@ pub(super) struct Lectura {
     pub(super) pagos: Vec<(u64, String, f64)>,
     /// Con cuánto empezó el día UTC: de ahí sale el freno.
     pub(super) base: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) cambios: Vec<(String, Value)>,
     evidencia: String,
     muestras: usize,
     mayor_pausa_ms: u64,
@@ -496,7 +562,9 @@ pub(super) fn con_escalon(
         let mut avisos = Vec::new();
         let mut bytes_avisos = 0;
         let mut datos = Vec::new();
-        let mut cambio_en_ventana = false;
+        let mut cambios = Vec::new();
+        let mut ensayo = None;
+        let mut ajenas = false;
         let mut coincide = true;
         let mut corte = 0;
         let mut arranque = false;
@@ -520,6 +588,14 @@ pub(super) fn con_escalon(
             }
             let texto = String::from_utf8_lossy(&bytes);
             let l = texto.trim().trim_start_matches('\u{feff}');
+            if let Some(x) = l.strip_prefix("ENSAYO de 50 dólares, aparte ") {
+                ensayo = x.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.);
+            }
+            if let Some(x) = l.strip_prefix("CUENTA ") {
+                if let Ok((t, _, posiciones)) = cuenta(x) {
+                    ajenas |= (inicio..fin).contains(&t) && posiciones != Some(0);
+                }
+            }
             if let Some(resto) = l.strip_prefix("BOLSA CUENTA ") {
                 let ms = resto
                     .split_whitespace()
@@ -563,6 +639,9 @@ pub(super) fn con_escalon(
                     .iter()
                     .any(|(tipo, _)| l.starts_with(&format!("BOLSA {tipo} ")))
             {
+                if l.starts_with("BOLSA CAMBIO ") {
+                    return Err("TG_CARTERA_CAMBIA: falta CAMBIO HECHO identificable".into());
+                }
                 if l.starts_with("CAMBIO HECHO ") {
                     let t = l
                         .split_whitespace()
@@ -571,7 +650,11 @@ pub(super) fn con_escalon(
                     if t.is_some_and(|t| t >= fin) {
                         continue;
                     }
-                    cambio_en_ventana |= t.is_none_or(|t| t >= inicio);
+                    cambios.push(l.to_owned());
+                    if cambios.len() > 128 || l.len() > 4096 {
+                        return Err("TG_CARTERA_CAMBIA: historial excesivo".into());
+                    }
+                    continue;
                 }
                 bytes_avisos += l.len();
                 if avisos.len() > 50_000 || bytes_avisos > 8 * 1024 * 1024 {
@@ -605,8 +688,33 @@ pub(super) fn con_escalon(
         if elegida.is_some() {
             return Err("programa interrumpido: más de una corrida".into());
         }
-        if cambio_en_ventana {
-            return Err("cambió la regla durante la noche".into());
+        if o.texto("ENSAYO").is_some_and(|x| !x.is_empty()) && ensayo.is_none() {
+            return Err("TG_CARTERA_ENSAYO: falta el anuncio de la reserva".into());
+        }
+        // CUENTA y empieza.0 son patrimonio e inicio del diario, ambos ya netos.
+        let mut versiones = Vec::new();
+        let mut acumulado = 0;
+        for anuncio in cambios {
+            let n = anuncio
+                .split_whitespace()
+                .nth(2)
+                .and_then(|x| x.strip_prefix("numero="))
+                .and_then(|x| x.parse::<u64>().ok())
+                .ok_or("TG_CARTERA_CAMBIA sin número")?;
+            let nombre = format!("cambio-{n}.json");
+            let error = format!("cambió la regla: TG_CARTERA_CAMBIA requiere {nombre}");
+            if o.texto("CAMBIA").is_none_or(str::is_empty) || escalon.is_some() {
+                return Err(format!("{error} y corrida sin libro alternativo").into());
+            }
+            acumulado += fs::metadata(salidas.join(&nombre))
+                .map_err(|e| format!("{error}: {e}"))?
+                .len();
+            if acumulado > 1024 * 1024 {
+                return Err(format!("{error}: historial excesivo").into());
+            }
+            let orden: Value =
+                lee_json(&salidas.join(&nombre)).map_err(|e| format!("{error}: {e}"))?;
+            versiones.push((anuncio, orden));
         }
         if !arranque {
             return Err("no consta el arranque de la regla".into());
@@ -623,13 +731,19 @@ pub(super) fn con_escalon(
             || fin - hasta > PAUSA
             || mayor_pausa_ms > PAUSA
             || datos.len() < 2
-            || o.fin.is_some_and(|t| t < hasta)
+            || versiones.is_empty() && o.fin.is_some_and(|t| t < hasta)
         {
             return Err("programa interrumpido: extremos o continuidad sin acreditar".into());
         }
         let ruta = salidas.join(format!("llenados-{inicio}.json"));
         let evidencia = huella(&ruta).map_err(|e| format!("sin evidencia de llenados: {e}"))?;
         let registro: Registro = lee_json(&ruta)?;
+        if o.texto("TOPE").is_some() && (registro.otro_motor != Some(false) || ajenas) {
+            return Err(
+                "TG_CARTERA_TOPE: otro motor activo o sin constancia de inactividad en llenados"
+                    .into(),
+            );
+        }
         let pagos = registro.pagos.clone();
         let (base, frenada, abiertas) = registro.empieza;
         if frenada || !base.is_finite() || base <= 0. {
@@ -642,6 +756,9 @@ pub(super) fn con_escalon(
         let (volumen, ganado) = registro.concilia(desde, hasta, posiciones, finales)?;
         // El freno mira la cuenta entera. Si con lo que puso o quitó el otro motor pudo cambiar, no se puede repetir
         let otro = acaba - dinero - ganado;
+        if o.texto("TOPE").is_some() && otro.abs() > 0.01 {
+            return Err("TG_CARTERA_TOPE: saldo incompatible con Bolsa sola".into());
+        }
         let peor = datos.iter().map(|d| d.1).fold(f64::INFINITY, f64::min);
         let (freno, suelo) = (o.numero("FRENO")?, o.numero("SUELO")?);
         let piso = cartera::piso_del_dia(base.max(dinero), freno, o.tamano()?, suelo);
@@ -651,7 +768,13 @@ pub(super) fn con_escalon(
         if huella(&ruta)? != evidencia {
             return Err("cambiaron los llenados".into());
         }
+        let evidencia = if versiones.is_empty() && ensayo.is_none() {
+            evidencia
+        } else {
+            firma(&(&evidencia, ensayo, &versiones))?
+        };
         elegida = Some(Lectura {
+            cambios: versiones,
             inicial,
             volumen,
             pagos,
@@ -686,6 +809,8 @@ struct Registro {
     pagos: Vec<(u64, String, f64)>,
     /// Lo que cobró la cuenta, o pagó si es negativo, en cada pago por mantener de lo que llevaba.
     cobros: Vec<(u64, String, f64)>,
+    /// Si el otro motor tuvo algo puesto, llevó algo u operó en esas horas, según la cuenta. `None`, no consta.
+    otro_motor: Option<bool>,
     /// Al empezar: la base del freno, si ya estaba echado, y cuántas órdenes había puestas.
     empieza: (f64, bool, usize),
 }
