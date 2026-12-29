@@ -1272,7 +1272,7 @@ impl Estado {
         }
     }
 
-    #[cfg(feature = "repaso-noche")]
+    #[cfg(any(test, feature = "repaso-noche"))]
     fn hereda(
         &mut self,
         monedas: &[String],
@@ -2576,7 +2576,6 @@ pub(super) mod pruebas_cola {
         (ms, 1, [precio, cantidad, 0.0, 0.0])
     }
 
-    #[cfg(feature = "repaso-noche")]
     #[test]
     fn el_corto_heredado_ya_esta_valorado() {
         let b = bolsa(&[]);

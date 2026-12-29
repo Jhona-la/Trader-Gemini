@@ -276,15 +276,19 @@ fn publica(raiz: &Path, apuntes: &[Apunte]) -> Resultado<()> {
 }
 
 fn apunta(raiz: &Path, a: Apunte, anteriores: &mut Vec<Apunte>) -> Resultado<()> {
+    let mut retira = false;
     if a.par.is_none() {
         for previo in anteriores
             .iter_mut()
             .filter(|u| u.noche == a.noche && u.par.is_some())
         {
+            retira |= previo.estado != "retirada";
             previo.estado = "retirada".into();
         }
     }
+    // La misma exclusión no se apunta dos veces, salvo que retire una noche que estaba aceptada
     if a.par.is_none()
+        && !retira
         && anteriores
             .last()
             .is_some_and(|u| u.noche == a.noche && u.motivo == a.motivo && u.par.is_none())

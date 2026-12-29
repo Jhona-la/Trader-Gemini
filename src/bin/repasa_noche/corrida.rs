@@ -596,7 +596,7 @@ pub(super) fn con_escalon(
                 }
             }
         }
-        let (Some(&(desde, dinero, posiciones)), Some(&(hasta, _, finales))) =
+        let (Some(&(desde, dinero, posiciones)), Some(&(hasta, acaba, finales))) =
             (datos.first(), datos.last())
         else {
             continue;
@@ -639,6 +639,13 @@ pub(super) fn con_escalon(
         }
         let inicial = registro.inicial.clone();
         let (volumen, ganado) = registro.concilia(desde, hasta, posiciones, finales)?;
+        // El freno mira la cuenta entera. Si con lo que puso o quitó el otro motor pudo cambiar, no se puede repetir
+        let otro = acaba - dinero - ganado;
+        let peor = datos.iter().map(|d| d.1).fold(f64::INFINITY, f64::min);
+        let piso = base.max(dinero) * (1. - o.numero::<f64>("FRENO")?.unwrap_or(0.05));
+        if otro.abs() > 0.01 && peor - otro.max(0.) <= piso {
+            return Err("el freno del día dependió del otro motor".into());
+        }
         if huella(&ruta)? != evidencia {
             return Err("cambiaron los llenados".into());
         }
