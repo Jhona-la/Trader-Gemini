@@ -34,8 +34,25 @@ pub const SUELTA: f64 = 0.05;
 /// Las velas de una hora que trae cada contrato, hasta que cierra la bolsa.
 const DE_ANTES: usize = 337;
 const PASOS_POR_HORA: usize = (HORA_MS / CADA_MS) as usize;
-/// El golpe que ningún cierre ha traído: en lo que se queda el mercado, a las cuántas horas empieza a caer y cuántas tarda.
-const GOLPE: (f64, usize, f64) = (0.9, 20, 2.0);
+/// El golpe que ningún cierre ha traído: en lo que se queda el mercado, y a qué horas empieza y acaba de caer.
+const GOLPE: (f64, [usize; 2]) = (0.9, [14, 22]);
+/// Lo que le queda por caer tantos minutos antes de acabar, en partes del golpe. Es lo más que cayeron en ese rato 454 caídas de un
+/// diez por ciento en un día, de bitcoin y de ether entre 2018 y 2026: dos de cada tres, eso o menos. Con un golpe de cada 348 cierres
+/// ([`risk_engine::tamano_cartera`]), uno peor que éste viene menos de una vez en veinte años, que es lo que se acepta. Lo peor llega al
+/// final, como en ellas: a la mitad le faltaban menos de cuatro partes de diez. PALANCA_QUE_SALE_SOLA_20261228.md.
+const LE_QUEDA: [(f64, f64); 11] = [
+    (0.0, 0.0),
+    (1.0, 0.27),
+    (2.0, 0.31),
+    (5.0, 0.37),
+    (10.0, 0.43),
+    (15.0, 0.47),
+    (30.0, 0.55),
+    (60.0, 0.66),
+    (120.0, 0.76),
+    (240.0, 0.86),
+    (480.0, 1.0),
+];
 
 /// Lo que se negoció de golpe a un precio.
 struct Trato {
@@ -121,9 +138,18 @@ type Desde<'a, T> = &'a [(usize, T)];
 
 /// Por cuánto multiplica el golpe un precio de ese momento: `cae` es cuánto se mueve éste con todos.
 fn golpe(ms: u64, cae: f64) -> f64 {
-    let (queda, hora, dura) = GOLPE;
-    let va = (ms as f64 / HORA_MS as f64 - hora as f64) / dura;
-    (cae * queda.ln() * va.clamp(0.0, 1.0)).exp()
+    let (queda, [_, acaba]) = GOLPE;
+    let faltan = (acaba as f64 * HORA_MS as f64 - ms as f64) / 60_000.0;
+    let i = LE_QUEDA.partition_point(|x| x.0 < faltan);
+    let le_queda = match (i.checked_sub(1), LE_QUEDA.get(i)) {
+        (None, _) => 0.0,
+        (_, None) => 1.0,
+        (Some(j), Some((hasta, mas))) => {
+            let (desde, menos) = LE_QUEDA[j];
+            menos + (mas - menos) * (faltan - desde) / (hasta - desde)
+        }
+    };
+    (cae * queda.ln() * (1.0 - le_queda)).exp()
 }
 
 /// Lee números seguidos de un archivo.
@@ -657,13 +683,13 @@ impl<'a> Visto<'a> {
         })
     }
 
-    /// El mismo cierre con el mercado cayendo un diez por ciento en dos horas, y cada contrato lo que le toque.
+    /// El mismo cierre con el mercado cayendo un diez por ciento, y cada contrato lo que le toque.
     pub fn con_golpe(&self) -> Resultado<Visto<'a>> {
         let mut cae = self.fotos[0].con_todos();
         cae.iter_mut().filter(|x| x.is_nan()).for_each(|x| *x = 1.0);
         let mut visto = self.cierre.pasa(self.sabe.as_ref(), cae)?;
         // Hasta entonces es lo mismo
-        let igual = GOLPE.1 * PASOS_POR_HORA;
+        let igual = GOLPE.1[0] * PASOS_POR_HORA;
         visto.dicen = self.dicen[..igual].to_vec();
         visto.mueven = self.mueven[..igual].to_vec();
         let cambian = visto.dice(self.sabe.as_deref(), igual..visto.vistos.len(), 1)?;
@@ -1013,6 +1039,28 @@ mod pruebas {
         Arc::new(Aprendido::lee(&b).unwrap())
     }
 
+    /// El caso que debe fallar: que caiga antes de tiempo, a saltos o más de la cuenta.
+    #[test]
+    fn el_golpe_cae_cada_vez_mas_deprisa() {
+        let minuto = |m: f64| (m * 60_000.0) as u64;
+        let caido = |m: f64| golpe(minuto(m), 1.0).ln() / 0.9f64.ln();
+        let acaba = 22.0 * 60.0;
+        for (antes, va) in [
+            (1e3, 0.0),
+            (480.0, 0.0),
+            (90.0, 0.29),
+            (10.0, 0.57),
+            (0.5, 0.865),
+        ] {
+            assert!((caido(acaba - antes) - va).abs() < 1e-9, "{antes}");
+        }
+        assert_eq!([0.0, 1.0, 1e3].map(|m| caido(acaba + m)), [1.0; 3]);
+        // A quien se mueve al revés que todos, le sube
+        assert!(golpe(minuto(acaba), -0.5) > 1.05);
+        let va: Vec<_> = (0..=480).map(|m| caido(840.0 + f64::from(m))).collect();
+        assert!(va.is_sorted());
+    }
+
     /// El caso que debe fallar: el golpe llega con la cartera inclinada, y el repaso no suelta lo que el programa sí soltaría.
     #[test]
     fn en_el_golpe_se_suelta_y_las_cuentas_casan() {
@@ -1026,7 +1074,7 @@ mod pruebas {
             ..Default::default()
         };
         // Comprado de diez, dos veces la cuenta entre todos
-        let k = 21 * PASOS_POR_HORA;
+        let k = 22 * PASOS_POR_HORA;
         let mut lleva = cierre.cuenta.clone();
         lleva.patrimonio = 5e3;
         for (i, p) in visto.cuentan.iter().zip(visto.paso(k)).take(10) {
@@ -1034,7 +1082,7 @@ mod pruebas {
         }
         let ya = |v: &Visto| {
             let mut vivos = v.vivos(&v.fotos, &ajustes);
-            v.decide(&mut vivos[21], k, &lleva).unwrap().ya.len()
+            v.decide(&mut vivos[22], k, &lleva).unwrap().ya.len()
         };
         assert!(ya(&visto) == 0 && ya(&golpe) > 0);
         let corrida = |suelta| Corrida {
@@ -1478,10 +1526,10 @@ mod pruebas {
         ];
         let (sin, con) = (visto.caminos(&maneras), visto.con_golpe().unwrap());
         let golpe = con.caminos(&maneras);
-        // Cuarenta y nueve horas en veinte trozos: los ocho primeros acaban antes de las veinte
+        // Cuarenta y nueve horas en veinte trozos: los cinco primeros acaban antes de las catorce
         for (a, b) in sin.iter().zip(&golpe) {
-            assert_eq!(a.trozos[..8], b.trozos[..8]);
-            assert_ne!(a.trozos[8..], b.trozos[8..]);
+            assert_eq!(a.trozos[..5], b.trozos[..5]);
+            assert_ne!(a.trozos[5..], b.trozos[5..]);
         }
         let cae: Vec<_> = (con.paso(30 * PASOS_POR_HORA).iter())
             .zip(visto.paso(30 * PASOS_POR_HORA))
@@ -1490,8 +1538,8 @@ mod pruebas {
         let media = cae.iter().sum::<f64>() / cae.len() as f64;
         assert!((0.88..0.92).contains(&media), "{cae:?}");
         assert_eq!(
-            con.dicen[..20 * PASOS_POR_HORA],
-            visto.dicen[..20 * PASOS_POR_HORA]
+            con.dicen[..14 * PASOS_POR_HORA],
+            visto.dicen[..14 * PASOS_POR_HORA]
         );
         assert_ne!(
             con.dicen[21 * PASOS_POR_HORA],
