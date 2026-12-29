@@ -1224,21 +1224,56 @@ fn lo_que_gana_el_otro_motor_no_es_de_la_noche() -> Resultado<()> {
         let e = r.unwrap_err().to_string();
         assert!(e.contains(que), "{e}");
     };
-    // El freno, al 5 %, mira la cuenta entera: con lo del otro motor pudo saltar de más, o de menos
+    // El freno mira la cuenta entera: con lo del otro motor pudo saltar de más, o de menos. A catorce veces y sin decir nada se
+    // aguanta un 10 %, y el suelo manda si está más alto
     let salida = fs::read_to_string(&ruta)?;
-    for (cuenta, venta, vale) in [
-        ("950.0100", 60., true),
-        ("950.0000", 60., false),
-        ("1010.0000", 0.01, false),
-        ("1000.0000", 49., true),
+    let configuracion = salidas.join("configuracion.json");
+    let config: Value = lee_json(&configuracion)?;
+    for (opcion, casos) in [
+        (
+            None,
+            [
+                ("900.0100", 60., true),
+                ("900.0000", 60., false),
+                ("1010.0000", 0.01, true),
+            ],
+        ),
+        (
+            Some(("TG_CARTERA_FRENO", "0.05")),
+            [
+                ("950.0100", 60., true),
+                ("950.0000", 60., false),
+                ("1010.0000", 0.01, false),
+            ],
+        ),
+        (
+            Some(("TG_CARTERA_SUELO", "960")),
+            [
+                ("960.0100", 60., true),
+                ("960.0000", 60., false),
+                ("1000.0000", 49., true),
+            ],
+        ),
     ] {
-        fs::write(&ruta, salida.replace("990.0000", cuenta))?;
-        let r = lee(&|x| x["ejecuciones"][1][5] = json!(venta));
-        match vale {
-            true => assert_eq!(r?, 950. + venta),
-            false => dice(r, "freno del día"),
+        let mut c = config.clone();
+        if let Some((k, v)) = opcion {
+            c["entorno"][k] = json!(v);
+        }
+        guarda_json(&configuracion, &c)?;
+        let o = corrida::Opciones::lee(&configuracion, &salidas)?;
+        for (cuenta, venta, vale) in casos {
+            fs::write(&ruta, salida.replace("990.0000", cuenta))?;
+            let mut x = original.clone();
+            x["ejecuciones"][1][5] = json!(venta);
+            guarda_json(&archivo, &x)?;
+            let r = corrida::lectura(&salidas, &o, inicio, fin).map(|l| l.final_real);
+            match vale {
+                true => assert_eq!(r?, 950. + venta),
+                false => dice(r, "freno del día"),
+            }
         }
     }
+    guarda_json(&configuracion, &config)?;
     fs::write(&ruta, salida)?;
     // Compra dos a 50, cuesta diez centavos, paga un 1 % a las ocho, vende una a 60 y acaba con otra, que está a 58
     let ocho = inicio / DIA * DIA + 8 * HORA + 3;

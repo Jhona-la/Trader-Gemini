@@ -35,15 +35,16 @@ async fn red_muda_y_giro_hace_dos_segundos() {
     assert!(p.consulta.contains("positionSide=SHORT"));
     assert!(pedidos.iter().all(Pedido::no_abre));
     let alta = primero(&mut motor());
-    let privada = oido::abre(&canal.privada);
-    assert!(privada.admite_salida(p));
-    let parcial = Pedido::cierre(S, -0.1, 21, Some(reglas_prueba())).unwrap();
-    assert!(privada.admite_salida(&parcial));
-    let exceso = Pedido::cierre(S, -0.4, 22, Some(reglas_prueba())).unwrap();
-    assert!(!privada.admite_salida(&exceso));
-    assert!(!privada.admite_salida(&viejo));
-    assert!(!privada.admite_salida(&alta));
-    drop(privada);
+    {
+        let privada = oido::abre(&canal.privada);
+        assert!(privada.admite_salida(p));
+        let parcial = Pedido::cierre(S, -0.1, 21, Some(reglas_prueba())).unwrap();
+        assert!(privada.admite_salida(&parcial));
+        let exceso = Pedido::cierre(S, -0.4, 22, Some(reglas_prueba())).unwrap();
+        assert!(!privada.admite_salida(&exceso));
+        assert!(!privada.admite_salida(&viejo));
+        assert!(!privada.admite_salida(&alta));
+    }
     advance(Duration::from_secs(1)).await;
     assert!(!oido::abre(&canal.privada).admite_salida(p));
     oido::abre(&canal.privada).latido();

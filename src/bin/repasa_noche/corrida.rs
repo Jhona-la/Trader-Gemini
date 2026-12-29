@@ -244,6 +244,7 @@ impl Opciones {
             tamano_bolsa: Some(self.tamano()?),
             tope: self.numero("TOPE")?,
             freno: self.numero("FRENO")?,
+            suelo: self.numero("SUELO")?,
             referencia: Some((c.desde / DIA, c.base)),
             aprendido: sabe.as_ref(),
             semana: Some(&semana),
@@ -642,7 +643,8 @@ pub(super) fn con_escalon(
         // El freno mira la cuenta entera. Si con lo que puso o quitó el otro motor pudo cambiar, no se puede repetir
         let otro = acaba - dinero - ganado;
         let peor = datos.iter().map(|d| d.1).fold(f64::INFINITY, f64::min);
-        let piso = base.max(dinero) * (1. - o.numero::<f64>("FRENO")?.unwrap_or(0.05));
+        let (freno, suelo) = (o.numero("FRENO")?, o.numero("SUELO")?);
+        let piso = cartera::piso_del_dia(base.max(dinero), freno, o.tamano()?, suelo);
         if otro.abs() > 0.01 && peor - otro.max(0.) <= piso {
             return Err("el freno del día dependió del otro motor".into());
         }

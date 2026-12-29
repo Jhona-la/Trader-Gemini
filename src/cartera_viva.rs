@@ -1393,6 +1393,11 @@ fn queda(tamano: f64) -> f64 {
     1.0 - (0.05 * tamano).min(0.10)
 }
 
+/// Con cuánto dinero salta el freno del día: lo que queda de la `base` si nadie dice cuánto se aguanta, y nunca por debajo del suelo.
+pub fn piso_del_dia(base: f64, freno: Option<f64>, tamano: f64, suelo: Option<f64>) -> f64 {
+    (base * freno.map_or_else(|| queda(tamano), |x| 1.0 - x)).max(suelo.unwrap_or(0.0))
+}
+
 impl Cuenta {
     fn actualizar_riesgo(
         &mut self,
@@ -5321,9 +5326,8 @@ impl Motor {
     /// Por debajo de esto se cierra todo: lo del día o el suelo, lo que llegue antes.
     fn piso(&self) -> Option<f64> {
         let d = &self.registro.diario;
-        let parte = self.freno.map_or_else(|| queda(self.tamano), |x| 1. - x);
         let base = d.inicio.filter(|_| !d.frenada)?;
-        Some((base * parte).max(self.suelo.unwrap_or(0.0)))
+        Some(piso_del_dia(base, self.freno, self.tamano, self.suelo))
     }
 
     fn toca_volver(&self, ahora: u64) -> bool {
