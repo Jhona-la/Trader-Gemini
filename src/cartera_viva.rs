@@ -4564,6 +4564,13 @@ struct Motor {
 }
 
 impl Motor {
+    // La decisión y el último control de envío deben mirar las mismas sesiones.
+    fn cambiar_ajustes(&self, actuales: &mut cerrada::Ajustes, nuevos: &cerrada::Ajustes) {
+        let mut comun = oido::abre(&self.comun);
+        actuales.clone_from(nuevos);
+        comun.aperturas = actuales.aperturas.clone();
+    }
+
     fn nuevo(registro: Registro, ahora: u64) -> Self {
         let seguimiento = registro
             .pendientes
@@ -6495,7 +6502,7 @@ async fn vigilar<B: Bolsa>(
             vuelta = None;
             if let Receta::Bolsa(a) = &mut receta {
                 let mas = !a.quita.is_subset(&p.ajustes.quita);
-                *a = p.ajustes.clone();
+                motor.cambiar_ajustes(a, &p.ajustes);
                 por_precio = b
                     .canal()
                     .filter(|_| config.cada_precio && a.semana.is_some() && a.en_uno.is_some());
