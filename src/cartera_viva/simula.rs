@@ -70,6 +70,8 @@ impl Orden {
 /// Lo que se ha movido, para la cuenta del final. En dólares.
 #[derive(Default, Debug)]
 struct Suma {
+    #[cfg(feature = "repaso-noche")]
+    volumen: std::collections::BTreeMap<usize, f64>,
     esperando: f64,
     cruzando: f64,
     comisiones: f64,
@@ -1032,6 +1034,10 @@ impl Estado {
             -hecho
         };
         let importe = hecho * precio;
+        #[cfg(feature = "repaso-noche")]
+        {
+            *self.suma.volumen.entry(o.moneda).or_default() += importe;
+        }
         let m = &mut self.medidas;
         if let Some(d) = &mut m.diario {
             let v = &mut d.filas[d.vivas[&id]].4;
@@ -1694,7 +1700,7 @@ pub async fn repasa_bolsa(
     dinero: f64,
     paradas: bool,
     mut config: Configuracion<'_>,
-) -> Resultado<(u64, u64, f64, u64)> {
+) -> Resultado<(u64, u64, f64, u64, std::collections::BTreeMap<String, f64>)> {
     config.limites()?;
     if desde < 440 * HORA_MS
         || !config.bolsa
@@ -1749,7 +1755,13 @@ pub async fn repasa_bolsa(
     {
         return Err("simulación sin decisiones continuas o sin valoración al corte".into());
     }
-    Ok((b.t0, e.ms, fin, m.decisiones.iter().sum()))
+    let volumen = e
+        .suma
+        .volumen
+        .iter()
+        .map(|(&i, &v)| (b.monedas[i].clone(), v))
+        .collect();
+    Ok((b.t0, e.ms, fin, m.decisiones.iter().sum(), volumen))
 }
 
 #[cfg(test)]

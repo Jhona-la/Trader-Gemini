@@ -56,11 +56,13 @@ impl Plan {
             return Err("libro demasiado grande".into());
         }
         let datos = fs::read(ruta)?;
-        let (quita, candidatas, escalon) = dirige::candidatas(&datos, c.dinero)?;
         let origen = lee_json::<Fuente>(config)
             .map_err(|_| "CONFIGURACION requiere origen_de_verdad igual a cinta o cuenta")?
             .origen_de_verdad;
         let mut original = o.repartidor()?.ok_or("falta la regla operada firmada")?;
+        let publicada = original.origen_noche();
+        let saldo = publicada.as_ref().map_or(c.dinero, |p| p.0);
+        let (quita, candidatas, mut escalon) = dirige::candidatas(&datos, saldo)?;
         let textos: Vec<_> = candidatas.iter().map(|r| r.1.as_str()).collect();
         let (parte, titular, ensayos) = Arc::get_mut(&mut original)
             .ok_or("repartidor ya en uso")?
@@ -71,6 +73,12 @@ impl Plan {
                 &textos,
                 o.texto("BOLSA_CADA_PRECIO") == Some("1"),
             )?;
+        if let Some((umbral, id)) = publicada {
+            if !original.es_unica() || umbral != escalon || candidatas[titular].0 != id {
+                return Err("titular o escalón de origen incorrecto".into());
+            }
+            escalon = 0.;
+        }
         let reglas = candidatas.into_iter().map(|r| r.0).zip(ensayos).collect();
         Ok(Self {
             original,
@@ -108,17 +116,14 @@ impl Plan {
             }
             if i == self.titular && self.parte > 0. {
                 operada = Some(regla.clone());
-                let real = match self.origen {
-                    Origen::Cinta => sim,
-                    Origen::Cuenta => {
-                        let expuesto = c.dinero * self.parte;
-                        ((expuesto + (c.final_real - c.dinero)) / expuesto).ln()
+                if self.origen == Origen::Cuenta {
+                    let expuesto = c.dinero * self.parte;
+                    let real = ((expuesto + (c.final_real - c.dinero)) / expuesto).ln();
+                    if !real.is_finite() {
+                        return Err("cuenta sin rendimiento logarítmico válido".into());
                     }
-                };
-                if !real.is_finite() {
-                    return Err("cuenta sin rendimiento logarítmico válido".into());
+                    de_verdad = Some(real);
                 }
-                de_verdad = Some(real);
             }
             filas.push(Fila {
                 regla: regla.clone(),
@@ -165,7 +170,7 @@ impl Sesion {
 
     pub(super) fn coteja(&self, ruta: &Path, config: &Path) -> Resultado<()> {
         if huella(ruta)? != self.libro_sha256 {
-            return Err("cambió el libro, se conserva la fecha anterior".into());
+            return Err("cambió el libro".into());
         }
         if lee_json::<Fuente>(config)?.origen_de_verdad != self.origen_de_verdad {
             return Err("cambió el origen del resultado observado".into());
@@ -177,6 +182,10 @@ impl Sesion {
         let saldo = p.lectura.dinero;
         let fecha = &p.simulacion.identidad.noche;
         let mut grupo = String::new();
+        let origen = match self.origen {
+            Origen::Cuenta => "cuenta",
+            Origen::Cinta => "cinta",
+        };
         for f in &self.filas {
             let real = self
                 .de_verdad
@@ -185,7 +194,7 @@ impl Sesion {
                 .unwrap_or_default();
             let sim = (f.patrimonio / saldo).ln();
             grupo.push_str(&format!(
-                "{fecha};noche;{saldo};{};{};{real};{sim}\n",
+                "{fecha};noche;{saldo};{};{};{real};{sim};{origen}\n",
                 self.parte, f.regla
             ));
         }
@@ -207,7 +216,11 @@ pub(super) fn tabla(raiz: &Path) -> Resultado<String> {
 // El diario se confirma primero. Si se corta entre archivos, repetir recupera la tabla.
 pub(super) fn publica(raiz: &Path, apuntes: &[Apunte]) -> Resultado<()> {
     let mut grupos = BTreeMap::new();
-    for p in apuntes.iter().filter_map(|a| a.par.as_ref()) {
+    for p in apuntes
+        .iter()
+        .filter(|a| a.estado == "aceptada")
+        .filter_map(|a| a.par.as_ref())
+    {
         if let Some(s) = &p.sesion {
             let dia = &p.simulacion.identidad.noche;
             grupos.insert((dia.clone(), "noche".to_owned()), s.grupo(p));
@@ -221,7 +234,11 @@ pub(super) fn publica(raiz: &Path, apuntes: &[Apunte]) -> Resultado<()> {
         if lineas.next() != Some(dirige::CABECERA) {
             return Err("cabecera de SESIONES.csv desconocida".into());
         }
-        let propias: BTreeSet<_> = grupos.keys().cloned().collect();
+        let propias: BTreeSet<_> = apuntes
+            .iter()
+            .filter(|a| a.par.as_ref().is_some_and(|p| p.sesion.is_some()))
+            .map(|a| (a.noche.clone(), "noche".to_owned()))
+            .collect();
         for linea in lineas {
             let mut campos = linea.split(';');
             let clave = (
@@ -229,7 +246,7 @@ pub(super) fn publica(raiz: &Path, apuntes: &[Apunte]) -> Resultado<()> {
                 campos.next().unwrap_or("").to_owned(),
             );
             if !propias.contains(&clave) {
-                if campos.count() != 5 || !matches!(clave.1.as_str(), "noche" | "cierre") {
+                if campos.count() != 6 || !matches!(clave.1.as_str(), "noche" | "cierre") {
                     return Err("fila ajena incompleta en SESIONES.csv".into());
                 }
                 let grupo = grupos.entry(clave).or_default();
@@ -243,7 +260,7 @@ pub(super) fn publica(raiz: &Path, apuntes: &[Apunte]) -> Resultado<()> {
         csv.push_str(&grupo);
     }
     if anterior != csv {
-        write_atomic(&ruta, csv.as_bytes())?;
+        disco::escribe(&ruta, csv.as_bytes())?;
     }
     Ok(())
 }

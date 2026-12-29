@@ -479,13 +479,14 @@ impl Hora {
             .flatten()
             .flat_map(|x| x.to_le_bytes())
             .collect();
-        write_atomic(&libro, &bytes)?;
+        disco::escribe(&libro, &bytes)?;
         drop(bytes);
         let bytes: Vec<u8> = self.indice.iter().flat_map(|x| x.to_le_bytes()).collect();
-        write_atomic(&indice, &bytes)?;
+        disco::escribe(&indice, &bytes)?;
         fs::create_dir_all(carpeta.join("cola"))?;
         let tmp = cola.with_extension("parte");
         {
+            disco::reserva(260_000_000)?;
             let mut z = zip::ZipWriter::new(BufWriter::new(fs::File::create(&tmp)?));
             let opciones = opciones_zip();
             z.start_file("cola.bin", opciones)?;
@@ -661,7 +662,7 @@ pub(super) fn selecciona(
                 elegido.extend_from_slice(f);
             }
         }
-        write_atomic(&nueva, &elegido)?;
+        disco::escribe(&nueva, &elegido)?;
     }
     fs::create_dir_all(destino.join("cola"))?;
     let temporal = c.with_extension("parte");
@@ -673,6 +674,7 @@ pub(super) fn selecciona(
         let mut cabecera = [0; 3608];
         r.read_exact(&mut cabecera)?;
         cabecera[4..8].copy_from_slice(&n.to_le_bytes());
+        disco::reserva(260_000_000)?;
         let mut w = zip::ZipWriter::new(BufWriter::new(fs::File::create(&temporal)?));
         w.start_file("cola.bin", opciones_zip())?;
         w.write_all(&cabecera)?;

@@ -306,6 +306,10 @@ fn escenario(raiz: &Path, caso: Caso) -> Resultado<NaiveDate> {
             "BOLSA CUENTA {t} patrimonio={dinero}.0000 posiciones=0\n"
         ));
     }
+    guarda_json(
+        &salidas.join(format!("llenados-{desde}.json")),
+        &json!({"desde":desde,"hasta":hasta-MINUTO,"inicial":{},"cierre":{},"ordenes":[],"ejecuciones":[]}),
+    )?;
     fs::write(salidas.join("salida_20260913_190000.txt"), texto)?;
     if caso == Caso::Completa {
         graba(&grabacion, desde, hasta)?;
@@ -369,7 +373,10 @@ fn noche_inventada_detecta_capital_incorrecto_doble_apunte_y_corte_al_publicar()
         .unwrap_err()
         .to_string()
         .contains("no son la misma noche"));
-    assert_eq!(csv, fs::read_to_string(dir.join("pares.csv"))?);
+    assert_eq!(
+        fs::read_to_string(dir.join("pares.csv"))?.lines().count(),
+        1
+    );
     Ok(())
 }
 
@@ -418,6 +425,7 @@ fn una_simulacion_ajena_con_el_mismo_dinero_y_modelo_no_se_empareja() {
         version: VERSION.into(),
     };
     let mut s = Simulacion {
+        volumen: BTreeMap::new(),
         identidad: id.clone(),
         patrimonio: 1000.,
         decisiones: 123,
@@ -674,14 +682,14 @@ fn la_cinta_llega_a_dirige_y_una_fecha_se_conserva() -> Resultado<()> {
     let mut lineas = csv.lines();
     assert_eq!(
         lineas.next(),
-        Some("día;tipo;saldo;parte;regla;de_verdad;simulado")
+        Some("día;tipo;saldo;parte;regla;de_verdad;simulado;origen")
     );
     let filas: Vec<_> = lineas.map(|l| l.split(';').collect::<Vec<_>>()).collect();
     assert_eq!(filas.len(), 3);
     for f in &filas {
-        assert_eq!(f.len(), 7);
+        assert_eq!(f.len(), 8);
         assert_eq!(&f[..4], ["2026-09-14", "noche", "1000", "1"]);
-        assert_eq!(f[5], if f[4] == "larga" { f[6] } else { "" });
+        assert_eq!((f[5], f[7]), ("", "cinta"));
         assert_eq!(f[6], "0");
     }
     let diario_json = dir.join("repaso.jsonl");
@@ -699,7 +707,7 @@ fn la_cinta_llega_a_dirige_y_una_fecha_se_conserva() -> Resultado<()> {
     ])?;
     let decisiones = fs::read_to_string(destino.join("decisiones.jsonl"))?;
     let primera: Value = serde_json::from_str(decisiones.lines().next().unwrap())?;
-    assert_eq!(primera["observacion"]["operada"], "larga");
+    assert!(primera["observacion"].is_null());
     assert_eq!(primera["pruebas"].as_array().unwrap().len(), 2);
     assert!(destino.join("regla.json").is_file());
     // Repetición limpia y recuperación de una escritura incompleta.
@@ -709,7 +717,7 @@ fn la_cinta_llega_a_dirige_y_una_fecha_se_conserva() -> Resultado<()> {
     pasada(&raiz, noche, Some(&libro))?;
     assert_eq!(csv, fs::read_to_string(&tabla)?);
     assert_eq!(diario(&dir)?.len(), 1);
-    let cierre = "2026-09-11;cierre;1000;1;festivo;0;0\n";
+    let cierre = "2026-09-11;cierre;1000;1;festivo;0;0;cuenta\n";
     let csv = csv.replacen('\n', &format!("\n{cierre}"), 1);
     fs::write(&tabla, &csv)?;
     pasada(&raiz, noche, Some(&libro))?;
@@ -718,7 +726,7 @@ fn la_cinta_llega_a_dirige_y_una_fecha_se_conserva() -> Resultado<()> {
     guarda_json(&libro, &l)?;
     let error = pasada(&raiz, noche, Some(&libro)).unwrap_err();
     assert!(error.to_string().contains("cambió el libro"));
-    assert_eq!(csv, fs::read_to_string(&tabla)?);
+    assert!(!fs::read_to_string(&tabla)?.contains(";noche;"));
     assert_eq!(diario(&dir)?.iter().filter(|a| a.par.is_some()).count(), 1);
     Ok(())
 }
@@ -814,6 +822,7 @@ fn si_falla_la_ultima_no_sale_media_sesion_y_con_parte_cero_no_hay_real() -> Res
     let c = corrida::lectura(&raiz.join("salidas"), &o, desde, hasta)?;
     let p = sesiones::Plan::lee(&libro, &ruta, &o, &c)?;
     let s = Simulacion {
+        volumen: BTreeMap::new(),
         identidad: Identidad::nueva(noche, &c, &o, "inventado"),
         patrimonio: 1000.,
         decisiones: 2,
@@ -875,10 +884,252 @@ fn el_escalon_anunciado_y_el_de_la_cuenta_deben_coincidir() -> Resultado<()> {
     assert!(e.to_string().contains("escalón anunciado"));
     let dir = raiz.join("repaso");
     fs::create_dir(&dir)?;
-    let anterior = format!("{}\n{noche};noche;1000;1;ajena;0;0\n", dirige::CABECERA);
+    let anterior = format!(
+        "{}\n{noche};noche;1000;1;ajena;0;0;cuenta\n",
+        dirige::CABECERA
+    );
     fs::write(dir.join("SESIONES.csv"), &anterior)?;
     let e = pasada(&raiz, noche, Some(&raiz.join("LIBRO.json"))).unwrap_err();
     assert!(e.to_string().contains("se conserva"));
     assert_eq!(fs::read_to_string(dir.join("SESIONES.csv"))?, anterior);
+    Ok(())
+}
+
+#[test]
+fn origen_hasta_el_director() -> Resultado<()> {
+    let raiz = temporal()?;
+    let noche = escenario(&raiz, Caso::Completa)?;
+    let libro = raiz.join("LIBRO.json");
+    let l = libro_de_prueba();
+    guarda_json(&libro, &l)?;
+    declara(
+        &raiz,
+        json!({"reglas":[l["noche"][0]["reglas"][1]["texto"]]}),
+        "cuenta",
+    )?;
+    pasada(&raiz, noche, Some(&libro))?;
+    let tabla = raiz.join("repaso/SESIONES.csv");
+    let destino = raiz.join("decision");
+    let args = [
+        libro.display().to_string(),
+        tabla.display().to_string(),
+        destino.display().to_string(),
+        "1010".into(),
+        "1100".into(),
+    ];
+    dirige::ejecutar(&args)?;
+    let diario = fs::read_to_string(destino.join("decisiones.jsonl"))?;
+    let fila: Value = serde_json::from_str(diario.lines().next().unwrap())?;
+    let o = &fila["observacion"];
+    assert_eq!(format!("{:.6}", o["real"].as_f64().unwrap()), "0.009950");
+    assert_eq!(o["simulado"], 0.0);
+    let falsa = fs::read_to_string(&tabla)?.replace(";cuenta", ";cinta");
+    let copia = raiz.join("falsa.csv");
+    fs::write(&copia, falsa)?;
+    let mut args = args;
+    args[1] = copia.display().to_string();
+    assert!(dirige::ejecutar(&args)
+        .unwrap_err()
+        .to_string()
+        .contains("real sin cuenta"));
+    Ok(())
+}
+
+#[test]
+fn falta_una_compra_con_patrimonio_igual() -> Resultado<()> {
+    let raiz = temporal()?;
+    let noche = escenario(&raiz, Caso::Completa)?;
+    let salidas = raiz.join("salidas");
+    let ruta = salidas.join("salida_20260913_190000.txt");
+    fs::write(
+        &ruta,
+        fs::read_to_string(&ruta)?.replace("1010.0000", "1000.0000"),
+    )?;
+    let (inicio, fin) = corrida::ventana(noche)?;
+    let archivo = salidas.join(format!("llenados-{inicio}.json"));
+    let mut x: Value = lee_json(&archivo)?;
+    x["ordenes"] = json!([["X", "a", 2., 0.], ["X", "b", -2., 0.]]);
+    x["ejecuciones"] = json!([
+        [inicio + 1, "X", "a", "1", 2., 50., 0.],
+        [inicio + 2, "X", "b", "2", -2., 50., 0.]
+    ]);
+    let o = corrida::Opciones::lee(&salidas.join("configuracion.json"), &salidas)?;
+    let leer = || corrida::lectura(&salidas, &o, inicio, fin);
+    guarda_json(&archivo, &x)?;
+    let c = leer()?;
+    assert_eq!(c.dinero, c.final_real);
+    assert_eq!(c.volumen["X"], 200.);
+    x["ejecuciones"][1][3] = json!("1");
+    guarda_json(&archivo, &x)?;
+    assert!(leer().unwrap_err().to_string().contains("duplicada"));
+    x["ejecuciones"][1][3] = json!("2");
+    x["ordenes"][0][3] = json!(0.1);
+    guarda_json(&archivo, &x)?;
+    assert!(leer().unwrap_err().to_string().contains("costes"));
+    x["ordenes"][0][3] = json!(0.);
+    x["ejecuciones"].as_array_mut().unwrap().remove(0);
+    guarda_json(&archivo, &x)?;
+    assert!(leer()
+        .unwrap_err()
+        .to_string()
+        .contains("orden sin conciliar"));
+    Ok(())
+}
+
+#[test]
+fn tres_noches_en_dolares() -> Resultado<()> {
+    for (r, s, razon, error) in [
+        (300., 400., "0.750000", "-100.000000"),
+        (450., 300., "1.500000", "150.000000"),
+        (0., 0., "", "0.000000"),
+    ] {
+        let mut real = BTreeMap::from([("X".to_owned(), r)]);
+        let sim = BTreeMap::from([("X".to_owned(), s)]);
+        let (total, por) = compara_volumen(&real, &sim)?;
+        assert_eq!(
+            total.razon.map(|x| format!("{x:.6}")).unwrap_or_default(),
+            razon
+        );
+        assert_eq!(format!("{:.6}", por["X"].error_usd), error);
+        real.insert("Y".into(), 50.);
+        let (total, por) = compara_volumen(&real, &sim)?;
+        assert!(por["Y"].razon.is_none());
+        assert_eq!(total.real_usd, r + 50.);
+    }
+    Ok(())
+}
+
+#[test]
+fn revalidar_retira_ambas_vistas() -> Resultado<()> {
+    for cinta in [true, false] {
+        let raiz = temporal()?;
+        let noche = escenario(&raiz, Caso::Completa)?;
+        let libro = raiz.join("LIBRO.json");
+        let l = libro_de_prueba();
+        guarda_json(&libro, &l)?;
+        declara(
+            &raiz,
+            json!({"reglas":[l["noche"][0]["reglas"][1]["texto"]]}),
+            "cuenta",
+        )?;
+        let repetir = || pasada(&raiz, noche, Some(&libro));
+        repetir()?;
+        if cinta {
+            for clase in ["libros", "indice", "tratos"] {
+                for minuto in ["00", "30"] {
+                    let p = raiz.join(format!("grabacion/{clase}_20260914_04{minuto}.csv.gz"));
+                    fs::rename(&p, p.with_extension("ausente"))?;
+                }
+            }
+        } else {
+            let p = raiz.join("salidas/salida_20260913_190000.txt");
+            let mut t = fs::read_to_string(&p)?;
+            let i = t.rfind("1010.0000").unwrap();
+            t.replace_range(i..i + 4, "1011");
+            fs::write(p, t)?;
+        }
+        for _ in 0..2 {
+            assert!(repetir().is_err());
+            for nombre in ["pares.csv", "SESIONES.csv"] {
+                assert_eq!(
+                    fs::read_to_string(raiz.join("repaso").join(nombre))?
+                        .lines()
+                        .count(),
+                    1
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn dirige_regla_y_repaso_al_cruzar_700() -> Resultado<()> {
+    for (saldo, primero, ultimo, umbral) in [
+        ("699.99", "699.9900", "699.9900", 0.),
+        ("700", "700.0000", "700.0000", 700.),
+        ("700", "699.9900", "701.0000", 700.),
+    ] {
+        let raiz = temporal()?;
+        let noche = escenario(&raiz, Caso::Completa)?;
+        let libro = raiz.join("LIBRO.json");
+        let historia = raiz.join("historia.csv");
+        fs::write(&libro, include_bytes!("../../../tests/dirige/LIBRO.json"))?;
+        fs::write(
+            &historia,
+            include_bytes!("../../../tests/dirige/SESIONES.csv"),
+        )?;
+        let destino = raiz.join("publicacion");
+        dirige::ejecutar(&[
+            libro.display().to_string(),
+            historia.display().to_string(),
+            destino.display().to_string(),
+            saldo.into(),
+            "1100".into(),
+        ])?;
+        let regla: Value = lee_json(&destino.join("regla.json"))?;
+        assert_eq!(regla["origen_noche"][0], umbral);
+        assert_eq!(regla["reglas"][0]["desde"], 0);
+        declara(&raiz, regla.clone(), "cuenta")?;
+        let ruta = raiz.join("salidas/salida_20260913_190000.txt");
+        let t = fs::read_to_string(&ruta)?
+            .replace("patrimonio=1000.0000", &format!("patrimonio={primero}"))
+            .replace("patrimonio=1010.0000", &format!("patrimonio={ultimo}"))
+            .replace("reglas=2 quita=0", "reglas=1 quita=1");
+        let t = if primero != ultimo {
+            let mut lineas = String::new();
+            let mut pulsos = 0;
+            for linea in t.lines() {
+                if linea.starts_with("BOLSA CUENTA") {
+                    pulsos += 1;
+                }
+                let valor = if pulsos <= 405 { primero } else { ultimo };
+                lineas.push_str(&linea.replace(ultimo, valor));
+                lineas.push('\n');
+            }
+            lineas
+        } else {
+            t
+        };
+        fs::write(ruta, t)?;
+        pasada(&raiz, noche, Some(&libro))?;
+        let a: Value = lee_json(&raiz.join("repaso/repaso.jsonl"))?;
+        assert_eq!(
+            a["par"]["sesion"]["filas"][0]["regla"],
+            regla["origen_noche"][1]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn sin_sitio_en_cada_reemplazo_y_reintento() -> Resultado<()> {
+    for nombre in [
+        "repaso.jsonl",
+        "pares.csv",
+        "SESIONES.csv",
+        "confirmado.json",
+    ] {
+        let raiz = temporal()?;
+        let noche = escenario(&raiz, Caso::Completa)?;
+        let libro = raiz.join("LIBRO.json");
+        let l = libro_de_prueba();
+        guarda_json(&libro, &l)?;
+        declara(
+            &raiz,
+            json!({"reglas":[l["noche"][0]["reglas"][1]["texto"]]}),
+            "cuenta",
+        )?;
+        let dir = raiz.join("repaso");
+        let leer = || dirige::historia_confirmada(&dir.join("SESIONES.csv"));
+        disco::FALLO.set(nombre);
+        let fallo = pasada(&raiz, noche, Some(&libro));
+        disco::FALLO.set("");
+        assert!(fallo.unwrap_err().to_string().contains("sin sitio"));
+        assert!(leer().is_err());
+        pasada(&raiz, noche, Some(&libro))?;
+        assert_eq!(leer()?.lines().count(), 4);
+        assert_eq!(diario(&dir)?.len(), 1);
+    }
     Ok(())
 }

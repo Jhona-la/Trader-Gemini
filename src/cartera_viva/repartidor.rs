@@ -278,6 +278,9 @@ impl Cierra {
 #[serde(deny_unknown_fields)]
 pub struct Repartidor {
     #[serde(default)]
+    #[allow(dead_code)]
+    origen_noche: Option<(f64, String)>,
+    #[serde(default)]
     pub(super) quita: BTreeSet<String>,
     /// Con qué parte de la cuenta se trabaja con la bolsa abierta, y con cuál con ella cerrada: con la otra, como si no estuviera.
     /// Con cero no se abre nada, y lo que haya se va soltando como siempre.
@@ -383,6 +386,9 @@ impl Repartidor {
             if !m.vale() {
                 return Err("regla nocturna inválida".into());
             }
+            if self.origen_noche.is_some() {
+                m.desde = 0.;
+            }
             if m == activa && operada.replace(i).is_some() {
                 return Err("dos identificadores para la regla operada".into());
             }
@@ -391,6 +397,7 @@ impl Repartidor {
                 quita: self.quita.clone(),
                 pone: entera(),
                 caduca: None,
+                origen_noche: None,
                 reglas: vec![m],
                 cierres: vec![],
                 notas: self.notas.clone(),
@@ -398,6 +405,10 @@ impl Repartidor {
         }
         let i = operada.ok_or("la regla operada no figura en el escalón del libro")?;
         Ok((parte, i, reglas))
+    }
+
+    pub fn origen_noche(&self) -> Option<(f64, String)> {
+        self.origen_noche.clone()
     }
 
     pub fn es_unica(&self) -> bool {

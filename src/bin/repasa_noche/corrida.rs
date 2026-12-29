@@ -252,7 +252,8 @@ impl Opciones {
             ..Default::default()
         };
         // Un reloj, directorio, registro y Grabada nuevos incluso para dos reglas iguales.
-        let una = |r: Option<&std::sync::Arc<cartera::Repartidor>>| -> Resultado<(f64, u64)> {
+        type Ensayo = (f64, u64, BTreeMap<String, f64>);
+        let una = |r: Option<&std::sync::Arc<cartera::Repartidor>>| -> Resultado<Ensayo> {
             let trabajo = carpeta.join(format!("motor-{}", uuid::Uuid::now_v7()));
             fs::create_dir(&trabajo)?;
             let config = cartera::Configuracion {
@@ -261,7 +262,7 @@ impl Opciones {
                 repartidor: r,
                 ..comun
             };
-            let (desde, hasta, patrimonio, decisiones) =
+            let (desde, hasta, patrimonio, decisiones, volumen) =
                 tokio::runtime::Builder::new_current_thread()
                     .enable_time()
                     .start_paused(true)
@@ -277,22 +278,23 @@ impl Opciones {
             if (desde, hasta) != (c.desde, c.hasta) || decisiones == 0 || !patrimonio.is_finite() {
                 return Err("simulación incompleta o de otra noche".into());
             }
-            Ok((patrimonio, decisiones))
+            Ok((patrimonio, decisiones, volumen))
         };
         let s = match previa {
             Some(s) => s,
             None => {
-                let (patrimonio, decisiones) = una(regla.as_ref())?;
+                let (patrimonio, decisiones, volumen) = una(regla.as_ref())?;
                 Simulacion {
                     identidad: id.clone(),
                     patrimonio,
                     decisiones,
+                    volumen,
                 }
             }
         };
         s.coteja(id)?;
         let grupo = plan
-            .map(|p| p.compara(c, &s, |r| una(Some(r))))
+            .map(|p| p.compara(c, &s, |r| una(Some(r)).map(|(p, d, _)| (p, d))))
             .transpose()?;
         Ok((s, grupo))
     }
@@ -304,6 +306,8 @@ pub(super) struct Lectura {
     pub(super) hasta: u64,
     pub(super) dinero: f64,
     pub(super) final_real: f64,
+    pub(super) volumen: BTreeMap<String, f64>,
+    evidencia: String,
     muestras: usize,
     mayor_pausa_ms: u64,
     salida: String,
@@ -574,7 +578,7 @@ pub(super) fn con_escalon(
                 }
             }
         }
-        let (Some(&(desde, dinero, posiciones)), Some(&(hasta, final_real, _))) =
+        let (Some(&(desde, dinero, posiciones)), Some(&(hasta, final_real, finales))) =
             (datos.first(), datos.last())
         else {
             continue;
@@ -604,10 +608,19 @@ pub(super) fn con_escalon(
         {
             return Err("programa interrumpido: extremos o continuidad sin acreditar".into());
         }
-        if posiciones.is_some_and(|n| n > 0) {
+        if posiciones != Some(0) {
             return Err("posiciones heredadas sin precio inicial".into());
         }
+        let ruta = salidas.join(format!("llenados-{inicio}.json"));
+        let evidencia = huella(&ruta).map_err(|e| format!("sin evidencia de llenados: {e}"))?;
+        let registro: Registro = lee_json(&ruta)?;
+        let volumen = registro.concilia(desde, hasta, finales)?;
+        if huella(&ruta)? != evidencia {
+            return Err("cambiaron los llenados".into());
+        }
         elegida = Some(Lectura {
+            volumen,
+            evidencia,
             desde,
             hasta,
             dinero,
@@ -619,4 +632,82 @@ pub(super) fn con_escalon(
         });
     }
     elegida.ok_or_else(|| "no son la misma noche o faltan lecturas del programa".into())
+}
+
+// Cantidades con signo. El resumen por orden procede del extracto independiente.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Registro {
+    desde: u64,
+    hasta: u64,
+    inicial: BTreeMap<String, f64>,
+    cierre: BTreeMap<String, f64>,
+    ordenes: Vec<(String, String, f64, f64)>,
+    ejecuciones: Vec<(u64, String, String, String, f64, f64, f64)>,
+}
+impl Registro {
+    fn concilia(
+        self,
+        desde: u64,
+        hasta: u64,
+        finales: Option<usize>,
+    ) -> Resultado<BTreeMap<String, f64>> {
+        if (self.desde, self.hasta) != (desde, hasta)
+            || !self.inicial.is_empty()
+            || finales != Some(self.cierre.len())
+        {
+            return Err("inventario o intervalo sin acreditar".into());
+        }
+        let mut pendientes = BTreeMap::new();
+        for (s, o, q, coste) in self.ordenes {
+            if s.is_empty()
+                || o.is_empty()
+                || q == 0.
+                || pendientes.insert((s, o), (q, coste)).is_some()
+            {
+                return Err("orden inválida o repetida".into());
+            }
+        }
+        let mut vistos = BTreeSet::new();
+        let mut posiciones = BTreeMap::<String, f64>::new();
+        let mut volumen = BTreeMap::<String, f64>::new();
+        for (t, s, o, id, q, p, coste) in self.ejecuciones {
+            if t <= desde
+                || t > hasta
+                || id.is_empty()
+                || q == 0.
+                || p <= 0.
+                || !vistos.insert((s.clone(), id))
+            {
+                return Err("ejecución inválida o duplicada".into());
+            }
+            let (resto, gasto) = pendientes
+                .get_mut(&(s.clone(), o))
+                .ok_or("ejecución sin orden")?;
+            if resto.signum() != q.signum() {
+                return Err("lado contrario al de la orden".into());
+            }
+            *resto -= q;
+            *gasto -= coste;
+            *posiciones.entry(s.clone()).or_default() += q;
+            *volumen.entry(s).or_default() += q.abs() * p;
+        }
+        if pendientes
+            .values()
+            .any(|(q, c)| q.abs() > 1e-10 || c.abs() > 1e-10)
+        {
+            return Err("orden sin conciliar: faltan cantidades o costes".into());
+        }
+        posiciones.retain(|_, q| q.abs() > 1e-10);
+        if posiciones.len() != self.cierre.len()
+            || self
+                .cierre
+                .iter()
+                .any(|(s, q)| *q == 0. || posiciones.get(s).is_none_or(|x| (x - q).abs() > 1e-10))
+            || volumen.values().any(|v| !v.is_finite())
+        {
+            return Err("posición final sin explicar".into());
+        }
+        Ok(volumen)
+    }
 }

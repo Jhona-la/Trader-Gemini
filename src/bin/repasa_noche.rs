@@ -18,6 +18,8 @@ mod corrida;
 #[allow(dead_code)]
 #[path = "dirige.rs"]
 mod dirige;
+#[path = "repasa_noche/disco.rs"]
+mod disco;
 #[path = "repasa_noche/mercado.rs"]
 mod mercado;
 #[path = "repasa_noche/recursos.rs"]
@@ -36,7 +38,7 @@ type Resultado<T> = Result<T, Box<dyn std::error::Error>>;
 const MINUTO: u64 = 60_000;
 const HORA: u64 = 60 * MINUTO;
 const DIA: u64 = 24 * HORA;
-const VERSION: &str = "e640c935-noche-1";
+const VERSION: &str = "e640c935-noche-2";
 const ESTRATEGIA: &str = "bolsa_abierta";
 
 fn fecha_utc(t: u64) -> Resultado<NaiveDate> {
@@ -62,7 +64,7 @@ fn lee_json<T: DeserializeOwned>(p: &Path) -> Resultado<T> {
     )?)
 }
 fn guarda_json(p: &Path, x: &impl Serialize) -> Resultado<()> {
-    Ok(write_atomic(p, &serde_json::to_vec(x)?)?)
+    Ok(disco::escribe(p, &serde_json::to_vec(x)?)?)
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Clone)]
@@ -98,6 +100,7 @@ impl Identidad {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 struct Simulacion {
+    volumen: BTreeMap<String, f64>,
     identidad: Identidad,
     patrimonio: f64,
     decisiones: u64,
@@ -122,6 +125,8 @@ impl Simulacion {
 
 #[derive(Serialize, Deserialize)]
 struct Par {
+    total: Volumen,
+    por_contrato: BTreeMap<String, Volumen>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sesion: Option<sesiones::Sesion>,
     simulacion: Simulacion,
@@ -150,7 +155,10 @@ fn empareja(
     if !de_verdad.is_finite() || !simulado.is_finite() {
         return Err("comparación no finita".into());
     }
+    let (total, por_contrato) = compara_volumen(&c.volumen, &s.volumen)?;
     Ok(Par {
+        total,
+        por_contrato,
         sesion: None,
         simulacion: s,
         lectura: c,
@@ -192,7 +200,11 @@ fn diario(raiz: &Path) -> Resultado<Vec<Apunte>> {
             if a.noche != id.noche || (c.desde, c.hasta) != (id.desde, id.hasta) {
                 return Err("no son la misma noche: el diario mezcla fechas o extremos UTC".into());
             }
-            if a.estado != "aceptada"
+            let (total, por) = compara_volumen(&c.volumen, &par.simulacion.volumen)?;
+            if total != par.total || por != par.por_contrato {
+                return Err("volumen incoherente".into());
+            }
+            if !matches!(a.estado.as_str(), "aceptada" | "retirada")
                 || c.dinero.to_string() != id.dinero
                 || par.mercado.huella != id.mercado
                 || id.estrategia != ESTRATEGIA
@@ -211,45 +223,66 @@ fn diario(raiz: &Path) -> Resultado<Vec<Apunte>> {
     Ok(apuntes)
 }
 
-// El JSONL es la fuente. Si hay un corte entre los dos reemplazos, se restaura el CSV
-// antes de decidir si hay trabajo. No se publican dos filas para la misma noche.
+// Sólo el manifiesto final confirma las vistas del diario.
 fn publica(raiz: &Path, apuntes: &[Apunte]) -> Resultado<()> {
     let mut filas = BTreeMap::new();
-    for p in apuntes.iter().filter_map(|a| a.par.as_ref()) {
+    for p in apuntes
+        .iter()
+        .filter(|a| a.estado == "aceptada")
+        .filter_map(|a| a.par.as_ref())
+    {
         let i = &p.simulacion.identidad;
         let fila = format!(
-            "{};{};{};{:.15};{:.15};{};{}\n",
-            i.noche, i.estrategia, i.dinero, p.de_verdad, p.simulado, i.aprendido, i.regla
+            "{};{};{};{:.15};{:.15};{};{};{:.6};{:.6};{:.6};{}\n",
+            i.noche,
+            i.estrategia,
+            i.dinero,
+            p.de_verdad,
+            p.simulado,
+            i.aprendido,
+            i.regla,
+            p.total.real_usd,
+            p.total.simulado_usd,
+            p.total.error_usd,
+            p.total.razon.map(|x| format!("{x:.6}")).unwrap_or_default()
         );
         if filas.insert((&i.noche, &i.estrategia), fila).is_some() {
             return Err("par repetido en el diario".into());
         }
     }
     let mut csv =
-        "noche;estrategia;dinero;de_verdad;simulado;aprendido_sha256;regla_sha256\n".to_owned();
+        "noche;estrategia;dinero;de_verdad;simulado;aprendido_sha256;regla_sha256;real_usd;simulado_usd;error_usd;razon\n".to_owned();
     for fila in filas.into_values() {
         csv.push_str(&fila);
     }
     let p = raiz.join("pares.csv");
     if !fs::read(&p).is_ok_and(|b| b == csv.as_bytes()) {
-        write_atomic(&p, csv.as_bytes())?;
+        disco::escribe(&p, csv.as_bytes())?;
     }
     Ok(())
 }
 
 fn apunta(raiz: &Path, a: Apunte, anteriores: &mut Vec<Apunte>) -> Resultado<()> {
+    if a.par.is_none() {
+        for previo in anteriores
+            .iter_mut()
+            .filter(|u| u.noche == a.noche && u.par.is_some())
+        {
+            previo.estado = "retirada".into();
+        }
+    }
     if a.par.is_none()
         && anteriores
             .last()
             .is_some_and(|u| u.noche == a.noche && u.motivo == a.motivo && u.par.is_none())
     {
-        return Ok(());
+        return publica(raiz, anteriores);
     }
     if let Some(viejo) = anteriores
         .iter_mut()
         .find(|u| u.noche == a.noche && u.par.is_some() && a.par.is_some())
     {
-        viejo.par = a.par;
+        *viejo = a;
     } else {
         anteriores.push(a);
     }
@@ -258,7 +291,7 @@ fn apunta(raiz: &Path, a: Apunte, anteriores: &mut Vec<Apunte>) -> Resultado<()>
         serde_json::to_writer(&mut lineas, x)?;
         lineas.push(b'\n');
     }
-    write_atomic(&raiz.join("repaso.jsonl"), &lineas)?;
+    disco::escribe(&raiz.join("repaso.jsonl"), &lineas)?;
     publica(raiz, anteriores)
 }
 
@@ -272,11 +305,7 @@ struct Trabajo<'a> {
 }
 
 impl Trabajo<'_> {
-    fn ejecuta(
-        &self,
-        publicos: &mut mercado::Publicos,
-        hecho: Option<&Par>,
-    ) -> Resultado<Option<Par>> {
+    fn ejecuta(&self, publicos: &mut mercado::Publicos, hecho: Option<&Par>) -> Resultado<Par> {
         let (inicio, fin) = corrida::ventana(self.noche)?;
         if fin > Utc::now().timestamp_millis() as u64 {
             return Err("la noche todavía no ha terminado".into());
@@ -293,18 +322,15 @@ impl Trabajo<'_> {
             }
             let s: Simulacion = lee_json(&ruta)?;
             s.coteja(&id)?;
-            if s.patrimonio != p.simulacion.patrimonio {
+            if firma(&s)? != firma(&p.simulacion)? {
                 return Err("cambió el resultado ya publicado".into());
             }
-            let Some(libro) = self.libro else {
-                return Ok(None);
-            };
             if let Some(sesion) = &p.sesion {
+                let libro = self.libro.ok_or("se requiere el libro anterior")?;
                 sesion.coteja(libro, self.configuracion)?;
-                return Ok(None);
             }
         }
-        if self.libro.is_some() {
+        if self.libro.is_some() && hecho.is_none_or(|p| p.sesion.is_none()) {
             let clave = format!("{};noche;", self.noche);
             if sesiones::tabla(self.carpeta)?
                 .lines()
@@ -345,6 +371,12 @@ impl Trabajo<'_> {
                 fin,
             ))?;
         let id = Identidad::nueva(self.noche, &c, &o, &m.huella);
+        if let Some(p) = hecho {
+            p.simulacion.coteja(&id)?;
+            if firma(&m)? != firma(&p.mercado)? {
+                return Err("cambió la cobertura".into());
+            }
+        }
         let operable = if m.filtrados > 0 {
             dir.join("seleccion")
         } else {
@@ -377,7 +409,7 @@ impl Trabajo<'_> {
         }
         let mut par = empareja(&id, c, s, m, o.texto("BOLSA_PARADA") == Some("1"))?;
         par.sesion = sesion;
-        Ok(Some(par))
+        Ok(par)
     }
 
     fn repasa(&self, publicos: &mut mercado::Publicos) -> Resultado<()> {
@@ -405,8 +437,9 @@ impl Trabajo<'_> {
             .truncate(false)
             .open(self.carpeta.join("repaso.lock"))?;
         bloqueo.try_lock().map_err(|_| "ya se está repasando")?;
+        disco::inicia(self.carpeta)?;
+        fs::File::create(self.carpeta.join("confirmado.json"))?.sync_all()?;
         let mut anteriores = diario(self.carpeta)?;
-        publica(self.carpeta, &anteriores)?;
         let noche = self.noche.to_string();
         let hecho = anteriores
             .iter()
@@ -417,8 +450,7 @@ impl Trabajo<'_> {
         }))
         .unwrap_or_else(|_| Err("falló la lectura o el simulador".into()));
         let (par, motivo) = match resultado {
-            Ok(None) => return self.publica_sesiones(&anteriores),
-            Ok(Some(p)) => (Some(p), None),
+            Ok(p) => (Some(p), None),
             Err(e) => (None, Some(e.to_string())),
         };
         let estado = if par.is_some() {
@@ -437,17 +469,33 @@ impl Trabajo<'_> {
             peticiones: publicos.pedidos,
         };
         apunta(self.carpeta, a, &mut anteriores)?;
+        if anteriores
+            .iter()
+            .any(|a| a.par.as_ref().is_some_and(|p| p.sesion.is_some()))
+        {
+            sesiones::publica(self.carpeta, &anteriores)?;
+        }
+        self.confirma()?;
         if let Some(m) = motivo {
             return Err(m.into());
         }
-        self.publica_sesiones(&anteriores)
-    }
-
-    fn publica_sesiones(&self, apuntes: &[Apunte]) -> Resultado<()> {
-        if self.libro.is_some() {
-            sesiones::publica(self.carpeta, apuntes)?;
-        }
         Ok(())
+    }
+    fn confirma(&self) -> Resultado<()> {
+        let tabla = self.carpeta.join("SESIONES.csv");
+        let sesiones = if tabla.try_exists()? {
+            Some(huella(&tabla)?)
+        } else {
+            None
+        };
+        guarda_json(
+            &self.carpeta.join("confirmado.json"),
+            &(
+                huella(&self.carpeta.join("repaso.jsonl"))?,
+                huella(&self.carpeta.join("pares.csv"))?,
+                sesiones,
+            ),
+        )
     }
 }
 
@@ -488,5 +536,67 @@ fn main() -> Resultado<()> {
         }
     }
     let mut publicos = mercado::Publicos::nuevos(trabajo.carpeta);
-    trabajo.repasa(&mut publicos)
+    if let Err(e) = trabajo.repasa(&mut publicos) {
+        eprintln!("{fecha} sin calibrar: {e}");
+        return Err(e);
+    }
+    let apuntes = diario(trabajo.carpeta)?;
+    let p = apuntes
+        .iter()
+        .find(|a| a.noche == fecha && a.estado == "aceptada")
+        .and_then(|a| a.par.as_ref())
+        .ok_or("sin par activo")?;
+    for (nombre, v) in std::iter::once(("total", &p.total))
+        .chain(p.por_contrato.iter().map(|(k, v)| (k.as_str(), v)))
+    {
+        let razon = v
+            .razon
+            .map_or_else(|| "sin base".to_owned(), |x| format!("{x:.6}"));
+        println!(
+            "{fecha} {nombre} real={:.6} simulado={:.6} error_usd={:.6} razon={razon}",
+            v.real_usd, v.simulado_usd, v.error_usd
+        );
+    }
+    Ok(())
+}
+
+#[derive(Serialize, Deserialize, PartialEq)]
+struct Volumen {
+    real_usd: f64,
+    simulado_usd: f64,
+    error_usd: f64,
+    razon: Option<f64>,
+}
+fn compara_volumen(
+    real: &BTreeMap<String, f64>,
+    sim: &BTreeMap<String, f64>,
+) -> Resultado<(Volumen, BTreeMap<String, Volumen>)> {
+    fn mide(r: f64, s: f64) -> Resultado<Volumen> {
+        let razon = (s > 0.).then(|| r / s);
+        if !r.is_finite()
+            || !s.is_finite()
+            || r < 0.
+            || s < 0.
+            || razon.is_some_and(|x| !x.is_finite())
+        {
+            return Err("volumen inválido".into());
+        }
+        Ok(Volumen {
+            real_usd: r,
+            simulado_usd: s,
+            error_usd: r - s,
+            razon,
+        })
+    }
+    let mut por = BTreeMap::new();
+    for k in real.keys().chain(sim.keys()) {
+        por.insert(
+            k.clone(),
+            mide(
+                real.get(k).copied().unwrap_or_default(),
+                sim.get(k).copied().unwrap_or_default(),
+            )?,
+        );
+    }
+    Ok((mide(real.values().sum(), sim.values().sum())?, por))
 }

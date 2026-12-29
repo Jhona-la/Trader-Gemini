@@ -103,8 +103,8 @@ impl Publicos {
             }
         };
         let filas = abre_zip(&b, dia, paso)?;
-        write_atomic(&ruta, &b)?;
-        write_atomic(&sello, sha256_hex(&b).as_bytes())?;
+        disco::escribe(&ruta, &b)?;
+        disco::escribe(&sello, sha256_hex(&b).as_bytes())?;
         Ok(filas)
     }
 }
@@ -398,7 +398,7 @@ impl Series {
         ];
         let mut hashes = Vec::new();
         for (nombre, bytes) in archivos {
-            write_atomic(&dir.join(nombre), bytes)?;
+            disco::escribe(&dir.join(nombre), bytes)?;
             hashes.push(sha256_hex(bytes));
         }
         let identidad = firma(&(
@@ -422,6 +422,7 @@ pub(super) struct Mercado {
     ultima_publica: Option<u64>,
     catalogo: String,
     pub(super) filtrados: usize,
+    ausentes: Vec<String>,
 }
 
 pub(super) async fn prepara(
@@ -482,11 +483,20 @@ pub(super) async fn prepara(
     } else {
         dir.to_owned()
     };
+    let ausentes: Vec<_> = grabados
+        .iter()
+        .filter(|s| !series.nombres.contains(s))
+        .cloned()
+        .collect();
+    if let Some(s) = c.volumen.keys().find(|s| !series.nombres.contains(s)) {
+        return Err(format!("contrato ejecutado sin cobertura: {s}").into());
+    }
     let huella = series.guarda(&elegido, c.desde, c.hasta, &huellas)?;
     Ok(Mercado {
         huella,
         bloqueados,
         filtrados,
+        ausentes,
         contratos: series.nombres.len(),
         horas: huellas.len(),
         ultima_publica: series.ultima_publica,
