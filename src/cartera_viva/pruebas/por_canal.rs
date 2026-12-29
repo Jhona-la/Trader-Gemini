@@ -2447,7 +2447,10 @@ async fn la_nuestra_que_acaba_antes_que_sus_avisos_no_se_toma_por_ajena() {
         let (lado, q) = p.esperado.unwrap();
         let fila = json!({"symbol":S,"clientOrderId":id,"orderId":12,"side":lado_api(lado),"origQty":q.to_string(),
             "executedQty":q.to_string(),"status":"FILLED"});
-        responder(&b, ORDEN, Ok(fila.to_string()));
+        let cola = b.respuestas.as_ref().unwrap();
+        cola.lock()
+            .unwrap()
+            .push_back((Metodo::Post, ORDEN, Ok(fila.to_string())));
         let r = b.orden(&p).await;
         assert!(
             matches!(r, Ok(Respuesta::Parte { sigue: false, .. })),

@@ -2797,34 +2797,38 @@ impl Gobernador {
             .map_err(|e| e.to_string())
     }
 
-    fn recuperar_pausa(&mut self, ruta: PathBuf, ahora: u64, utc: u64) -> Resultado<()> {
-        match std::fs::read_to_string(&ruta) {
-            Ok(s) => {
-                // Si no se entiende, un minuto: es peor no arrancar que esperar de más
-                let fin = Self::fin_escrito(&s, utc).unwrap_or(utc.saturating_add(MINUTO_MS));
-                self.pausa_hasta = ahora.saturating_add(fin.saturating_sub(utc));
+    /// Si no se entiende o no se puede leer, un minuto: es peor no arrancar que esperar de más.
+    fn recuperar_pausa(&mut self, ruta: PathBuf, ahora: u64, utc: u64) {
+        let resta = match std::fs::read(&ruta) {
+            Ok(s) => Self::resta(&String::from_utf8_lossy(&s), utc).unwrap_or(MINUTO_MS),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => {
+                eprintln!("no se lee la espera de Binance: {e}");
+                MINUTO_MS
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.to_string()),
-        }
+        };
+        self.pausa_hasta = ahora.saturating_add(resta).max(self.pausa_hasta);
         self.archivo = Some(ruta);
-        Ok(())
     }
 
-    /// Binance no castiga más de tres días. Un número mayor no es una espera, y creérselo dejaría la cartera sin poder cerrar.
-    fn fin_escrito(texto: &str, utc: u64) -> Option<u64> {
-        let fin: u64 = texto.trim().parse().ok()?;
-        (fin <= utc.saturating_add(3 * MS_POR_DIA_UTC)).then_some(fin)
+    /// Lo que falta de la espera escrita: cuándo acaba y cuándo se escribió. Si el reloj del PC ha ido hacia atrás, no más de lo que
+    /// faltaba entonces. Binance no castiga más de tres días: un número mayor no es una espera, y creérselo dejaría la cartera sin
+    /// poder cerrar.
+    fn resta(texto: &str, utc: u64) -> Option<u64> {
+        let mut n = texto.split_whitespace().map(|x| x.parse::<u64>().ok());
+        let (fin, desde) = (n.next()??, n.next().unwrap_or(Some(0))?);
+        let resta = fin.saturating_sub(utc.max(desde));
+        (resta <= 3 * MS_POR_DIA_UTC).then_some(resta)
     }
 
     fn guardar_pausa(&self, ahora: u64, utc: u64) -> Resultado<()> {
         if let Some(ruta) = &self.archivo {
             // Si otro dejó escrita una más larga, vale la suya
-            let previo = std::fs::read_to_string(ruta).ok();
-            let previo = previo.and_then(|s| Self::fin_escrito(&s, utc));
-            let fin = utc.saturating_add(self.pausa_hasta.saturating_sub(ahora));
-            let fin = fin.max(previo.unwrap_or(0));
-            write_atomic(ruta, fin.to_string().as_bytes()).map_err(|e| e.to_string())?;
+            let previa = std::fs::read_to_string(ruta).ok();
+            let previa = previa.and_then(|s| Self::resta(&s, utc)).unwrap_or(0);
+            let resta = self.pausa_hasta.saturating_sub(ahora).max(previa);
+            let escrita = format!("{} {utc}", utc.saturating_add(resta));
+            write_atomic(ruta, escrita.as_bytes()).map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -5709,7 +5713,7 @@ pub async fn ejecutar(
             return Err("la espera de Binance coincide con ALTO o VELAS".into());
         }
         b.presupuesto(origen)?
-            .recuperar_pausa(ruta, b.transcurrido(), Gobernador::pared()?)?;
+            .recuperar_pausa(ruta, b.transcurrido(), Gobernador::pared()?);
     }
     let retoma = config.estado.try_exists().map_err(|e| e.to_string())?;
     let mut registro = Registro::leer(config.estado, cuenta.clone())?;
@@ -9315,11 +9319,29 @@ mod pruebas {
             g.guardar_pausa(0, 1_000).unwrap();
         }
         let mut h = Gobernador::nuevo();
-        h.recuperar_pausa(ruta.clone(), 0, 2_000).unwrap();
+        h.recuperar_pausa(ruta.clone(), 0, 2_000);
         assert_eq!(h.pausa_hasta, 89_000);
-        // Un número imposible no puede parar la cartera para siempre
-        std::fs::write(&ruta, u64::MAX.to_string()).unwrap();
-        h.recuperar_pausa(ruta, 0, 2_000).unwrap();
+        // Ni un número imposible, ni uno que no se lee, ni un reloj que ha ido un día atrás paran la cartera o la dejan sin arrancar
+        let dia = MS_POR_DIA_UTC;
+        let imposible = u64::MAX.to_string();
+        for (escrito, utc, falta) in [
+            (imposible.as_bytes(), 2_000, MINUTO_MS),
+            (&b"\xff\xfe"[..], 2_000, MINUTO_MS),
+            (b"", 2_000, MINUTO_MS),
+            (b"172920000 172800000", dia, 120_000),
+            (b"172920000 172800000", 2 * dia + 50_000, 70_000),
+            (b"172920000 172800000", 3 * dia, 0),
+            (b"172920000", 2 * dia, 120_000),
+        ] {
+            std::fs::write(&ruta, escrito).unwrap();
+            let mut h = Gobernador::nuevo();
+            h.recuperar_pausa(ruta.clone(), 0, utc);
+            assert_eq!(h.pausa_hasta, falta, "{escrito:?} {utc}");
+        }
+        std::fs::remove_file(&ruta).unwrap();
+        std::fs::create_dir(&ruta).unwrap();
+        let mut h = Gobernador::nuevo();
+        h.recuperar_pausa(ruta, 0, 2_000);
         assert_eq!(h.pausa_hasta, MINUTO_MS);
     }
 
@@ -9346,7 +9368,7 @@ mod pruebas {
         g.archivo = Some(ruta.clone());
         g.guardar_pausa(100, 1_000).unwrap();
         let mut otro = Gobernador::nuevo();
-        otro.recuperar_pausa(ruta, 20, 31_000).unwrap();
+        otro.recuperar_pausa(ruta, 20, 31_000);
         let p = Peticion::privada(Metodo::Get, CUENTA, String::new()).unwrap();
         assert!(otro.reservar(&p, 60_019).is_none(), "se olvidó Retry-After");
         assert!(otro.reservar(&p, 60_020).is_some());
