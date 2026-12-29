@@ -2969,6 +2969,35 @@ mod pruebas {
         }
     }
 
+    /// El escalón se elige con el dinero entero y no con el que trabaja, y si un minuto no salen los pesos sigue trabajando el de
+    /// antes. El caso que debe fallar: que quien trabaja con 10.000 no pase nunca al escalón de los 40.000.
+    #[tokio::test]
+    async fn el_tope_no_impide_subir_de_escalon() {
+        let reglas = cerrada::catalogo(&info()).unwrap();
+        let regla = json!({"reglas": [{"trabaja": 10_000}, {"desde": 40_000}]}).to_string();
+        let ajustes = Ajustes {
+            repartidor: Repartidor::lee(regla.as_bytes()).map(Arc::new),
+            ..con_regla(json!({}))
+        };
+        let con = |patrimonio| Cuenta {
+            patrimonio,
+            ..de_sobra()
+        };
+        let t = T + 24 * HORA_MS;
+        let (b, mut m) = (Feria::nueva(t + 300), Memoria::default());
+        let o = calcular(&b, &reglas, t - HORA_MS, &ajustes, &con(39_000.0), &mut m).await;
+        let mut v = o.unwrap().vivo.unwrap();
+        assert_eq!(v.trabaja, 10_000.0);
+        let mirada = Mirada::pide(&b, true).await.unwrap();
+        for (mirada, cuenta, sale) in [
+            (&mirada, 45_000.0, true),
+            (&Mirada::default(), 20_000.0, false),
+        ] {
+            let q = v.pesos_de_ahora(mirada, b.ahora(), &con(cuenta), &reglas, &mut m);
+            assert_eq!((q.is_ok(), v.trabaja), (sale, f64::INFINITY), "{cuenta}");
+        }
+    }
+
     /// Se llenó un trozo y sigue prometiendo como para entrar: se pide lo que falta, y ese minuto no espera a venderse. El caso
     /// que debe fallar: pedir menos de una orden, que Binance no admite, y quedarse sin la salida.
     #[tokio::test]
