@@ -2377,6 +2377,17 @@ fn una_ida_y_vuelta_entre_dos_listas_deja_aviso() {
         .insert("propia".into(), (S.into(), Instant::now()));
     c.observar_orden(&json!({"c":"propia","s":"OTRAUSDT"}));
     assert!(c.revision.bloquea());
+    // Y con nuestro nombre y otro número de orden, tampoco.
+    let mut c = Comun::default();
+    c.empresas = Some(Mapa::new());
+    c.revision
+        .propias
+        .insert("propia".into(), (S.into(), Instant::now()));
+    c.revision.en_diario[1].insert("propia".into());
+    for (numero, ajena) in [(12, false), (12, false), (13, true)] {
+        c.observar_orden(&json!({"c":"propia","s":S,"i":numero,"q":"1","X":"NEW","z":"0"}));
+        assert_eq!(c.revision.bloquea(), ajena, "{numero}");
+    }
 }
 
 pub(super) fn armar(m: &mut Motor, s: &str) {
