@@ -59,6 +59,14 @@ impl Plan {
         let origen = lee_json::<Fuente>(config)
             .map_err(|_| "CONFIGURACION requiere origen_de_verdad igual a cinta o cuenta")?
             .origen_de_verdad;
+        if o.origen
+            != (match origen {
+                Origen::Cuenta => "cuenta",
+                Origen::Cinta => "cinta",
+            })
+        {
+            return Err("cambió el origen al preparar la sesión".into());
+        }
         let mut original = o.repartidor()?.ok_or("falta la regla operada firmada")?;
         let publicada = original.origen_noche();
         let saldo = publicada.as_ref().map_or(c.dinero, |p| p.0);

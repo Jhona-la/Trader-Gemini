@@ -39,6 +39,7 @@ const FIRMADOS: [(&str, &str); 6] = [
 
 #[derive(Deserialize)]
 struct Original {
+    origen_de_verdad: Option<String>,
     bolsa: bool,
     bolsa_tamano: Option<f64>,
     #[serde(default)]
@@ -49,6 +50,7 @@ struct Original {
 
 #[derive(Clone)]
 pub(super) struct Opciones {
+    pub(super) origen: String,
     valores: BTreeMap<String, String>,
     pub(super) modelo: String,
     pub(super) regla: String,
@@ -107,7 +109,14 @@ impl Opciones {
             valores.insert("TG_CARTERA_BOLSA_TAMANO".into(), t.to_string());
         }
         cartera::opciones(valores.iter().map(|(k, v)| (k.into(), v.into())))?;
+        let origen = match original.origen_de_verdad.as_deref() {
+            Some("cinta") => "cinta",
+            Some("cuenta") => "cuenta",
+            None => "sin_acreditar",
+            _ => return Err("origen_de_verdad inválido".into()),
+        };
         let mut o = Self {
+            origen: origen.into(),
             valores,
             modelo: String::new(),
             regla: String::new(),

@@ -421,6 +421,7 @@ fn una_simulacion_ajena_con_el_mismo_dinero_y_modelo_no_se_empareja() {
         aprendido: "a".into(),
         regla: "b".into(),
         opciones: "c".into(),
+        origen: "cinta".into(),
         mercado: "d".into(),
         version: VERSION.into(),
     };
@@ -587,6 +588,10 @@ fn tres_ordenes_reproducen_hasta_el_ultimo_bit_de_cada_una_sola() -> Resultado<(
     fs::write(raiz.join("semana.bin"), con_senal())?;
     let libro = raiz.join("LIBRO.json");
     let mut l = libro_de_prueba();
+    // Mismo tope en la pasada individual, como titular y como suplente.
+    for regla in l["noche"][0]["reglas"].as_array_mut().unwrap() {
+        regla["texto"]["trabaja"] = json!(700);
+    }
     let mut solas = BTreeMap::new();
     let mut juntas = Vec::new();
     for i in 0..3 {
@@ -896,6 +901,26 @@ fn el_escalon_anunciado_y_el_de_la_cuenta_deben_coincidir() -> Resultado<()> {
 }
 
 #[test]
+fn sin_libro_no_se_puede_rebautizar_la_cinta() -> Resultado<()> {
+    let raiz = temporal()?;
+    let noche = escenario(&raiz, Caso::Completa)?;
+    let libro = raiz.join("LIBRO.json");
+    let l = libro_de_prueba();
+    guarda_json(&libro, &l)?;
+    let regla = json!({"reglas":[l["noche"][0]["reglas"][1]["texto"]]});
+    declara(&raiz, regla.clone(), "cinta")?;
+    repasar(&raiz, noche)?;
+    let dir = raiz.join("repaso");
+    let pares = fs::read_to_string(dir.join("pares.csv"))?;
+    assert!(pares.trim_end().ends_with(";cinta"));
+    declara(&raiz, regla, "cuenta")?;
+    let error = pasada(&raiz, noche, Some(&libro)).unwrap_err();
+    assert!(error.to_string().contains("origen"));
+    assert!(!sesiones::tabla(&dir)?.contains(";noche;"));
+    Ok(())
+}
+
+#[test]
 fn origen_hasta_el_director() -> Resultado<()> {
     let raiz = temporal()?;
     let noche = escenario(&raiz, Caso::Completa)?;
@@ -923,7 +948,16 @@ fn origen_hasta_el_director() -> Resultado<()> {
     let o = &fila["observacion"];
     assert_eq!(format!("{:.6}", o["real"].as_f64().unwrap()), "0.009950");
     assert_eq!(o["simulado"], 0.0);
-    let falsa = fs::read_to_string(&tabla)?.replace(";cuenta", ";cinta");
+    let original = fs::read_to_string(&tabla)?;
+    let incompleta = raiz.join("incompleta.csv");
+    fs::write(&incompleta, original.replacen(";cuenta", "", 1))?;
+    let mut sin_origen = args.clone();
+    sin_origen[1] = incompleta.display().to_string();
+    assert!(dirige::ejecutar(&sin_origen)
+        .unwrap_err()
+        .to_string()
+        .contains("incompleta"));
+    let falsa = original.replace(";cuenta", ";cinta");
     let copia = raiz.join("falsa.csv");
     fs::write(&copia, falsa)?;
     let mut args = args;

@@ -69,6 +69,7 @@ fn guarda_json(p: &Path, x: &impl Serialize) -> Resultado<()> {
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Clone)]
 struct Identidad {
+    origen: String,
     noche: String,
     estrategia: String,
     desde: u64,
@@ -86,6 +87,7 @@ impl Identidad {
         Self {
             noche: noche.to_string(),
             estrategia: ESTRATEGIA.into(),
+            origen: o.origen.clone(),
             desde: c.desde,
             hasta: c.hasta,
             dinero: c.dinero.to_string(),
@@ -110,6 +112,9 @@ impl Simulacion {
         let s = &self.identidad;
         if (s.noche.as_str(), s.desde, s.hasta) != (id.noche.as_str(), id.desde, id.hasta) {
             return Err("no son la misma noche: fecha o extremos UTC distintos".into());
+        }
+        if s.origen != id.origen {
+            return Err("cambió el origen de la noche".into());
         }
         if s != id {
             return Err(
@@ -233,7 +238,7 @@ fn publica(raiz: &Path, apuntes: &[Apunte]) -> Resultado<()> {
     {
         let i = &p.simulacion.identidad;
         let fila = format!(
-            "{};{};{};{:.15};{:.15};{};{};{:.6};{:.6};{:.6};{}\n",
+            "{};{};{};{:.15};{:.15};{};{};{:.6};{:.6};{:.6};{};{}\n",
             i.noche,
             i.estrategia,
             i.dinero,
@@ -244,14 +249,15 @@ fn publica(raiz: &Path, apuntes: &[Apunte]) -> Resultado<()> {
             p.total.real_usd,
             p.total.simulado_usd,
             p.total.error_usd,
-            p.total.razon.map(|x| format!("{x:.6}")).unwrap_or_default()
+            p.total.razon.map(|x| format!("{x:.6}")).unwrap_or_default(),
+            i.origen
         );
         if filas.insert((&i.noche, &i.estrategia), fila).is_some() {
             return Err("par repetido en el diario".into());
         }
     }
     let mut csv =
-        "noche;estrategia;dinero;de_verdad;simulado;aprendido_sha256;regla_sha256;real_usd;simulado_usd;error_usd;razon\n".to_owned();
+        "noche;estrategia;dinero;de_verdad;simulado;aprendido_sha256;regla_sha256;real_usd;simulado_usd;error_usd;razon;origen\n".to_owned();
     for fila in filas.into_values() {
         csv.push_str(&fila);
     }
@@ -402,7 +408,8 @@ impl Trabajo<'_> {
         }
         let sigue = corrida::Opciones::lee(self.configuracion, self.salidas)?;
         let escalon = plan.as_ref().map(|p| p.escalon);
-        if sigue.opciones != o.opciones
+        if sigue.origen != o.origen
+            || sigue.opciones != o.opciones
             || corrida::con_escalon(self.salidas, &sigue, inicio, fin, escalon)? != c
         {
             return Err("la salida o la regla cambió durante el repaso".into());
