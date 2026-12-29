@@ -3119,6 +3119,33 @@ impl Testnet {
             .ok_or_else(|| "sin catálogo de Seis confirmado".into())
     }
 
+    // Seis sin tope necesita para TRAMO la marca de su propia foto, también al salir de la caché.
+    fn entregar_cuenta(&self, mut c: Cuenta) -> Cuenta {
+        c.patrimonio -= self.sobra;
+        if self.papel == Papel::Bolsa
+            || c.dobles
+            || c.posiciones.is_empty()
+            || oido::abre(&self.estado_api).tope.is_some()
+        {
+            return c;
+        }
+        let Some(nombres) = self.en_usdc.get() else {
+            return c;
+        };
+        c.marcas.clear();
+        for (s, &q) in &c.posiciones {
+            let lado = if q > 0. { "LONG" } else { "SHORT" };
+            let clave = (nombres.contrato(s), lado.into());
+            let Some(&(cantidad, precio)) = c.riesgo_diario.get(&clave) else {
+                continue;
+            };
+            if cantidad == q && precio > 0. && (q * precio).is_finite() {
+                c.marcas.insert(s.clone(), precio);
+            }
+        }
+        c
+    }
+
     fn en_usdc(&self) -> Resultado<&contrato::EnUsdc> {
         self.en_usdc
             .get()
@@ -3797,9 +3824,8 @@ impl Bolsa for Testnet {
             (g.revision_pendiente && self.transcurrido() >= g.pausa_hasta).then_some(g.pausa_hasta)
         });
         let contrastar = contrastar || revisiones.iter().any(Option::is_some);
-        if let Some(mut c) = privada().and_then(|mut p| p.cuenta(contrastar, self.ahora())) {
-            c.patrimonio -= self.sobra;
-            return Ok(c);
+        if let Some(c) = privada().and_then(|mut p| p.cuenta(contrastar, self.ahora())) {
+            return Ok(self.entregar_cuenta(c));
         }
         let (reserva, en_usdc) = (self.reserva()?, self.en_usdc()?);
         let condiciones = oido::abre(&self.condiciones)
@@ -3880,8 +3906,8 @@ impl Bolsa for Testnet {
                 }
             }
         }
-        cuenta.patrimonio -= self.sobra;
-        Ok(cuenta)
+        drop(anteriores);
+        Ok(self.entregar_cuenta(cuenta))
     }
 
     async fn abiertas(&self) -> Resultado<Abiertas> {
