@@ -709,6 +709,7 @@ impl Testnet {
                 if saldo < 0.0 {
                     return Err("saldo negativo".into());
                 }
+                c.solo_cierre |= f["a"] == "USDT" && saldo == 0.0;
                 c.patrimonio += saldo - std::mem::replace(x, saldo);
             }
         }

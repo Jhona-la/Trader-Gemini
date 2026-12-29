@@ -581,12 +581,20 @@ impl Vivo {
         let mut mantenimiento = 0.0;
         // Con la bolsa abierta, lo más que va a cada lado, y lo que ya va: también lo que se lleva de los que esta hora no tienen
         // velas, que no están en la lista
+        let mut fuera = 0.0;
         let mut lados = Lados::default();
         if let (Regla::Abierta(dia, _), Some(x)) = (&self.regla, self.manda.lado) {
             (lados.juntos, lados.tope) = (dia.con_todos(), Some(x / veces));
         }
         for (s, q) in &cuenta.posiciones {
             let i = self.nombres.iter().position(|x| x == s);
+            if i.is_none() && *q != 0.0 {
+                fuera += valen
+                    .get(s)
+                    .or_else(|| cuenta.marcas.get(s))
+                    .filter(|p| p.is_finite() && **p > 0.0)
+                    .map_or(total * 1.05, |p| q.abs() * p);
+            }
             let i = i.unwrap_or(self.nombres.len());
             let Some(precio) = valen.get(s) else {
                 // Sin precio este minuto, lo que dice Binance que ocupa
@@ -868,7 +876,7 @@ impl Vivo {
         }
         // Redondear al lote más cercano puede pasar del total: un poco, y no más. Con la bolsa abierta ocupa su sitio lo que
         // se lleva, y con ella cerrada, lo que se va a quedar
-        let mut bruto = 1.05 * total;
+        let mut bruto = 1.05 * total - fuera;
         for (hay, p) in lleva.iter().zip(&pesos) {
             let queda = match self.abierta() {
                 true => hay.abs(),
@@ -1710,6 +1718,21 @@ pub(super) mod pruebas {
         assert_eq!(c.palanca(s, 21.0), 10.0);
         assert_eq!(c.palanca("C18USDT", 19.0), 20.0);
         assert_eq!(c.palanca("SINTRAMOS", 10.0), 5.0);
+    }
+
+    #[test]
+    fn sin_velas_tambien_ocupa_bruto() {
+        let (v, mut mirada, reglas) = escenario(0.28);
+        let mut c = con_palanca(20, 1000.0);
+        c.posiciones.insert("ANTERIOR".into(), 7.4);
+        c.palancas.insert("ANTERIOR".into(), 20);
+        Arc::make_mut(&mut c.tramos)
+            .extend(tramos_simulados(["ANTERIOR".into()], 20, 1000.0).unwrap());
+        mirada.precios.insert("ANTERIOR".into(), 100.0);
+        let q = v
+            .pesos(&mirada, v.mirado, &c, &reglas, &mut Memoria::default())
+            .unwrap();
+        assert!(q.pesos.values().all(|p| p.0 == 0.0));
     }
 
     #[test]

@@ -2492,3 +2492,18 @@ async fn unidad_tras_dos_procesos() {
         );
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn cero_usdt_por_canal_impide_abrir_con_usdc() {
+    let b = plaza_con_catalogo(json!({"symbols":[{"symbol":"ETHUSDT"},{"symbol":"ETHUSDC"}]}));
+    let mut foto: Value = serde_json::from_str(&red("0.3", "1").unwrap()).unwrap();
+    foto["assets"].as_array_mut().unwrap().push(json!({
+        "asset":"USDC","walletBalance":"50","unrealizedProfit":"0"}));
+    responder(&b, CUENTA, Ok(foto.to_string()));
+    assert!(!b.cuenta(false).await.unwrap().solo_cierre);
+    b.actualizar(&json!({"E":T+1,"T":T,"a":{"B":[{"a":"USDT","wb":"0"}]}}))
+        .unwrap();
+    let c = b.cuenta(false).await.unwrap();
+    assert_eq!(c.patrimonio, 50.);
+    assert!(c.solo_cierre);
+}

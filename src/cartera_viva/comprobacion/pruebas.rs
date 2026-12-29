@@ -577,7 +577,7 @@ async fn quedarse_a_cero_tras_el_salto_no_es_aguantar() {
 }
 
 #[tokio::test]
-async fn nueve_empresas_con_lado_ocho_resisten_el_diez_en_un_lado() {
+async fn nueve_empresas_se_evaluan_por_nominal_y_por_sensibilidad() {
     let mut d = con(9);
     d["salto"] = json!(0.10);
     for t in d[TRAMOS].as_array_mut().unwrap() {
@@ -599,6 +599,11 @@ async fn nueve_empresas_con_lado_ocho_resisten_el_diez_en_un_lado() {
             (format!("C{i:02}USDT"), n, beta)
         })
         .collect::<Vec<_>>());
+    let ponderada = hoja(d.clone()).await;
+    assert_eq!(ponderada.cuenta["resiste_salto_10"], false);
+    for fila in d["cesta"].as_array_mut().unwrap() {
+        fila[2] = json!(1.);
+    }
     let h = hoja(d.clone()).await;
     assert!(h.lista, "{}", h.markdown());
     assert_eq!(h.cuenta["resiste_salto_10"], true);
@@ -679,4 +684,19 @@ async fn calendario_sin_empresa_la_excluye() {
     comun.revision.calendario = Some(json!({}));
     assert!(!comun.plaza_vigente("C00USDT", T));
     assert!(comun.respalda(&Pedido::cierre("C00USDT", 0.1, 7, None).unwrap(), T));
+}
+
+#[tokio::test]
+async fn el_corto_inverso_cae_con_el_largo() {
+    let mut d = con(14);
+    d["salto"] = json!(0.10);
+    d["cesta"] = json!((0..14)
+        .map(|i| {
+            let signo = if i < 7 { 1. } else { -1. };
+            (format!("C{i:02}USDT"), 50. * signo, signo)
+        })
+        .collect::<Vec<_>>());
+    let h = hoja(d).await;
+    assert_eq!(h.cuenta["resiste_salto"], false);
+    assert!(!h.lista);
 }

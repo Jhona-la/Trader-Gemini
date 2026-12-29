@@ -209,7 +209,7 @@ pub(super) fn exigir(h: &mut Hoja, c: &Cuenta, salto: f64, cesta: Value) -> Dato
             let coste = 2. * f["cruzar"].as_f64().ok_or("sin cruce")?
                 + tasa.abs()
                 + f["hueco"].as_f64().ok_or("sin hueco")?;
-            filas.push((s, q, coste));
+            filas.push((s, q, coste, beta));
         }
         if explicita {
             h.anotar(bruto <= c.patrimonio*BRUTO_MAXIMO + 1e-8
@@ -217,7 +217,7 @@ pub(super) fn exigir(h: &mut Hoja, c: &Cuenta, salto: f64, cesta: Value) -> Dato
                 format!("Cesta aportada · bruto {bruto:.2} · inicial {inicial:.2} · mantenimiento {mantenimiento_inicial:.2}"));
             h.cuenta["cesta_evaluada"] = json!(filas
                 .iter()
-                .map(|(s, q, coste)| json!({"simbolo":s,"nominal":q,"coste_unitario":coste}))
+                .map(|(s, q, coste, _)| json!({"simbolo":s,"nominal":q,"coste_unitario":coste}))
                 .collect::<Vec<_>>());
         }
         // Entero en el lado que peor lo lleve, con el otro quieto. Eso cubre también la mitad en los dos a la
@@ -225,10 +225,15 @@ pub(super) fn exigir(h: &mut Hoja, c: &Cuenta, salto: f64, cesta: Value) -> Dato
         let golpes = [[salto, 0.], [0., salto]];
         let sobra = |escala: f64| -> Option<f64> {
             let mut peor = f64::INFINITY;
-            for golpe in &golpes {
+            for (golpe, ponderar) in golpes.iter().flat_map(|g| [(g, false), (g, true)]) {
                 let mut saldo = c.patrimonio;
-                for (s, q, coste) in &filas {
-                    let mueve = golpe[usize::from(*q < 0.)];
+                for (s, q, coste, beta) in &filas {
+                    let inverso = ponderar && *beta < 0.;
+                    let factor = if ponderar { beta.abs().max(0.2) } else { 1. };
+                    let mueve = golpe[usize::from((*q < 0.) != inverso)] * factor;
+                    if *q > 0. && mueve >= 1. {
+                        return None;
+                    }
                     let n = escala * q.abs();
                     let tras_salto = n * (1. - q.signum() * mueve);
                     saldo -= n * mueve
