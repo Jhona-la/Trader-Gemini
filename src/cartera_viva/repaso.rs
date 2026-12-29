@@ -1352,12 +1352,25 @@ mod pruebas {
     #[test]
     fn pagos_horarios_sin_huecos() {
         let mut c = lee(&inventa(48, precio)).unwrap();
-        let mut pagos: Mapa<Vec<UnPago>> = c.nombres().map(|s| {
-            (s.to_owned(), (1..=49).map(|h| (h * HORA_MS, 0.0, None)).collect())
-        }).collect();
-        assert!(c.lee_pagos(serde_json::to_vec(&pagos).unwrap().as_slice()).is_ok());
-        pagos.get_mut("C05USDT").unwrap().retain(|p| p.0 <= 2 * HORA_MS || p.0 >= 10 * HORA_MS);
-        assert!(c.lee_pagos(serde_json::to_vec(&pagos).unwrap().as_slice()).is_err());
+        let mut pagos: Mapa<Vec<UnPago>> = c
+            .nombres()
+            .map(|s| {
+                (
+                    s.to_owned(),
+                    (1..=49).map(|h| (h * HORA_MS, 0.0, None)).collect(),
+                )
+            })
+            .collect();
+        assert!(c
+            .lee_pagos(serde_json::to_vec(&pagos).unwrap().as_slice())
+            .is_ok());
+        pagos
+            .get_mut("C05USDT")
+            .unwrap()
+            .retain(|p| p.0 <= 2 * HORA_MS || p.0 >= 10 * HORA_MS);
+        assert!(c
+            .lee_pagos(serde_json::to_vec(&pagos).unwrap().as_slice())
+            .is_err());
     }
 
     #[test]

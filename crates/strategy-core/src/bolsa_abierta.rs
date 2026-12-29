@@ -743,7 +743,10 @@ impl Dia {
                     Nota::Fuera => false,
                 };
                 if sigue {
-                    salida[c.i] = lado * tope;
+                    salida[c.i] = match notas[c.i] {
+                        Nota::NoSeSabe => lleva[c.i],
+                        _ => lado * tope,
+                    };
                     orden.push(c.i);
                 }
             } else if let Nota::Puntos(x) | Nota::Sitio(x, _) | Nota::Noticia(x, _) = notas[c.i] {
@@ -1057,6 +1060,16 @@ mod pruebas {
 
     fn puestos(p: &[f64]) -> Vec<usize> {
         (0..p.len()).filter(|i| p[*i] != 0.0).collect()
+    }
+
+    #[test]
+    fn sin_dato_no_completa_ni_recorta() {
+        let mut lleva = [0.0; N];
+        lleva[..4].copy_from_slice(&[0.01, -0.01, 0.06, -0.06]);
+        let (p, _) = sueltos()
+            .pesos(&[Nota::NoSeSabe; N], T, &lleva, &[true; N], 0.04)
+            .unwrap();
+        assert_eq!(p.as_slice(), &lleva[..]);
     }
 
     #[test]

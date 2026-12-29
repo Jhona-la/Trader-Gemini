@@ -175,7 +175,8 @@ fn reservar_salida(salida: &Path) -> io::Result<std::fs::File> {
     match archivo.try_lock() {
         Ok(()) => Ok(archivo),
         Err(std::fs::TryLockError::WouldBlock) => Err(io::Error::new(
-            io::ErrorKind::WouldBlock, format!("salida ocupada: {}", salida.display()),
+            io::ErrorKind::WouldBlock,
+            format!("salida ocupada: {}", salida.display()),
         )),
         Err(std::fs::TryLockError::Error(e)) => Err(e),
     }
@@ -1682,7 +1683,10 @@ mod pruebas {
         escribir_recode(&dir, "hour-0-0001", &rep, &sha, rep.lines);
         let bloqueo = fs::File::create(dir.join("hour-0-0001.tgll2.lock")).unwrap();
         bloqueo.try_lock().unwrap();
-        assert_eq!(recomprimir(&ruta_tgll, 3).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(
+            recomprimir(&ruta_tgll, 3).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
         drop(bloqueo);
         let man = recomprimir(&ruta_tgll, 3).unwrap();
         assert!(
@@ -1835,7 +1839,10 @@ mod pruebas {
         let salida = dir.join("fuente.tgll2");
         let bloqueo = fs::File::create(dir.join("fuente.tgll2.lock")).unwrap();
         bloqueo.try_lock().unwrap();
-        assert_eq!(desde_gz(&ruta_gz, &salida).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(
+            desde_gz(&ruta_gz, &salida).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
         drop(bloqueo);
         let man = desde_gz(&ruta_gz, &salida).unwrap();
         assert_eq!(man["gzip_completo"], true);

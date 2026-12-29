@@ -3723,7 +3723,9 @@ impl Bolsa for Testnet {
             }
             self.en_usdc()?.catalogo(&mut v)?;
         } else if matches!(dato, Dato::Libros) {
-            let _ = canal.and_then(|c| c.libros(Some((&v, pedido))));
+            if let Some(c) = canal {
+                c.actualiza_respuesta(&mut v, pedido);
+            }
             self.en_usdc()?.traducir(&mut v, |_| Ok(false))?;
         }
         Ok(v)
