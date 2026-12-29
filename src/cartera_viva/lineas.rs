@@ -1,4 +1,8 @@
 use super::*;
+/// Se mira la cuenta cada minuto como mucho: se perdona una lectura perdida, no dos seguidas.
+const CALLADA_MS: u64 = 150_000;
+/// Lo que se espera a una cuenta que cuadre con lo que ha llegado, y lo que puede llegar tarde un aviso.
+const MARGEN_MS: u64 = 5 * MINUTO_MS;
 #[derive(Default)]
 struct Envios {
     aceptadas: u64,
@@ -39,6 +43,8 @@ pub(super) struct Acta {
     canal: bool,
     /// La última vez que se miró la cuenta no contestó: lo que se apunte de ella es de antes.
     muda: bool,
+    /// Ha pasado la hora de cerrar el día y falta una cuenta que lo cierre.
+    toca: Option<u64>,
     #[cfg(test)]
     ultimo_cuadre: Option<bool>,
 }
@@ -61,6 +67,7 @@ impl Acta {
                 return;
             }
             self.hora.hueco = self.hora.hueco.max(t.saturating_sub(lectura));
+            self.hora.incompleta |= self.hora.hueco > CALLADA_MS;
             capital = capital.min(c);
             bruto += b;
             libre += d;
@@ -105,7 +112,10 @@ impl Acta {
                 println!("ENVIOS {a} {hasta} motor={motor} mandadas={n} aceptadas={} rechazadas={:?} dudosas={} sin_turno={}",e.aceptadas,e.rechazos,e.dudosas,e.turno);
             }
             self.inicio = hasta;
-            if (fin && hasta == t) || [0, 5 * HORA_MS].contains(&(hasta % MS_POR_DIA_UTC)) {
+            if [0, 5 * HORA_MS].contains(&(hasta % MS_POR_DIA_UTC)) {
+                self.toca.get_or_insert(hasta);
+            }
+            if fin && hasta == t {
                 self.cerrar(hasta)
             }
             if hasta == t {
@@ -113,15 +123,29 @@ impl Acta {
             }
         }
     }
-    fn cuadra(&self, d: &Dinero, falta: f64) -> bool {
-        self.canal && !self.muda && !d.perdido && d.operaciones == 0 && falta.abs() <= 0.01
+    /// Lo que falta para que el dinero cuadre, y si cuadra de verdad.
+    fn cuadra(&self) -> Option<(f64, bool)> {
+        let ((i, p), (f, u), d) = (self.inicial?, self.cierre?, &self.dinero);
+        let falta = i + d.realizado - d.comisiones - d.pagos + u - p - f;
+        let entero = self.canal && !self.muda && !d.perdido && d.operaciones == 0;
+        Some((falta, entero && falta.abs() <= 0.01))
+    }
+    /// El día no se corta por la hora de cada aviso, sino por lo que había llegado: con la primera cuenta de después que cuadra, y
+    /// lo que llegue más tarde cuenta en el siguiente. Si ninguna cuadra, a los cinco minutos se dice.
+    fn cerrar_si_toca(&mut self, t: u64) {
+        let Some(corte) = self.toca else { return };
+        if t >= corte + MARGEN_MS || self.cuadra().is_some_and(|(_, bien)| bien) {
+            self.cerrar(t)
+        }
     }
     fn cerrar(&mut self, t: u64) {
+        let cuadra = self.cuadra();
+        self.toca = None;
         let d = std::mem::take(&mut self.dinero);
         let a = std::mem::replace(&mut self.desde, t);
-        if let (Some((i, p)), Some((f, u))) = (self.inicial, self.cierre) {
-            let falta = i + d.realizado - d.comisiones - d.pagos + u - p - f;
-            let bien = self.cuadra(&d, falta);
+        if let (Some((i, p)), Some((f, u)), Some((falta, bien))) =
+            (self.inicial, self.cierre, cuadra)
+        {
             #[cfg(test)]
             {
                 self.ultimo_cuadre = Some(bien);
@@ -142,7 +166,7 @@ impl Acta {
             self.corte();
             return;
         };
-        if t < self.desde || t > self.ultimo.saturating_add(MS_POR_DIA_UTC) {
+        if t + MARGEN_MS < self.desde || t > self.ultimo.saturating_add(MS_POR_DIA_UTC) {
             self.corte();
             return;
         }
@@ -201,7 +225,7 @@ impl Acta {
 impl Comun {
     pub(super) fn muestra(&mut self, t: u64, j: usize, foto: Option<&Cuenta>, privado: bool) {
         let principal = j + 1 == self.acta.motores;
-        // Si no contesta, el día que se cierre ahora no cuadra. Que vuelva a contestar sólo vale de ahí en adelante.
+        // Si no contesta, lo último que se sabe de ella no cierra el día: lo cerrará la próxima que conteste.
         if principal && foto.is_none() {
             self.acta.muda = true;
         }
@@ -232,6 +256,8 @@ impl Comun {
             a.canal |= privado;
             a.cierre = Some((c.patrimonio, c.flotante));
             a.inicial = a.inicial.or(a.cierre);
+            a.cerrar_si_toca(a.ultimo);
+            a.canal |= privado;
         }
         a.medir(a.ultimo);
     }
@@ -256,26 +282,82 @@ mod pruebas {
             (1, Some(&c), true),
         ] {
             estado.muestra(2000, j, foto, true);
-            assert_eq!(estado.acta.cuadra(&Dinero::default(), 0.), cuadra);
+            let bien = estado.acta.cuadra().is_some_and(|(_, bien)| bien);
+            assert_eq!(bien, cuadra);
+        }
+    }
+    fn llena(t: u64, gana: &str) -> [Value; 2] {
+        let o = serde_json::json!({"x":"TRADE","rp":gana,"n":"0","N":"USDT"});
+        [
+            serde_json::json!({"T":t,"e":"ORDER_TRADE_UPDATE","o":o}),
+            serde_json::json!({"T":t,"e":"ACCOUNT_UPDATE","a":{"m":"ORDER"}}),
+        ]
+    }
+    /// El día se cierra con la primera cuenta de después que cuadra, no con la última de antes ni a la hora en punto.
+    #[test]
+    fn el_dia_se_cierra_con_lo_que_habia_llegado() {
+        let con = |patrimonio| Cuenta {
+            patrimonio,
+            ..Default::default()
+        };
+        for corte in [MS_POR_DIA_UTC, 5 * HORA_MS] {
+            let mut e = Comun::default();
+            e.acta.iniciar(corte - 3000, true);
+            e.muestra(corte - 3000, 1, Some(&con(50.)), true);
+            // Se llena algo antes de la hora: la cuenta de antes no lo sabe y la que no contesta tampoco cierra nada
+            llena(corte - 100, "2").iter().for_each(|v| e.acta.aviso(v));
+            e.muestra(corte + 1, 1, None, true);
+            assert_eq!((e.acta.ultimo_cuadre, e.acta.toca), (None, Some(corte)));
+            // Una cuenta que aún no lo trae tampoco vale; la siguiente, sí
+            e.muestra(corte + 2, 1, Some(&con(50.)), true);
+            assert_eq!(e.acta.ultimo_cuadre, None);
+            e.muestra(corte + 1000, 1, Some(&con(52.)), true);
+            assert_eq!(e.acta.ultimo_cuadre.take(), Some(true));
+            assert_eq!((e.acta.toca, e.acta.desde), (None, corte + 1000));
+            assert_eq!(e.acta.inicial, Some((52., 0.)));
+            // Uno de antes de la hora que llega tarde cuenta en el día nuevo, y no lo estropea
+            llena(corte - 50, "3").iter().for_each(|v| e.acta.aviso(v));
+            e.muestra(corte + 2000, 1, Some(&con(55.)), true);
+            assert!(e.acta.cuadra().is_some_and(|(_, bien)| bien));
+            // Uno de hace media hora no se puede dar por bueno
+            llena(corte - 30 * MINUTO_MS, "0")
+                .iter()
+                .for_each(|v| e.acta.aviso(v));
+            assert!(e.acta.dinero.perdido);
         }
     }
     #[test]
-    fn recuperar_despues_no_certifica_ayer() {
-        for corte in [MS_POR_DIA_UTC, 5 * HORA_MS] {
-            for (antes, ahora) in [(false, true), (true, false), (true, true)] {
-                let mut e = Comun::default();
-                let c = Cuenta {
-                    patrimonio: 50.,
-                    ..Default::default()
-                };
-                e.acta.iniciar(corte - 3000, true);
-                e.muestra(corte - 3000, 1, Some(&c), true);
-                e.muestra(corte - 1000, 1, antes.then_some(&c), true);
-                e.muestra(corte + 1, 1, ahora.then_some(&c), true);
-                assert_eq!(e.acta.ultimo_cuadre, Some(antes && ahora));
-                assert_eq!(e.acta.muda, !ahora);
-            }
+    fn si_ninguna_cuenta_cuadra_se_dice_a_los_cinco_minutos() {
+        let mut e = Comun::default();
+        let mut c = Cuenta {
+            patrimonio: 50.,
+            ..Default::default()
+        };
+        let corte = MS_POR_DIA_UTC;
+        e.acta.iniciar(corte - 3000, false);
+        e.muestra(corte - 3000, 0, Some(&c), true);
+        c.patrimonio = 49.;
+        for (t, dice) in [(1, None), (299_999, None), (300_000, Some(false))] {
+            e.muestra(corte + t, 0, Some(&c), true);
+            assert_eq!(e.acta.ultimo_cuadre, dice, "{t}");
         }
+    }
+    /// Lo que llevaba la cuenta la última vez que contestó no vale para el resto de la hora.
+    #[test]
+    fn sin_leer_la_cuenta_la_hora_no_esta_completa() {
+        let mut e = Comun::default();
+        let c = Cuenta {
+            patrimonio: 50.,
+            ..Default::default()
+        };
+        e.acta.iniciar(1000, false);
+        e.muestra(1000, 0, Some(&c), true);
+        for (t, falta) in [(121_000, false), (151_000, false), (151_001, true)] {
+            e.muestra(t, 0, None, true);
+            assert_eq!(e.acta.hora.incompleta, falta, "{t}");
+        }
+        e.muestra(152_000, 0, Some(&c), true);
+        assert!(e.acta.hora.incompleta);
     }
     #[test]
     fn descubre_el_pico_entre_dos_horas() {
