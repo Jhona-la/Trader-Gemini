@@ -5509,7 +5509,8 @@ async fn vigilar<B: Bolsa>(
     let cada = if receta.es_bolsa() { 250 } else { 1_000 };
     let mut libros_pendientes = JoinSet::new();
     let mut rellenos = JoinSet::<Resultado<()>>::new();
-    let mut completar_minuto: Option<u64> = None;
+    // El minuto cuya primera foto no estaba entera, y si ya ha llegado lo que le faltaba
+    let mut completar_minuto: Option<(u64, bool)> = None;
     let mut preparado = None;
     let mut pulso = tokio::time::interval(Duration::from_millis(cada));
     pulso.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -5665,7 +5666,7 @@ async fn vigilar<B: Bolsa>(
             let resto = cada - b.ahora() % cada;
             pulso.reset_at(Instant::now() + Duration::from_millis(resto));
         }
-        if por_el_precio && atiende.is_some_and(|(_, v)| aviso.revisar(v, &mut motor)) {
+        if por_el_precio && atiende.is_some_and(|(_, v)| aviso.revisar(v, &mut motor, b.ahora())) {
             let t = b.ahora();
             let bajas = motor.programar(t, Vec::new(), true);
             if !bajas.is_empty() {
@@ -5765,8 +5766,8 @@ async fn vigilar<B: Bolsa>(
                 revisar = Instant::now();
             }
         }
-        let repasar = completar_minuto == Some(t / MINUTO_MS)
-            && !rellenos.is_empty()
+        let repasar = completar_minuto
+            .is_some_and(|(m, llego)| m == t / MINUTO_MS && (llego || !rellenos.is_empty()))
             && !motor.contrastar_cuenta
             && !sin_cuenta;
         let prisa = t % cada < (cada / 12).max(1_000) && (!camino.envios.is_empty() || toca);
@@ -5924,15 +5925,14 @@ async fn vigilar<B: Bolsa>(
         let mut contrastar = motor.contrastar_cuenta;
         motor.resueltas.clear();
         while let Some(fin) = rellenos.try_join_next() {
-            let pendiente = completar_minuto.take();
-            match fin {
-                Ok(Ok(())) if repasar && pendiente == Some(inicio / MINUTO_MS) && minuto => {
-                    toca = true;
-                }
-                Ok(Err(e)) => eprintln!("BOLSA respaldo: {e}"),
-                _ => {}
+            if let Ok(Err(e)) = &fin {
+                eprintln!("BOLSA respaldo: {e}");
             }
+            completar_minuto =
+                (completar_minuto.filter(|_| matches!(fin, Ok(Ok(()))))).map(|(m, _)| (m, true));
         }
+        // Con la cuenta por contrastar no se da por gastado: los que faltaban en la primera foto esperarían al otro minuto
+        toca |= minuto && repasar && completar_minuto == Some((inicio / MINUTO_MS, true));
         let mut local = None;
         if minuto && (preparar || toca) && con_indice {
             if let Some((foto, falta)) = b.canal().and_then(oido::Canal::reciente) {
@@ -5949,7 +5949,7 @@ async fn vigilar<B: Bolsa>(
                 }
                 if toca && util {
                     if !rellenos.is_empty() {
-                        completar_minuto = Some(inicio / MINUTO_MS);
+                        completar_minuto = Some((inicio / MINUTO_MS, false));
                     }
                     local = Some(foto);
                 }
@@ -6108,6 +6108,9 @@ async fn vigilar<B: Bolsa>(
             aviso.posiciones.clone_from(&c.posiciones);
         }
         camino.precio = None;
+        if mirada.is_some() && cuenta.is_some() {
+            completar_minuto.take_if(|(_, llego)| *llego);
+        }
         // Sin saber lo que hay puesto no se cambia nada: a la vuelta siguiente se vuelve a mirar
         if renovar {
             // Selección nueva con las mismas series de precios.
