@@ -242,12 +242,13 @@ pub(super) fn exigir(h: &mut Hoja, c: &Cuenta, salto: f64, cesta: Value) -> Dato
         let margen = sobra(1.).ok_or("salto fuera de tramos")?;
         h.lineas.push(format!("Saldo tras el salto en el peor de los dos lados, mantenimiento, dos cruces, hueco y un pago adverso · {margen:.4} USDT"));
         let lado = lados[0].max(lados[1]) / c.patrimonio;
-        if margen <= 0. {
+        // Un céntimo al menos: quedarse a cero no es aguantar, y sumando decimales el cero sale a veces un pelo por encima
+        if margen < 0.01 {
             resiste = false;
             let (mut bajo, mut alto) = (0., 1.);
             for _ in 0..48 {
                 let medio = (bajo + alto) / 2.;
-                if sobra(medio).is_some_and(|x| x > 0.) {
+                if sobra(medio).is_some_and(|x| x >= 0.01) {
                     bajo = medio;
                 } else {
                     alto = medio;
@@ -255,7 +256,7 @@ pub(super) fn exigir(h: &mut Hoja, c: &Cuenta, salto: f64, cesta: Value) -> Dato
             }
             let seguro = (lado * bajo * 100.).floor() / 100.;
             h.cuenta["lado_prudente"] = json!(seguro);
-            h.anotar(false, format!("Lado {lado:.2} · salto del {:.2} % en un lado · faltan {:.4} USDT · reducir proporcionalmente a lado {seguro:.2} o menos", salto*100., -margen));
+            h.anotar(false, format!("Lado {lado:.2} · salto del {:.2} % en un lado · faltan {:.4} USDT · reducir proporcionalmente a lado {seguro:.2} o menos", salto*100., 0.01-margen));
         }
     }
     h.cuenta["salto_exigido"] = json!(salto);
