@@ -868,8 +868,10 @@ async fn la_parada_rechazada_no_libera_el_contrato() {
             let mut c = oido::abre(&m.comun);
             c.tope = Some(14.);
             c.oscuras = Some(2.);
-            let mut foto = Cuenta::default();
-            foto.patrimonio = 50.;
+            let mut foto = Cuenta {
+                patrimonio: 50.,
+                ..Cuenta::default()
+            };
             foto.posiciones.insert(A.into(), 1.);
             c.fotos.push(foto);
             c.marcas.insert(A.into(), (T, 100.));

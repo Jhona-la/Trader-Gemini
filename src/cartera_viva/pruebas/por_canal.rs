@@ -2430,6 +2430,54 @@ fn una_ida_y_vuelta_entre_dos_listas_deja_aviso() {
     }
 }
 
+/// Los casos que deben fallar: que una orden nuestra que acaba en la respuesta, o cuyo primer aviso llega el último, se tome
+/// por ajena y no se vuelva a abrir nada.
+#[tokio::test(start_paused = true)]
+async fn la_nuestra_que_acaba_antes_que_sus_avisos_no_se_toma_por_ajena() {
+    for (numero, ajena) in [(12, false), (13, true)] {
+        let mut b = plaza();
+        b.papel = Papel::Bolsa;
+        let (_, mut bolsa) = dos_motores(Some(14.));
+        b.estado_api = bolsa.comun.clone();
+        oido::abre(&bolsa.comun).empresas = Some(Mapa::from([(S.into(), true)]));
+        let p = decidir_en(&mut bolsa, T, &cuenta(0., 50.), &[(S, 0.1)]).remove(0);
+        let recuerda = |m: &Motor| oido::abre(&m.comun).revision.recordar(&m.registro, 1);
+        recuerda(&bolsa);
+        let id = format!("{}{}", oido::PREFIJO_BOLSA, p.id);
+        let (lado, q) = p.esperado.unwrap();
+        let fila = json!({"symbol":S,"clientOrderId":id,"orderId":12,"side":lado_api(lado),"origQty":q.to_string(),
+            "executedQty":q.to_string(),"status":"FILLED"});
+        responder(&b, ORDEN, Ok(fila.to_string()));
+        let r = b.orden(&p).await;
+        assert!(
+            matches!(r, Ok(Respuesta::Parte { sigue: false, .. })),
+            "{r:?}"
+        );
+        bolsa.registro.pendientes.clear();
+        recuerda(&bolsa);
+        for (estado, z) in [
+            ("FILLED", q),
+            ("NEW", 0.),
+            ("PARTIALLY_FILLED", q / 2.),
+            ("FILLED", q),
+        ] {
+            oido::abre(&bolsa.comun).observar_orden(
+                &json!({"c":id,"s":S,"i":numero,"q":q.to_string(),"X":estado,
+                "z":z.to_string()}),
+            );
+            assert_eq!(
+                oido::abre(&bolsa.comun).revision.ajena,
+                ajena,
+                "{numero} {estado}"
+            );
+        }
+        // Acabada, otro final distinto sí es de otro.
+        oido::abre(&bolsa.comun)
+            .observar_orden(&json!({"c":id,"s":S,"i":12,"q":q.to_string(),"X":"CANCELED","z":"0"}));
+        assert!(oido::abre(&bolsa.comun).revision.ajena);
+    }
+}
+
 pub(super) fn armar(m: &mut Motor, s: &str) {
     m.registro
         .diario

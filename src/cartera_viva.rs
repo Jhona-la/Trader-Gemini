@@ -1438,8 +1438,10 @@ impl EvidenciaDiaria {
 
 #[test]
 fn cambia_la_evidencia_aunque_se_repita_el_sello() {
-    let mut c = Cuenta::default();
-    c.patrimonio = 100.;
+    let mut c = Cuenta {
+        patrimonio: 100.,
+        ..Cuenta::default()
+    };
     c.riesgo_diario
         .insert(("A".into(), "LONG".into()), (1., 100.));
     let mut comun = Comun::default();
@@ -3785,7 +3787,13 @@ impl Bolsa for Testnet {
             return Ok(Respuesta::SinTurno);
         };
         let cuerpo = cuerpo.replace(self.prefijo(), PREFIJO);
-        let r = interpretar(pedido, estado, &en_usdc.recibir(cuerpo)?);
+        let cuerpo = en_usdc.recibir(cuerpo)?;
+        let r = interpretar(pedido, estado, &cuerpo);
+        if matches!(r, Ok(Respuesta::EnLibro(..) | Respuesta::Parte { .. })) {
+            // Puede acabar aquí antes de su primer aviso: su número se aprende antes de olvidarla.
+            let id = format!("{}{}", self.prefijo(), pedido.id);
+            oido::abre(&self.estado_api).confirmar_orden(&id, &cuerpo);
+        }
         let s = &pedido.simbolo;
         if r == Ok(Respuesta::Rechazada(-1021)) {
             let primera = oido::abre(&self.estado_api).desfasadas.insert(s.clone());
@@ -3918,7 +3926,9 @@ impl RevisionOrdenes {
         let q = numero(&orden["q"]).ok()?;
         let z = numero(&orden["z"]).ok()?;
         if let Some((fin, cantidad, lleno)) = self.finales.get(id) {
-            return (fin == estado && *cantidad == q && *lleno == z).then_some(());
+            // Con el mismo número, un aviso de cuando seguía viva sólo puede llegar tarde.
+            let tarde = matches!(estado, "NEW" | "PARTIALLY_FILLED") && z <= *lleno;
+            return (tarde || fin == estado && *cantidad == q && *lleno == z).then_some(());
         }
         // Un PUT legítimo puede cambiar la cantidad antes del final.
         if matches!(
@@ -3974,6 +3984,19 @@ fn unidad_empresa(f: &Value) -> Value {
 }
 
 impl Comun {
+    fn confirmar_orden(&mut self, id: &str, cuerpo: &str) {
+        let r = &mut self.revision;
+        if self.empresas.is_none() || !r.propias.contains_key(id) {
+            return;
+        }
+        let v = serde_json::from_str::<Value>(cuerpo).unwrap_or_default();
+        if let Some(n) = v["orderId"].as_u64().filter(|n| *n > 0) {
+            if *r.nativas.entry(id.into()).or_insert(n) != n {
+                r.detener();
+            }
+        }
+    }
+
     fn observar_orden(&mut self, orden: &Value) {
         if self.empresas.is_none() {
             return;

@@ -691,8 +691,10 @@ fn lista_anterior_al_acuse_no_lo_invalida() {
 fn cambio_de_referencia_sin_hueco() {
     let mut c = Comun::default();
     c.oscuras = Some(2.);
-    let mut foto = Cuenta::default();
-    foto.patrimonio = 50.;
+    let mut foto = Cuenta {
+        patrimonio: 50.,
+        ..Cuenta::default()
+    };
     foto.posiciones.insert("A".into(), 0.6);
     foto.marcas.insert("A".into(), 100.);
     c.fotos.push(foto.clone());
@@ -727,8 +729,10 @@ pub(super) fn caduca_y_no_resucita() {
         let mut c = Comun::default();
         c.tope = Some(14.);
         c.oscuras = Some(2.);
-        let mut foto = Cuenta::default();
-        foto.patrimonio = 50.;
+        let mut foto = Cuenta {
+            patrimonio: 50.,
+            ..Cuenta::default()
+        };
         foto.posiciones.insert("A".into(), 0.6);
         c.fotos.push(foto);
         c.marcas.insert("A".into(), (1, 100.));
