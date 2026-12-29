@@ -529,8 +529,26 @@ fn un_cambio_sin_turno_no_inicia_calma_y_un_put_confirmado_si() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn un_saldo_posterior_no_cubre_un_llenado_atrasado() {
+    let b = plaza();
+    responder(&b, CUENTA, red("0", "1000"));
+    b.cuenta(false).await.unwrap();
+    b.actualizar(&json!({"T":T+2,"E":T+2,"a":{"B":[{"a":"USDT","wb":"999"}]}}))
+        .unwrap();
+    b.actualizar(&json!({"T":T+1,"E":T+1,"a":{"B":[],"P":[
+        {"s":S,"ps":"LONG","pa":"0.75","up":"0","ep":"100"}]}}))
+        .unwrap();
+    responder(&b, BREVE, red("0.75", "999"));
+    assert_eq!(
+        b.cuenta(false).await.unwrap().posiciones.get(S),
+        Some(&0.75)
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn solo_cambian_las_filas_del_aviso_y_a_los_treinta_segundos_manda_la_red() {
     let b = plaza();
+    b.origen_utc.store(T, std::sync::atomic::Ordering::Relaxed);
     responder(&b, CUENTA, red("0", "1000"));
     b.cuenta(false).await.unwrap();
     let mut v = json!({"e":"ACCOUNT_UPDATE","E":T+1,"T":T,"a":{"m":"ORDER",
@@ -727,6 +745,27 @@ fn la_sesion_solo_lleva_la_cabecera_sensible_a_la_bolsa_de_pruebas() {
         assert!(r.headers()["X-MBX-APIKEY"].is_sensitive());
         assert_eq!(p.coste.peso, 1);
     }
+}
+
+#[tokio::test]
+async fn cancelar_la_lectura_no_deja_peso_eterno() {
+    let oyente = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut b = plaza();
+    b.local = Some(oyente.local_addr().unwrap());
+    b.respuestas = None;
+    {
+        let envio = b.enviar(Peticion::publica(Dato::Indices));
+        tokio::pin!(envio);
+        tokio::select! {
+            _ = oyente.accept() => {}
+            _ = &mut envio => panic!("terminó sin respuesta"),
+        }
+    }
+    let luego = b.transcurrido() + 120_000;
+    assert_eq!(
+        b.presupuesto(MERCADO).unwrap().puerta.uso_efectivo(luego)[0],
+        0
+    );
 }
 
 #[tokio::test(start_paused = true)]

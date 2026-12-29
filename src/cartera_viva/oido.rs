@@ -24,12 +24,13 @@ const ENTRE_UNO_Y_OTRO: Duration = Duration::from_millis(250);
 
 /// El precio de un contrato, el de su acción, los dos de su libro y el número del último trato. Cero, si no se sabe.
 #[derive(Default)]
-struct Ficha([AtomicU64; 5], [AtomicU64; 4], Mutex<()>);
+struct Ficha([AtomicU64; 6], [AtomicU64; 4], Mutex<()>);
 const PRECIO: usize = 0;
 const INDICE: usize = 1;
 const COMPRA: usize = 2;
 const VENTA: usize = 3;
 const TRATO: usize = 4;
+const SECUENCIA_LIBRO: usize = 5;
 /// Lo que llega por cada ruta.
 const TRAE: [[usize; 2]; 2] = [[PRECIO, INDICE], [COMPRA, VENTA]];
 
@@ -59,6 +60,7 @@ struct Oido {
     /// Mensajes y letras que han llegado por cada ruta, y la hora que puso Binance en el último índice.
     llegan: [[AtomicU64; 2]; 2],
     con_datos: [AtomicBool; 2],
+    eventos_indice: Mapa<AtomicU64>,
     del_indice: AtomicU64,
 }
 
@@ -75,6 +77,10 @@ impl Oido {
             completo: AtomicBool::new(false),
             llegan: Default::default(),
             con_datos: Default::default(),
+            eventos_indice: nombres
+                .iter()
+                .map(|s| ((*s).to_owned(), AtomicU64::new(0)))
+                .collect(),
             del_indice: AtomicU64::new(0),
         }
     }
@@ -148,7 +154,7 @@ impl Oido {
         let mut cambia = false;
         let mut pon = |cual: usize, clave: &str| {
             if let Ok(x) = numero(&v[clave]) {
-                if x.is_finite() && x >= 0.0 {
+                if x.is_finite() && (x > 0.0 || x == 0.0 && TRAE[1].contains(&cual)) {
                     ficha.1[cual].store(self.hora(), Relaxed);
                 }
                 ficha.pon(cual, x);
@@ -168,10 +174,20 @@ impl Oido {
                 }
             }
             Some("markPriceUpdate") => {
+                if let Some(t) = v["E"].as_u64() {
+                    if self.eventos_indice[s].fetch_max(t, Relaxed) >= t {
+                        return true;
+                    }
+                }
                 pon(INDICE, "i");
                 self.del_indice.store(v["E"].as_u64().unwrap_or(0), Relaxed);
             }
             Some("bookTicker") => {
+                if let Some(u) = v["u"].as_u64() {
+                    if ficha.0[SECUENCIA_LIBRO].fetch_max(u, Relaxed) > u {
+                        return true;
+                    }
+                }
                 pon(COMPRA, "b");
                 pon(VENTA, "a");
             }
@@ -565,6 +581,7 @@ pub(super) struct Privada {
     voz: Option<Instant>,
     foto: Option<(Instant, Cuenta)>,
     importes: Mapa<f64>,
+    inicio_rest: u64,
     marca: (u64, u64),
     leyendo: bool,
     adelantar: bool,
@@ -596,6 +613,7 @@ impl Privada {
                 return Some(c.clone());
             }
         }
+        self.inicio_rest = inicio;
         (self.leyendo, self.marca) = (true, self.marca.max((inicio, 0)));
         None
     }
@@ -696,6 +714,11 @@ impl Testnet {
         let t = marca(v).ok_or("sin hora")?;
         // Dos avisos distintos pueden traer la misma hora: van en orden, y lo que dicen es lo que hay, no lo que cambia
         if t < e.marca {
+            // Un aviso parcial de otro contrato no cubre el cambio atrasado.
+            if t.0 >= e.inicio_rest {
+                e.foto = None;
+                e.leyendo = false;
+            }
             return Ok(());
         }
         (e.marca, e.leyendo) = (t, false);
@@ -1051,6 +1074,16 @@ mod pruebas {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn un_cero_no_renueva_un_indice_caducado() {
+        let mut m = mirada(7., 8., (9., 10.));
+        m.precios.remove("QUIETOUSDT");
+        let c = Canal::falso(&m);
+        tokio::time::advance(Duration::from_millis(2001)).await;
+        c.inyecta(json!({"e":"markPriceUpdate","s":T,"i":"0"}));
+        assert!(!c.reciente().unwrap().0.indices.contains_key(T));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn el_indice_caduca_a_los_dos_segundos_y_lo_que_solo_llega_al_cambiar_no() {
         let mut inicial = mirada(7., 8., (9., 10.));
         inicial.precios.remove("QUIETOUSDT");
@@ -1153,6 +1186,17 @@ mod pruebas {
         assert_eq!(o.mirada().unwrap().indices[T], 400.25);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn un_libro_atrasado_no_estrecha_el_hueco() {
+        let o = abierto();
+        o.rellena(&mirada(7., 8., (9., 10.)));
+        let nuevo = LIBRO
+            .replace("400900217", "400900218")
+            .replace("401.20", "405.20");
+        assert!(o.recibe(1, &nuevo) && o.recibe(1, LIBRO));
+        assert_eq!(o.mirada().unwrap().libros[T], (401., 405.20));
+    }
+
     /// El caso que debe fallar: que un lado que llega vacío deje el precio de antes. Lo vio el revisor de GitHub.
     #[tokio::test(start_paused = true)]
     async fn un_lado_del_libro_que_llega_vacio_se_olvida() {
@@ -1167,6 +1211,17 @@ mod pruebas {
         assert!(compra.is_nan() && venta == 401.20, "{compra} {venta}");
         assert!(o.recibe(1, LIBRO));
         assert_eq!(o.mirada().unwrap().libros[T], (401.00, 401.20));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn el_indice_atrasado_no_reemplaza_al_nuevo() {
+        let o = abierto();
+        o.rellena(&mirada(7., 8., (9., 10.)));
+        let nuevo = INDICE_DE
+            .replace("5380000", "5381000")
+            .replace("400.25", "405.25");
+        assert!(o.recibe(0, &nuevo) && o.recibe(0, INDICE_DE));
+        assert_eq!(o.mirada().unwrap().indices[T], 405.25);
     }
 
     #[tokio::test(start_paused = true)]

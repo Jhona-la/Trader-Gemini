@@ -2853,6 +2853,19 @@ struct Testnet {
     apalancamientos: Mutex<Mapa<u8>>,
 }
 
+struct EnvioPendiente<'a>(&'a Testnet, &'static str, Option<Reserva>);
+
+impl Drop for EnvioPendiente<'_> {
+    fn drop(&mut self) {
+        if let Some(r) = self.2.take() {
+            if let Ok(mut g) = self.0.presupuesto(self.1) {
+                g.puerta
+                    .cerrar(r, Desenlace::SinRespuesta, self.0.transcurrido());
+            }
+        }
+    }
+}
+
 impl Testnet {
     fn nueva(clave: &str, secreto: &str) -> Resultado<Self> {
         if clave.is_empty() || secreto.is_empty() {
@@ -3060,7 +3073,9 @@ impl Testnet {
         }
         let _ = RED.try_with(|r| *r.borrow_mut()[2].get_or_insert_with(Instant::now));
         let enviado = self.hora_envio(&p);
+        let mut pendiente = EnvioPendiente(self, p.origen(), Some(reserva));
         let respuesta = envio.send().await;
+        let reserva = pendiente.2.take().ok_or("falta reserva de envío")?;
         // Registrar fuera de la salida, sin consultas firmadas ni cabeceras.
         if let Some(t) = enviado {
             println!("BOLSA ENVIO {t} {}", p.metodo.como_str());
