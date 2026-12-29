@@ -76,6 +76,16 @@ fn numero(s: &str) -> Resultado<f64> {
         .ok_or_else(|| format!("número inválido «{s}»").into())
 }
 
+// Las dos columnas de repasa_noche/sesiones.rs toman el logaritmo de una razón positiva y finita.
+fn rendimiento(s: &str) -> Resultado<f64> {
+    let g = numero(s)?;
+    exige(
+        (f64::from_bits(1).ln()..=f64::MAX.ln()).contains(&g),
+        "logaritmo imposible",
+    )?;
+    Ok(g)
+}
+
 impl Punto {
     fn cifras(&self, suerte: f64) -> (f64, f64) {
         let n = self.noches.len() as f64;
@@ -163,6 +173,12 @@ fn preparar(lista: &mut [Escalon], noche: bool, quita: &[String]) -> Resultado<(
                 && r.promesa.iter().all(|p| p.vale(r.suerte));
             exige(bien, &format!("regla o promesa inválida «{id}»"))?;
         }
+        if noche {
+            exige(
+                Repartidor::distintas(e.reglas.iter().map(|r| r.texto.get())),
+                "dos identificadores para la misma regla nocturna",
+            )?;
+        }
         e.apuestas = vec![nueva()?; e.reglas.len()];
     }
     Ok(())
@@ -225,10 +241,10 @@ impl Escalon {
             let indice = self.reglas.iter().position(|r| r.id == id);
             let j = indice.ok_or_else(|| format!("LIBRO no admite «{id}» en ese escalón"))?;
             exige(datos[j].is_none(), "fecha y regla repetidas")?;
-            datos[j] = Some(numero(sim)?);
+            datos[j] = Some(rendimiento(sim)?);
             if !real.is_empty() {
                 exige(operada.is_none(), "dos reglas operadas")?;
-                operada = Some((j, numero(real)?));
+                operada = Some((j, rendimiento(real)?));
             }
         }
         let todas: Option<Vec<_>> = datos.into_iter().collect();
@@ -350,7 +366,21 @@ pub(crate) fn candidatas(
     ))
 }
 
-pub(crate) fn historia_confirmada(ruta: &Path) -> Resultado<String> {
+fn cotejar_libro(diario: &[u8], huella: &str) -> Resultado<()> {
+    for linea in std::str::from_utf8(diario)?.lines() {
+        let a: Value = serde_json::from_str(linea)?;
+        let sesion = &a["par"]["sesion"];
+        if a["estado"] == "aceptada" && !sesion.is_null() {
+            exige(
+                sesion["libro_sha256"].as_str() == Some(huella),
+                "otro libro en el repaso",
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn historia_confirmada(ruta: &Path, libro: &[u8]) -> Resultado<String> {
     use quantum_engine::model_manifest::{sha256_file, sha256_hex};
     let dir = ruta.parent().ok_or("sin carpeta de historia")?;
     let bloqueo = dir.join("repaso.lock");
@@ -364,14 +394,30 @@ pub(crate) fn historia_confirmada(ruta: &Path) -> Resultado<String> {
     archivo.try_lock_shared().map_err(|_| "repaso en curso")?;
     let (diario, pares, sesiones): (String, String, Option<String>) =
         serde_json::from_slice(&fs::read(dir.join("confirmado.json"))?)?;
+    let apuntes = fs::read(dir.join("repaso.jsonl"))?;
     let csv = fs::read_to_string(ruta)?;
     exige(
         sesiones == Some(sha256_hex(csv.as_bytes()))
-            && diario == sha256_file(&dir.join("repaso.jsonl"))?.1
+            && diario == sha256_hex(&apuntes)
             && pares == sha256_file(&dir.join("pares.csv"))?.1,
         "repaso sin confirmar",
     )?;
+    cotejar_libro(&apuntes, &sha256_hex(libro))?;
     Ok(csv)
+}
+
+// Misma apertura que repasa_noche/corrida.rs::ventana, en UTC.
+fn noche_terminada(fecha: NaiveDate, ahora: i64) -> bool {
+    (13..=15)
+        .map(|h| {
+            fecha
+                .and_hms_opt(h, 0, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp_millis()
+        })
+        .find(|&t| strategy_core::bolsa_abierta::negocia(t as u64))
+        .is_some_and(|t| ahora >= t + 1_800_000)
 }
 
 pub(crate) fn ejecutar(args: &[String]) -> Resultado<()> {
@@ -381,8 +427,9 @@ pub(crate) fn ejecutar(args: &[String]) -> Resultado<()> {
     let (saldo, pico) = (numero(s)?, numero(p)?);
     exige(saldo > 0.0 && pico >= saldo, "se exige 0 < saldo ≤ pico")?;
     let leer = |ruta: &str| fs::read_to_string(ruta).map_err(|e| format!("{ruta}: {e}"));
-    let mut l = leer_libro(leer(libro)?.as_bytes())?;
-    let csv = historia_confirmada(Path::new(historia))?;
+    let datos = leer(libro)?;
+    let mut l = leer_libro(datos.as_bytes())?;
+    let csv = historia_confirmada(Path::new(historia), datos.as_bytes())?;
     let mut lineas = csv.trim_start_matches('\u{feff}').lines();
     exige(lineas.next() == Some(CABECERA), "cabecera inválida")?;
     let mut filas: Vec<Fila> = Vec::new();
@@ -396,7 +443,8 @@ pub(crate) fn ejecutar(args: &[String]) -> Resultado<()> {
     let mut partes = [0.0; 2];
     let mut vistos = [None; 2];
     let mut ultima = None;
-    let hoy = (chrono::Utc::now() - chrono::Duration::hours(5)).date_naive();
+    let ahora = chrono::Utc::now();
+    let hoy = (ahora - chrono::Duration::hours(5)).date_naive();
     for grupo in filas.chunk_by(|a, b| a[..2] == b[..2]) {
         let [dia, tipo, s, p, ..] = grupo[0];
         let fecha = NaiveDate::parse_from_str(dia, "%Y-%m-%d")?;
@@ -406,6 +454,12 @@ pub(crate) fn ejecutar(args: &[String]) -> Resultado<()> {
         let exacta = dia.len() == 10 && fecha.to_string() == dia && fecha <= hoy;
         exige(dia >= "1970-01-01", "fecha anterior al origen Unix")?;
         exige(orden && exacta, "fecha repetida o inválida")?;
+        if i == 0 && fecha == hoy {
+            exige(
+                noche_terminada(fecha, ahora.timestamp_millis()),
+                "noche sin terminar",
+            )?;
+        }
         ultima = Some(fecha);
         vistos[i] = ultima;
         let (dinero, parte) = (numero(s)?, numero(p)?);
@@ -544,6 +598,57 @@ mod pruebas {
     const SESIONES: &str = include_str!("../../tests/dirige/SESIONES.csv");
     const SALIDAS: [&str; 3] = ["regla.json", "decisiones.jsonl", "LO_QUE_DECIDE.md"];
     const TRIO: [f64; 3] = [0.0, 0.15, 0.20];
+
+    #[test]
+    fn rechaza_logaritmos_imposibles_en_ambas_columnas() {
+        for (real, sim) in [("0", "1000"), ("-1000", "0")] {
+            let fila = [[
+                "2026-12-14",
+                "noche",
+                "50",
+                "1",
+                "breve",
+                real,
+                sim,
+                "cuenta",
+            ]];
+            assert!(mesa(1).cerrar(&fila, 50., 1.).is_err());
+        }
+        assert!(rendimiento("-1").is_ok());
+        assert!(rendimiento("-40").is_ok());
+    }
+
+    #[test]
+    fn espera_el_fin_de_la_noche_en_ambos_horarios() {
+        for (mes, hora) in [(9, 13), (12, 14)] {
+            let dia = NaiveDate::from_ymd_opt(2026, mes, 14).unwrap();
+            let fin = dia
+                .and_hms_opt(hora, 30, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp_millis();
+            assert!(!noche_terminada(dia, fin - 1));
+            assert!(noche_terminada(dia, fin));
+        }
+    }
+
+    #[test]
+    fn solo_vincula_sesiones_aceptadas() {
+        let diario = br#"{"estado":"aceptada","par":{"sesion":{"libro_sha256":"a"}}}
+{"estado":"retirada","par":{"sesion":{"libro_sha256":"b"}}}"#;
+        assert!(cotejar_libro(diario, "a").is_ok());
+        assert!(cotejar_libro(diario, "b").is_err());
+    }
+
+    #[test]
+    fn detecta_dos_nombres_para_la_misma_orden() {
+        let mut libro: Value = serde_json::from_str(LIBRO).unwrap();
+        let reglas = &mut libro["noche"][0]["reglas"];
+        let mut copia = reglas[0]["texto"].clone();
+        copia["senal"] = json!(0);
+        reglas[1]["texto"] = copia;
+        assert!(leer_libro(&serde_json::to_vec(&libro).unwrap()).is_err());
+    }
 
     fn mesa(n: usize) -> Escalon {
         let mut l: Libro = serde_json::from_str(LIBRO).unwrap();
