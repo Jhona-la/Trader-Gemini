@@ -651,6 +651,7 @@ impl Vivo {
                 mantenimiento += mantenimiento::margen(ts, n).unwrap_or_default();
             }
         }
+        // Lo que no trabaja sí es garantía: lo que ocupa otro motor se descuenta de la cuenta entera
         let presupuesto = (0.8 * capital).min(0.8 * cuenta.patrimonio - margen.ajeno);
         let mut libre = presupuesto - margen.iniciales.values().sum::<f64>();
         let freno = cuenta.frena(mantenimiento, ahora);
@@ -1656,6 +1657,31 @@ pub(super) mod pruebas {
         assert_eq!(p.values().filter(|p| p.0 != 0.0).count(), 1);
         c.mantenimiento = 50.01;
         assert!(pesos(&c).values().all(|p| p.0 == 0.0));
+    }
+
+    /// Con 400 en la cuenta y 100 trabajando se pide lo mismo que con 100, y lo que otro motor tenga ocupado sale de lo que espera.
+    /// El caso que debe fallar: que por tener las monedas 80 de garantía no se pueda comprar nada, habiendo 320.
+    #[test]
+    fn lo_que_no_trabaja_sigue_siendo_garantia() {
+        let (mut v, mirada, reglas) = escenario(0.35);
+        v.trabaja = 100.0;
+        let pesos = |patrimonio, ajeno, mantenimiento| {
+            let c = Cuenta {
+                patrimonio,
+                ajeno,
+                mantenimiento,
+                ..con_palanca(20, 1000.0)
+            };
+            let q = v.pesos(&mirada, v.mirado, &c, &reglas, &mut Memoria::default());
+            q.unwrap().pesos
+        };
+        let sola = pesos(100.0, 0.0, 0.0);
+        assert!(sola.values().any(|p| p.0 != 0.0));
+        assert_eq!(pesos(400.0, 80.0, 50.01), sola);
+        for (ajeno, mantenimiento) in [(320.0, 0.0), (0.0, 200.01)] {
+            let nada = pesos(400.0, ajeno, mantenimiento);
+            assert!(nada.values().all(|p| p.0 == 0.0), "{ajeno} {mantenimiento}");
+        }
     }
 
     #[test]

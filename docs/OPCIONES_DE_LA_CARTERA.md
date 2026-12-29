@@ -92,7 +92,7 @@ seguir haciéndolo.
 | Campo | Qué es | Si no se dice | Valores que admite |
 |---|---|---|---|
 | desde | Dólares en la cuenta desde los que manda | 0 | La primera, 0. Las demás, cada vez más |
-| trabaja | El dinero que trabaja como mucho, en dólares: con más, todo se hace como si sólo hubiera ése, y el resto espera. No cuenta la noche en que la bolsa vuelve de un fin de semana o una fiesta, de ocho de la tarde a siete de la mañana de Nueva York: ahí trabaja todo. El escalón se elige con el dinero entero, y el freno del día mira la cuenta entera | Trabaja todo | De lo que diga `desde`, y 50 como poco, a mil millones |
+| trabaja | El dinero que trabaja como mucho, en dólares: con más, lo que se pone en total, lo que cabe en cada contrato y cada orden salen como si sólo hubiera ése. El resto espera, y sigue siendo garantía: el margen y lo que ocupe otro motor se miran en la cuenta entera. No cuenta la noche en que la bolsa vuelve de un fin de semana o una fiesta, de ocho de la tarde a siete de la mañana de Nueva York: ahí trabaja todo. El escalón se elige con el dinero entero, y el freno del día mira la cuenta entera | Trabaja todo | De lo que diga `desde`, y 50 como poco, a mil millones |
 | veces | Lo que se pone entre todos, en veces la cuenta. Nunca más que lo que digan las opciones | Lo de las opciones | De 1 a 20 |
 | en_uno | Lo más que se pone en un contrato, en partes de la cuenta. Lo que ya se lleva no se recorta al pasar a una regla con menos, y lo mismo con `pierde` y `dolares` | TG_CARTERA_BOLSA_EN_UNO | De 0,05 a 2 |
 | pierde | La parte de la cuenta que se puede llevar su peor salto | TG_CARTERA_BOLSA_PIERDE | De 0,01 a 0,5 |

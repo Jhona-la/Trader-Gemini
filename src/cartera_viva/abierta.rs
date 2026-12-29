@@ -2931,13 +2931,24 @@ mod pruebas {
         );
     }
 
-    /// De lunes a viernes, con tope de dinero todo sale como si sólo hubiera ése, y la noche en que vuelve la bolsa trabaja entero.
+    /// De lunes a viernes, con tope de dinero todo sale como si sólo hubiera ése, y la noche en que vuelve la bolsa trabaja entero,
+    /// hasta las siete de la mañana de Nueva York, en verano y en invierno.
     /// El caso que debe fallar: que el tope valga siempre, o que no valga nunca.
     #[tokio::test]
     async fn entre_semana_trabaja_como_mucho_lo_que_diga_la_regla() {
         let reglas = cerrada::catalogo(&info()).unwrap();
-        for (dias, trabaja) in [(0, 40_000.0), (2, 10_000.0)] {
-            let t = T + dias * 24 * HORA_MS;
+        // T es el lunes 14 de septiembre a las 02 UTC. El 26 de noviembre fue festivo.
+        let siete = T + 9 * HORA_MS;
+        let viernes = T + (74 * 24 + 10) * HORA_MS;
+        for (t, trabaja) in [
+            (T, 40_000.0),
+            (T + 24 * HORA_MS, 10_000.0),
+            (T + 48 * HORA_MS, 10_000.0),
+            (siete - MINUTO_MS, 40_000.0),
+            (siete, 10_000.0),
+            (viernes - MINUTO_MS, 40_000.0),
+            (viernes, 10_000.0),
+        ] {
             let mut salen = Vec::new();
             for (patrimonio, regla) in
                 [(40_000.0, json!({"trabaja": 10_000})), (trabaja, json!({}))]
@@ -2948,12 +2959,13 @@ mod pruebas {
                 };
                 let (ajustes, mut m) = (con_regla(regla), Memoria::default());
                 let b = Feria::nueva(t + 300);
-                let o = calcular(&b, &reglas, t - HORA_MS, &ajustes, &c, &mut m).await;
+                let o =
+                    calcular(&b, &reglas, t - t % HORA_MS - HORA_MS, &ajustes, &c, &mut m).await;
                 let o = o.unwrap();
-                assert_eq!(o.vivo.as_ref().unwrap().dinero(&c), trabaja, "{dias}");
+                assert_eq!(o.vivo.as_ref().unwrap().dinero(&c), trabaja, "{t}");
                 salen.push(o.pesos);
             }
-            assert!(!salen[0].is_empty() && salen[0] == salen[1], "{dias}");
+            assert!(!salen[0].is_empty() && salen[0] == salen[1], "{t}");
         }
     }
 
