@@ -258,6 +258,14 @@ impl Oido {
         t != 0 && self.hora().saturating_sub(t) <= 2_000
     }
 
+    /// Sin los índices viejos: llega uno cada segundo, y con más de dos no vale.
+    fn fresca(&self) -> Option<Mirada> {
+        let mut m = self.mirada()?;
+        m.indices
+            .retain(|s, _| self.fichas.get(s).is_some_and(|f| self.al_dia(f)));
+        Some(m)
+    }
+
     fn mirada(&self) -> Option<Mirada> {
         if !self.vale() {
             return None;
@@ -437,10 +445,7 @@ impl Canal {
     pub(super) fn sigue_precios(&self, anterior: Option<Cambios>) -> Option<(Mirada, Cambios)> {
         let o = self.oido()?;
         let mut salida = abre(&o.cambios);
-        let mut m = o.mirada()?;
-        // El índice llega cada segundo: con más de dos no vale tampoco aquí.
-        m.indices
-            .retain(|s, _| (o.fichas.get(s)).is_some_and(|f| o.al_dia(f)));
+        let m = o.fresca()?;
         if let Some(rx) = anterior.filter(|rx| !rx.is_closed()) {
             return Some((m, rx));
         }
@@ -553,6 +558,12 @@ impl Canal {
 
     /// Lo último de todos, si se puede creer.
     pub(super) fn mirada(&self) -> Option<Mirada> {
+        self.oido()?.fresca()
+    }
+
+    /// Lo último que se oyó, por viejo que sea: la plaza de mentira contesta con lo que tiene grabado.
+    #[cfg(test)]
+    pub(super) fn grabada(&self) -> Option<Mirada> {
         self.oido()?.mirada()
     }
 
@@ -1115,6 +1126,7 @@ mod pruebas {
         assert!(cola.try_recv().unwrap().3.is_nan());
         let (m, _) = c.sigue_precios(None).unwrap();
         assert!(m.indices.is_empty() && m.precios[T] == 9.);
+        assert!(c.mirada().unwrap().indices.is_empty());
     }
 
     #[tokio::test(start_paused = true)]

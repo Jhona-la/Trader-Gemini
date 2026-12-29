@@ -2931,6 +2931,73 @@ mod pruebas {
         );
     }
 
+    /// De lunes a viernes, con tope de dinero todo sale como si sólo hubiera ése, y la noche en que vuelve la bolsa trabaja entero,
+    /// hasta las siete de la mañana de Nueva York, en verano y en invierno.
+    /// El caso que debe fallar: que el tope valga siempre, o que no valga nunca.
+    #[tokio::test]
+    async fn entre_semana_trabaja_como_mucho_lo_que_diga_la_regla() {
+        let reglas = cerrada::catalogo(&info()).unwrap();
+        // T es el lunes 14 de septiembre a las 02 UTC. El 26 de noviembre fue festivo.
+        let siete = T + 9 * HORA_MS;
+        let viernes = T + (74 * 24 + 10) * HORA_MS;
+        for (t, trabaja) in [
+            (T, 40_000.0),
+            (T + 24 * HORA_MS, 10_000.0),
+            (T + 48 * HORA_MS, 10_000.0),
+            (siete - MINUTO_MS, 40_000.0),
+            (siete, 10_000.0),
+            (viernes - MINUTO_MS, 40_000.0),
+            (viernes, 10_000.0),
+        ] {
+            let mut salen = Vec::new();
+            for (patrimonio, regla) in
+                [(40_000.0, json!({"trabaja": 10_000})), (trabaja, json!({}))]
+            {
+                let c = Cuenta {
+                    patrimonio,
+                    ..de_sobra()
+                };
+                let (ajustes, mut m) = (con_regla(regla), Memoria::default());
+                let b = Feria::nueva(t + 300);
+                let o =
+                    calcular(&b, &reglas, t - t % HORA_MS - HORA_MS, &ajustes, &c, &mut m).await;
+                let o = o.unwrap();
+                assert_eq!(o.vivo.as_ref().unwrap().dinero(&c), trabaja, "{t}");
+                salen.push(o.pesos);
+            }
+            assert!(!salen[0].is_empty() && salen[0] == salen[1], "{t}");
+        }
+    }
+
+    /// El escalón se elige con el dinero entero y no con el que trabaja, y si un minuto no salen los pesos sigue trabajando el de
+    /// antes. El caso que debe fallar: que quien trabaja con 10.000 no pase nunca al escalón de los 40.000.
+    #[tokio::test]
+    async fn el_tope_no_impide_subir_de_escalon() {
+        let reglas = cerrada::catalogo(&info()).unwrap();
+        let regla = json!({"reglas": [{"trabaja": 10_000}, {"desde": 40_000}]}).to_string();
+        let ajustes = Ajustes {
+            repartidor: Repartidor::lee(regla.as_bytes()).map(Arc::new),
+            ..con_regla(json!({}))
+        };
+        let con = |patrimonio| Cuenta {
+            patrimonio,
+            ..de_sobra()
+        };
+        let t = T + 24 * HORA_MS;
+        let (b, mut m) = (Feria::nueva(t + 300), Memoria::default());
+        let o = calcular(&b, &reglas, t - HORA_MS, &ajustes, &con(39_000.0), &mut m).await;
+        let mut v = o.unwrap().vivo.unwrap();
+        assert_eq!(v.trabaja, 10_000.0);
+        let mirada = Mirada::pide(&b, true).await.unwrap();
+        for (mirada, cuenta, sale) in [
+            (&mirada, 45_000.0, true),
+            (&Mirada::default(), 20_000.0, false),
+        ] {
+            let q = v.pesos_de_ahora(mirada, b.ahora(), &con(cuenta), &reglas, &mut m);
+            assert_eq!((q.is_ok(), v.trabaja), (sale, f64::INFINITY), "{cuenta}");
+        }
+    }
+
     /// Se llenó un trozo y sigue prometiendo como para entrar: se pide lo que falta, y ese minuto no espera a venderse. El caso
     /// que debe fallar: pedir menos de una orden, que Binance no admite, y quedarse sin la salida.
     #[tokio::test]

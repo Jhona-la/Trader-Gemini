@@ -348,6 +348,9 @@ impl Lados {
     }
 }
 
+/// Desde que la bolsa vuelve de un fin de semana o de una fiesta, a las ocho de la tarde de Nueva York, hasta las siete.
+const VUELVE_MS: u64 = 11 * HORA_MS;
+
 /// Lo que hace falta para rehacer los pesos con otro precio.
 pub(super) struct Vivo {
     pub(super) regla: Regla,
@@ -363,6 +366,8 @@ pub(super) struct Vivo {
     pub(super) mirado: u64,
     /// La parte de la cuenta con la que se decidió por última vez. Con cero sólo se suelta.
     pub(super) parte: f64,
+    /// Y el dinero que trabajaba como mucho.
+    pub(super) trabaja: f64,
     #[cfg(test)]
     pub(super) notas: Option<Mutex<Vec<bolsa_abierta::Nota>>>,
 }
@@ -427,11 +432,16 @@ impl Vivo {
         self.abierta() || self.asia.is_some()
     }
 
-    /// El dinero con el que se hacen todas sus cuentas: el de la cartera, o la parte que diga la regla. Si no se abre nada, lo que
-    /// se lleva se suelta con las cuentas de siempre.
-    pub(super) fn dinero(&self, cuenta: &Cuenta) -> f64 {
+    /// El dinero que es suyo: el de la cartera, o la parte que diga la regla. Con éste se elige qué escalón manda. Si no se abre
+    /// nada, lo que se lleva se suelta con las cuentas de siempre.
+    fn suyo(&self, cuenta: &Cuenta) -> f64 {
         let parte = if self.parte > 0.0 { self.parte } else { 1.0 };
         reparto::parte_cartera(cuenta.patrimonio) * parte
+    }
+
+    /// El dinero con el que se hacen todas sus cuentas: el suyo, hasta lo que diga su escalón que trabaja como mucho.
+    pub(super) fn dinero(&self, cuenta: &Cuenta) -> f64 {
+        self.suyo(cuenta).min(self.trabaja)
     }
 
     /// Lo más que se añade a un contrato de una vez con esta cuenta, en dólares, si ahora se entra por partes.
@@ -470,15 +480,19 @@ impl Vivo {
         memoria: &mut Memoria,
     ) -> Resultado<Quieren> {
         let antes = (self.manda, memoria.manda, self.cierra, memoria.cierra);
-        let era = self.parte;
+        let era = (self.parte, self.trabaja);
         self.parte =
             (self.ajustes.repartidor.as_ref()).map_or(1.0, |r| r.pone(self.abierta(), ahora));
-        let capital = self.dinero(cuenta);
+        let capital = self.suyo(cuenta);
         self.al_dinero(capital, memoria);
+        let vuelve = regla::cerrada(ahora.saturating_sub(VUELVE_MS));
+        self.trabaja = (self.manda.trabaja)
+            .filter(|_| self.abierta() && !vuelve)
+            .unwrap_or(f64::INFINITY);
         let q = self.pesos(mirada, ahora, cuenta, reglas, memoria);
         if q.is_err() {
             (self.manda, memoria.manda, self.cierra, memoria.cierra) = antes;
-            self.parte = era;
+            (self.parte, self.trabaja) = era;
             return q;
         }
         if memoria.manda != antes.1 {
@@ -637,6 +651,7 @@ impl Vivo {
                 mantenimiento += mantenimiento::margen(ts, n).unwrap_or_default();
             }
         }
+        // Lo que no trabaja sí es garantía: lo que ocupa otro motor se descuenta de la cuenta entera
         let presupuesto = (0.8 * capital).min(0.8 * cuenta.patrimonio - margen.ajeno);
         let mut libre = presupuesto - margen.iniciales.values().sum::<f64>();
         let freno = cuenta.frena(mantenimiento, ahora);
@@ -1222,6 +1237,7 @@ pub(super) fn seleccion(
         nombres: velas.iter().map(|(s, _)| (*s).clone()).collect(),
         mirado: 0,
         parte: 1.0,
+        trabaja: f64::INFINITY,
         #[cfg(test)]
         notas: std::env::var_os("TG_SIMULA_ORDENES").map(|_| Mutex::default()),
     })
@@ -1314,6 +1330,7 @@ pub(super) mod pruebas {
             nombres,
             mirado: T + MINUTO_MS,
             parte: 1.0,
+            trabaja: f64::INFINITY,
             notas: None,
         };
         (vivo, Mirada::solo(precios), reglas)
@@ -1640,6 +1657,31 @@ pub(super) mod pruebas {
         assert_eq!(p.values().filter(|p| p.0 != 0.0).count(), 1);
         c.mantenimiento = 50.01;
         assert!(pesos(&c).values().all(|p| p.0 == 0.0));
+    }
+
+    /// Con 400 en la cuenta y 100 trabajando se pide lo mismo que con 100, y lo que otro motor tenga ocupado sale de lo que espera.
+    /// El caso que debe fallar: que por tener las monedas 80 de garantía no se pueda comprar nada, habiendo 320.
+    #[test]
+    fn lo_que_no_trabaja_sigue_siendo_garantia() {
+        let (mut v, mirada, reglas) = escenario(0.35);
+        v.trabaja = 100.0;
+        let pesos = |patrimonio, ajeno, mantenimiento| {
+            let c = Cuenta {
+                patrimonio,
+                ajeno,
+                mantenimiento,
+                ..con_palanca(20, 1000.0)
+            };
+            let q = v.pesos(&mirada, v.mirado, &c, &reglas, &mut Memoria::default());
+            q.unwrap().pesos
+        };
+        let sola = pesos(100.0, 0.0, 0.0);
+        assert!(sola.values().any(|p| p.0 != 0.0));
+        assert_eq!(pesos(400.0, 80.0, 50.01), sola);
+        for (ajeno, mantenimiento) in [(320.0, 0.0), (0.0, 200.01)] {
+            let nada = pesos(400.0, ajeno, mantenimiento);
+            assert!(nada.values().all(|p| p.0 == 0.0), "{ajeno} {mantenimiento}");
+        }
     }
 
     #[test]

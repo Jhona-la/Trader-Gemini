@@ -649,6 +649,7 @@ impl<'a> Visto<'a> {
             nombres: self.cierre.nombres().map(String::from).collect(),
             mirado: 0,
             parte: 1.0,
+            trabaja: f64::INFINITY,
             asia: None,
             #[cfg(test)]
             notas: None,

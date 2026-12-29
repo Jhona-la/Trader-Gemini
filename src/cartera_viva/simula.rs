@@ -1320,7 +1320,7 @@ impl Bolsa for Grabada {
             Dato::Precios | Dato::Indices | Dato::Libros | Dato::LibrosReales
                 if self.canal.is_some() =>
             {
-                let m = self.canal().unwrap().mirada().ok_or("sin foto")?;
+                let m = self.canal().unwrap().grabada().ok_or("sin foto")?;
                 (m.precios.iter()).map(|(s,p)| {
                     let (b,a)=m.libros[s];
                     json!({"symbol":s,"price":p,"indexPrice":m.indices[s],"bidPrice":b,"askPrice":a})
@@ -1467,7 +1467,7 @@ impl Bolsa for Grabada {
             .filter(|(_, p)| p.0 != 0.0);
         let mut patrimonio = e.patrimonio();
         if let Some(c) = self.canal() {
-            let m = c.mirada().unwrap_or_default();
+            let m = c.grabada().unwrap_or_default();
             patrimonio = e.saldo;
             for (s, &(q, p)) in abiertas.clone() {
                 patrimonio += q * (m.precios.get(s).ok_or("sin foto")? - p);

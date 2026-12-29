@@ -49,6 +49,9 @@ const LO_QUE_COBRA: f64 = 4.0;
 pub(super) struct Manda {
     /// Desde cuánto dinero en la cuenta, en dólares.
     desde: f64,
+    /// El dinero que trabaja como mucho, en dólares. Lo que pase de ahí espera: de lunes a viernes no cabe, y ponerlo sólo hace las
+    /// caídas más grandes. La noche en que vuelve la bolsa sí cabe, y trabaja todo.
+    pub(super) trabaja: Option<f64>,
     /// Lo que se pone entre todos, en veces la cuenta. Más que lo de siempre, nunca.
     veces: Option<f64>,
     /// Lo más que se pone en un contrato, en partes de la cuenta, y lo que se puede llevar de ella su peor salto.
@@ -97,6 +100,7 @@ impl Default for Manda {
     fn default() -> Self {
         Self {
             desde: 0.0,
+            trabaja: None,
             veces: None,
             en_uno: None,
             pierde: None,
@@ -131,6 +135,7 @@ impl Manda {
 
     fn vale(&self) -> bool {
         (0.0..f64::INFINITY).contains(&self.desde)
+            && entre(self.trabaja, self.desde.max(50.0), 1e9)
             && entre(self.veces, 1.0, 20.0)
             && entre(self.en_uno, 0.05, 2.0)
             && entre(self.pierde, 0.01, 0.5)
@@ -418,6 +423,7 @@ mod pruebas {
         assert_eq!(Manda::siempre(Some(40.0)).una_vez(50.0), Some(40.0));
         assert_eq!(Manda::siempre(None).una_vez(50.0), None);
         for (campo, valen, no_valen) in [
+            ("trabaja", vec![json!(50)], vec![json!(49), json!(2e9)]),
             ("dolares", vec![json!(10)], vec![json!(9), json!("10")]),
             ("suyo", vec![json!(0.02)], vec![json!(0.0), json!(0.06)]),
             (
@@ -505,6 +511,11 @@ mod pruebas {
         for (suelta, vale) in [(0.1, false), (0.2, true), (20.0, true), (21.0, false)] {
             let r = lee(json!({"reglas": [{"parte": [0.1, 20, 60], "suelta": suelta}]}));
             assert_eq!(r.is_some(), vale, "{suelta}");
+        }
+        // Un escalón no trabaja con menos dinero del que hace falta para llegar a él
+        for (trabaja, vale) in [(699, false), (700, true)] {
+            let r = json!({"reglas": [{}, {"desde": 700, "trabaja": trabaja}]});
+            assert_eq!(lee(r).is_some(), vale, "{trabaja}");
         }
         assert!(lee(json!({"reglas": []})).is_none());
         assert!(lee(json!({"reglas": [{}, {"desde": 700}, {"desde": 700}]})).is_none());
