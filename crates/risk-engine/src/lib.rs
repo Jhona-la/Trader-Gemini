@@ -8,6 +8,7 @@ pub mod copulas_store;
 pub mod correlation_guard;
 pub mod cramer_lundberg;
 pub mod dirac_monopole_chern_bundle;
+pub mod director;
 pub mod drawdown;
 /// V4N-ANEXO (revision de nivel 1 de M, R:861): solo para pruebas, con la feature
 /// `barrera-de-la-decision` (la activan las dev-dependencies del host; el binario no la lleva).

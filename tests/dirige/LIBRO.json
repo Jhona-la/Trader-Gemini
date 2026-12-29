@@ -1,0 +1,58 @@
+{
+  "caida": 0.5,
+  "quita": ["AUSDT"],
+  "noche": [
+    {
+      "desde": 0, "dispersion": 0.10,
+      "reglas": [
+        {
+          "id": "breve", "texto": {"desde":0, "dolares":400.00, "aguanta":120}, "suerte": 0.05,
+          "promesa": [
+            {"saldo":50, "noches":[[0.16,-0.01],[0.12,-0.02],[0.15,-0.03],[0.17,-0.01]]},
+            {"saldo":20000, "noches":[[0.06,-0.02],[0.07,-0.01],[0.05,-0.01],[0.08,-0.02]]}
+          ]
+        },
+        {
+          "id": "larga", "texto": {"desde":0,"dolares":300,"aguanta":480}, "suerte": 0.08,
+          "promesa": [
+            {"saldo":50, "noches":[[0.12,-0.02],[0.14,-0.01],[0.16,-0.02]]},
+            {"saldo":20000, "noches":[[0.06,-0.02],[0.05,-0.03],[0.04,-0.02]]}
+          ]
+        },
+        {
+          "id": "limitada", "texto": {"desde":0,"dolares":100,"nota":14}, "suerte": 0.06,
+          "promesa": [
+            {"saldo":50, "noches":[[0.12,-0.03],[0.11,-0.01],[0.09,-0.02]]},
+            {"saldo":20000, "noches":[[0.04,-0.01],[0.06,-0.02],[0.02,-0.01]]}
+          ]
+        }
+      ]
+    },
+    {
+      "desde": 700, "dispersion": 0.06,
+      "reglas": [
+        {
+          "id": "amplia", "texto": {"desde":700,"parte":[0.05,60,1500],"suelta":2}, "suerte": 0.08,
+          "promesa": [
+            {"saldo":50, "noches":[[0.10,-0.02],[0.14,-0.03],[0.12,-0.02]]},
+            {"saldo":20000, "noches":[[0.04,-0.01],[0.07,-0.01],[0.05,-0.02]]}
+          ]
+        }
+      ]
+    }
+  ],
+  "cierre": [
+    {
+      "desde": 0, "dispersion": 0.08,
+      "reglas": [
+        {
+          "id": "festivo", "texto": {"desde":0,"veces":5.0,"pierde":0.045,"en_uno":0.56}, "suerte": 0.10,
+          "promesa": [
+            {"saldo":50, "noches":[[0.18,-0.04],[0.14,-0.02],[0.16,-0.02]]},
+            {"saldo":20000, "noches":[[0.09,-0.02],[0.11,-0.01],[0.10,-0.03]]}
+          ]
+        }
+      ]
+    }
+  ]
+}

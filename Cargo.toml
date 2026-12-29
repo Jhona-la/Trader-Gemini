@@ -67,7 +67,7 @@ warp = "0.3"
 
 tokio = { version = "1.37.0", features = ["rt-multi-thread", "macros"] }
 serde = { version = "1.0", features = ["derive", "rc"] }
-serde_json = "1.0"
+serde_json = { version = "1.0", features = ["raw_value"] }
 arc-swap = "1.7.1"
 crossbeam = "0.8.4"
 hmac = "0.12"
@@ -108,6 +108,10 @@ tokio = { version = "1.37.0", features = ["test-util"] }
 [[bin]]
 name = "cartera_seis"
 path = "src/bin/cartera_seis.rs"
+
+[[bin]]
+name = "dirige"
+path = "src/bin/dirige.rs"
 
 [[bin]]
 name = "repasa_cierre"
