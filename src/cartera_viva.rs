@@ -1424,7 +1424,8 @@ async fn cuenta_con_marcas(
 
 impl Diario {
     fn requiere_paradas(&self) -> bool {
-        self.relevo.is_some() || self.recibido || !self.seguros.is_empty()
+        let queda = self.seguros.values().any(parada::Seguro::queda);
+        self.relevo.is_some() || self.recibido || queda
     }
 
     /// `previo` es la última lectura de un día anterior: con ella empieza el día, aunque la red falle
@@ -2707,10 +2708,7 @@ impl Gobernador {
         match std::fs::read_to_string(&ruta) {
             Ok(s) => {
                 // Si no se entiende, un minuto: es peor no arrancar que esperar de más
-                let fin = s
-                    .trim()
-                    .parse::<u64>()
-                    .unwrap_or(utc.saturating_add(MINUTO_MS));
+                let fin = Self::fin_escrito(&s, utc).unwrap_or(utc.saturating_add(MINUTO_MS));
                 self.pausa_hasta = ahora.saturating_add(fin.saturating_sub(utc));
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -2720,9 +2718,19 @@ impl Gobernador {
         Ok(())
     }
 
+    /// Binance no castiga más de tres días. Un número mayor no es una espera, y creérselo dejaría la cartera sin poder cerrar.
+    fn fin_escrito(texto: &str, utc: u64) -> Option<u64> {
+        let fin: u64 = texto.trim().parse().ok()?;
+        (fin <= utc.saturating_add(3 * MS_POR_DIA_UTC)).then_some(fin)
+    }
+
     fn guardar_pausa(&self, ahora: u64, utc: u64) -> Resultado<()> {
         if let Some(ruta) = &self.archivo {
+            // Si otro dejó escrita una más larga, vale la suya
+            let previo = std::fs::read_to_string(ruta).ok();
+            let previo = previo.and_then(|s| Self::fin_escrito(&s, utc));
             let fin = utc.saturating_add(self.pausa_hasta.saturating_sub(ahora));
+            let fin = fin.max(previo.unwrap_or(0));
             write_atomic(ruta, fin.to_string().as_bytes()).map_err(|e| e.to_string())?;
         }
         Ok(())
@@ -9136,6 +9144,37 @@ mod pruebas {
             assert!(g.reservar(&envio, fin - 1).is_none());
             assert!(g.reservar(&envio, fin).is_some());
         }
+    }
+
+    #[test]
+    fn una_espera_corta_no_pisa_otra_larga() {
+        let ruta = carpeta_propia().with_extension("esperas");
+        for fin in [90_000, 10_000] {
+            let mut g = Gobernador::nuevo();
+            g.archivo = Some(ruta.clone());
+            g.pausa_hasta = fin;
+            g.guardar_pausa(0, 1_000).unwrap();
+        }
+        let mut h = Gobernador::nuevo();
+        h.recuperar_pausa(ruta.clone(), 0, 2_000).unwrap();
+        assert_eq!(h.pausa_hasta, 89_000);
+        // Un número imposible no puede parar la cartera para siempre
+        std::fs::write(&ruta, u64::MAX.to_string()).unwrap();
+        h.recuperar_pausa(ruta, 0, 2_000).unwrap();
+        assert_eq!(h.pausa_hasta, MINUTO_MS);
+    }
+
+    #[test]
+    fn un_seguro_vacio_no_reactiva_las_paradas() {
+        let mut d = Diario::default();
+        d.seguros.insert(S.into(), Default::default());
+        assert!(!d.requiere_paradas());
+        d.seguros
+            .get_mut(S)
+            .unwrap()
+            .vivas
+            .insert("orden".into(), (1.0, 1));
+        assert!(d.requiere_paradas());
     }
 
     #[test]

@@ -48,6 +48,12 @@ pub(super) struct Seguro {
     #[serde(skip)]
     proximo: u64,
 }
+impl Seguro {
+    /// ¿Queda algo suyo en la plaza, o por confirmar? Una ficha vacía no obliga a nada.
+    pub(super) fn queda(&self) -> bool {
+        !self.vivas.is_empty() || self.renovar != 0 || self.consultar_reloj
+    }
+}
 fn prefijo(s: &str) -> String {
     format!("tgpb1-{}-", &sha256_hex(s.as_bytes())[..12])
 }
