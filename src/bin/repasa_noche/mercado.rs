@@ -189,6 +189,8 @@ fn catalogo(raiz: &Path, carpeta: &Path, inicio: u64) -> Resultado<Value> {
 
 struct Series {
     h0: u64,
+    /// La primera hora que sale de la cinta: las cero UTC.
+    grabada: u64,
     horas: usize,
     t0: u64,
     minutos: usize,
@@ -214,6 +216,7 @@ impl Series {
         let minutos = ((ultima / 24 + 1) * 1440 - t0 / MINUTO) as usize;
         let mut series = Self {
             h0,
+            grabada: primera / 24 * 24,
             horas,
             t0,
             minutos,
@@ -275,15 +278,8 @@ impl Series {
             return Err("historial público insuficiente para el motor".into());
         }
         let ultima_publica = series.ultima_publica.ok_or("no hay velas públicas")?;
-        if ultima_publica + 24 < primera {
+        if ultima_publica + 1 < series.grabada {
             return Err("aún no se publicó la víspera".into());
-        }
-        for v in series.velas.chunks_mut(horas) {
-            for h in ultima_publica + 1..primera {
-                let k = (h - h0) as usize;
-                let p = v[k - 1][0];
-                v[k] = [p, p, p, 0., 0., 0., 0., f64::NAN];
-            }
         }
         Ok(series)
     }
@@ -315,7 +311,7 @@ impl Series {
                 bajo = bajo.min(if min.is_finite() { min } else { marca });
                 alto = alto.max(if max.is_finite() { max } else { marca });
                 // La foto de 00:00 del archivo siguiente cierra 59:59 del anterior.
-                if segundo % 60 == 0 && (segundo != 0 || h > self.h0 + ANTES as u64) {
+                if segundo % 60 == 0 && (segundo != 0 || h > self.grabada) {
                     let k = i * self.minutos + minuto + segundo / 60 - 1;
                     for (x, p) in self.precios[k].iter_mut().zip([marca, f(&indice, j)]) {
                         if !x.is_finite() {
@@ -450,7 +446,9 @@ pub(super) async fn prepara(
     fin: u64,
 ) -> Resultado<Mercado> {
     let (primera, ultima) = (c.desde / HORA, c.hasta / HORA);
-    let inicio = primera * HORA;
+    // En invierno se empieza a la una UTC. La hora de antes no se publica hasta mañana, y el programa la vio: sale de la cinta.
+    let grabada = primera / 24 * 24;
+    let inicio = grabada * HORA;
     let rutas: Vec<Tramo> = conversion::inventario(raiz, inicio, fin)?;
     let info = catalogo(raiz, carpeta, inicio)?;
     let grabados = conversion::contratos(&rutas, inicio)?;
@@ -459,13 +457,13 @@ pub(super) async fn prepara(
     let mut huellas = Vec::new();
     let mut bloqueados = 0;
     let mut cola_anterior = 0;
-    for h in primera..=ultima {
+    for h in grabada..=ultima {
         let sello = conversion::prepara(
             dir,
             &rutas,
             &series.nombres,
             h,
-            c.desde,
+            if h < primera { h * HORA } else { c.desde },
             c.hasta,
             &mut abiertas,
         )?;
@@ -491,7 +489,7 @@ pub(super) async fn prepara(
             return Err("libro sin cobertura suficiente".into());
         }
         let destino = dir.join("seleccion");
-        for (h, archivos) in (primera..=ultima).zip(&mut huellas) {
+        for (h, archivos) in (grabada..=ultima).zip(&mut huellas) {
             *archivos = conversion::selecciona(dir, &destino, h, &validos, archivos)?;
         }
         series.retiene(&validos);

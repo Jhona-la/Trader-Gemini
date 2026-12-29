@@ -321,7 +321,7 @@ pub(super) struct Lectura {
     /// Hora, contrato y tipo de cada pago por mantener.
     pub(super) pagos: Vec<(u64, String, f64)>,
     /// Con cuánto empezó el día UTC: de ahí sale el freno.
-    base: f64,
+    pub(super) base: f64,
     evidencia: String,
     muestras: usize,
     mayor_pausa_ms: u64,
@@ -630,9 +630,12 @@ pub(super) fn con_escalon(
         let evidencia = huella(&ruta).map_err(|e| format!("sin evidencia de llenados: {e}"))?;
         let registro: Registro = lee_json(&ruta)?;
         let pagos = registro.pagos.clone();
-        let (base, frenada) = registro.dia;
+        let (base, frenada, abiertas) = registro.empieza;
         if frenada || !base.is_finite() || base <= 0. {
             return Err("empezó con el freno echado o sin base del día".into());
+        }
+        if abiertas != 0 {
+            return Err("empezó con órdenes ya puestas".into());
         }
         let volumen = registro.concilia(desde, hasta, finales)?;
         if huella(&ruta)? != evidencia {
@@ -667,8 +670,8 @@ struct Registro {
     ordenes: Vec<(String, String, f64, f64)>,
     ejecuciones: Vec<(u64, String, String, String, f64, f64, f64)>,
     pagos: Vec<(u64, String, f64)>,
-    /// La base del freno al empezar, y si ya estaba echado.
-    dia: (f64, bool),
+    /// Al empezar: la base del freno, si ya estaba echado, y cuántas órdenes había puestas.
+    empieza: (f64, bool, usize),
 }
 impl Registro {
     fn concilia(

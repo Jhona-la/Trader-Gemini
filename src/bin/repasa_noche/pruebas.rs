@@ -260,6 +260,7 @@ enum Caso {
     GrabacionRota,
     Parado,
     Cambio,
+    Invierno,
 }
 
 /// Cada cuatro horas, unos milisegundos tarde. El tipo cambia de contrato a contrato.
@@ -272,7 +273,8 @@ fn pagan(desde: u64, hasta: u64, tipo: f64) -> Vec<(u64, String, f64)> {
 }
 
 fn escenario(raiz: &Path, caso: Caso) -> Resultado<NaiveDate> {
-    let noche = NaiveDate::from_ymd_opt(2026, 9, 14).unwrap();
+    let mes = if caso == Caso::Invierno { 12 } else { 9 };
+    let noche = NaiveDate::from_ymd_opt(2026, mes, 14).unwrap();
     let (desde, hasta) = corrida::ventana(noche)?;
     let modelo = modelo();
     let sha = sha256_hex(&modelo);
@@ -318,11 +320,11 @@ fn escenario(raiz: &Path, caso: Caso) -> Resultado<NaiveDate> {
     guarda_json(
         &salidas.join(format!("llenados-{desde}.json")),
         &json!({"desde":desde,"hasta":hasta-MINUTO,"inicial":{},"cierre":{},"ordenes":[],"ejecuciones":[],
-            "pagos":pagan(desde, hasta - MINUTO, 0.),"dia":[1000.,false]}),
+            "pagos":pagan(desde, hasta - MINUTO, 0.),"empieza":[1000.,false,0]}),
     )?;
     fs::write(salidas.join("salida_20260913_190000.txt"), texto)?;
-    if caso == Caso::Completa {
-        graba(&grabacion, desde, hasta)?;
+    if matches!(caso, Caso::Completa | Caso::Invierno) {
+        graba(&grabacion, desde / DIA * DIA, hasta)?;
     }
     if caso == Caso::GrabacionRota {
         graba(&grabacion, desde, desde + HORA / 2)?;
@@ -428,6 +430,7 @@ fn una_simulacion_ajena_con_el_mismo_dinero_y_modelo_no_se_empareja() {
         desde: 1_789_344_000_000,
         hasta: 1_789_392_600_000,
         dinero: "1000".into(),
+        base: "1000".into(),
         aprendido: "a".into(),
         regla: "b".into(),
         opciones: "c".into(),
@@ -979,6 +982,39 @@ fn origen_hasta_el_director() -> Resultado<()> {
     Ok(())
 }
 
+/// En invierno la bolsa cierra una hora más tarde y la noche empieza a la una UTC. El caso que debe fallar: que la hora de las cero,
+/// que nadie ha publicado todavía, se invente plana y sin volumen.
+#[test]
+fn en_invierno_la_hora_de_las_cero_sale_de_la_cinta() -> Resultado<()> {
+    let raiz = temporal()?;
+    let noche = escenario(&raiz, Caso::Invierno)?;
+    let (desde, _) = corrida::ventana(noche)?;
+    assert_eq!(desde % DIA, HORA);
+    repasar(&raiz, noche)?;
+    let dir = raiz.join("repaso").join(noche.to_string());
+    let eje: Value = lee_json(&dir.join("eje.json"))?;
+    let k = (desde / HORA - 1 - eje["ini"].as_u64().ok_or("sin eje")?) as usize;
+    let velas = fs::read(dir.join("velas.bin"))?;
+    let hora: Vec<f64> = (velas[k * 64..][..64].as_chunks::<8>().0.iter())
+        .map(|b| f64::from_le_bytes(*b))
+        .collect();
+    assert!(
+        (hora[0] - 100.01).abs() < 1e-4 && hora[3] > 10_000.,
+        "{hora:?}"
+    );
+    // Sin la cinta de esa hora no hay noche
+    let cinta = raiz.join("grabacion/tratos_20261214_0030.csv.gz");
+    fs::rename(&cinta, cinta.with_extension("ausente"))?;
+    let otra = raiz.join("otra");
+    fs::create_dir(&otra)?;
+    for x in ["grabacion", "salidas"] {
+        fs::rename(raiz.join(x), otra.join(x))?;
+    }
+    let falta = repasar(&otra, noche).unwrap_err().to_string();
+    assert!(falta.contains("falta tratos"), "{falta}");
+    Ok(())
+}
+
 /// Lo que se paga por mantener y el freno del día cambian lo que se gana, y si no consta un pago la noche no se repite. El caso que
 /// debe fallar: la primera noche, cobrada a cero porque nadie apuntó nada.
 #[test]
@@ -1005,7 +1041,7 @@ fn los_pagos_y_el_freno_entran_en_la_repeticion() -> Resultado<()> {
             Some(p) => x["pagos"] = json!(p),
             None => drop(x.as_object_mut().and_then(|x| x.remove("pagos"))),
         }
-        x["dia"] = json!([base, echado]);
+        x["empieza"] = json!([base, echado, 0]);
         c["entorno"]["TG_CARTERA_FRENO"] = json!(freno);
         guarda_json(&llenados, &x)?;
         guarda_json(&configuracion, &c)?;
@@ -1082,6 +1118,10 @@ fn falta_una_compra_con_patrimonio_igual() -> Resultado<()> {
     x["ejecuciones"][1][3] = json!("1");
     guarda_json(&archivo, &x)?;
     assert!(leer().unwrap_err().to_string().contains("duplicada"));
+    x["empieza"][2] = json!(1);
+    guarda_json(&archivo, &x)?;
+    assert!(leer().unwrap_err().to_string().contains("ya puestas"));
+    x["empieza"][2] = json!(0);
     x["ejecuciones"][1][3] = json!("2");
     x["ordenes"][0][3] = json!(0.1);
     guarda_json(&archivo, &x)?;
@@ -1217,7 +1257,7 @@ fn dirige_regla_y_repaso_al_cruzar_700() -> Resultado<()> {
             corrida::ventana(noche)?.0
         ));
         let mut x: Value = lee_json(&ruta)?;
-        x["dia"] = json!([primero.parse::<f64>()?, false]);
+        x["empieza"] = json!([primero.parse::<f64>()?, false, 0]);
         guarda_json(&ruta, &x)?;
         pasada(&raiz, noche, Some(&libro))?;
         let a: Value = lee_json(&raiz.join("repaso/repaso.jsonl"))?;
