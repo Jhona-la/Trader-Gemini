@@ -566,7 +566,7 @@ async fn un_saldo_posterior_no_cubre_un_llenado_atrasado() {
 
 #[tokio::test(start_paused = true)]
 async fn solo_cambian_las_filas_del_aviso_y_a_los_treinta_segundos_manda_la_red() {
-    let b = plaza();
+    let mut b = plaza();
     b.origen_utc.store(T, std::sync::atomic::Ordering::Relaxed);
     responder(&b, CUENTA, red("0", "1000"));
     b.cuenta(false).await.unwrap();
@@ -606,6 +606,12 @@ async fn solo_cambian_las_filas_del_aviso_y_a_los_treinta_segundos_manda_la_red(
     assert_eq!((nueva.posiciones[S], nueva.patrimonio), (0.5, 990.0));
     let leida = b.cuenta(false).await.unwrap();
     assert_eq!((leida.posiciones[S], leida.patrimonio), (0.5, 990.0));
+    // En un ensayo, lo que sobra no cuenta: ni por el canal ni preguntando
+    b.sobra = 940.0;
+    assert_eq!(b.cuenta(false).await.unwrap().patrimonio, 50.0);
+    advance(Duration::from_secs(30)).await;
+    responder(&b, BREVE, red("0.5", "985"));
+    assert_eq!(b.cuenta(false).await.unwrap().patrimonio, 45.0);
 }
 
 #[tokio::test(start_paused = true)]

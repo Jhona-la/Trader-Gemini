@@ -63,6 +63,7 @@ mod cerrada;
 pub mod comprobacion;
 mod contrato;
 mod cupo;
+mod ensayo;
 mod fuera;
 mod gemelos;
 mod guardado;
@@ -149,6 +150,8 @@ pub struct Configuracion<'a> {
     /// Lo que puede perder la cuenta en el día antes de cerrarlo todo, en partes de como empezó, de 0,05 a 0,5. Si no se dice, lo
     /// de [`queda`].
     pub freno: Option<f64>,
+    /// Los dólares por debajo de los que se cierra todo y no se vuelve a abrir, ni otro día ni arrancando otra vez con el mismo diario.
+    pub suelo: Option<f64>,
     /// Lleva también los contratos de bolsa mientras la bolsa está cerrada, con otras tantas veces el capital
     /// como mucho.
     pub bolsa: bool,
@@ -209,6 +212,7 @@ impl Default for Configuracion<'_> {
             tamano: 1.0,
             tope: None,
             freno: None,
+            suelo: None,
             bolsa: false,
             tamano_bolsa: None,
             aprendido: None,
@@ -250,6 +254,12 @@ impl Configuracion<'_> {
         }
         if self.freno.is_some_and(|x| !(0.05..=0.5).contains(&x)) {
             return Err("TG_CARTERA_FRENO va de 0,05 a 0,5".into());
+        }
+        if self
+            .suelo
+            .is_some_and(|x| !(1.0..f64::INFINITY).contains(&x))
+        {
+            return Err("TG_CARTERA_SUELO son dólares, uno como poco".into());
         }
         // Con más de ocho, sólo si a cada contrato se le mira el salto
         let hasta = if self.en_uno.is_some() { 14.0 } else { 8.0 };
@@ -1363,6 +1373,9 @@ struct Diario {
     inicio: Option<f64>,
     frenada: bool,
     liquidando: bool,
+    // La cuenta bajó de lo firmado: no se quita sola.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    agotada: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     vuelta: Option<Vuelta>,
 }
@@ -2925,6 +2938,8 @@ enum Papel {
 type Respuestas = std::collections::VecDeque<(Metodo, &'static str, Resultado<String>)>;
 
 struct Testnet {
+    /// Lo que no cuenta de la cuenta, si es un [`ensayo`].
+    sobra: f64,
     #[cfg(test)]
     local: Option<std::net::SocketAddr>,
     condiciones: Mutex<Option<(Instant, Mapa<f64>)>>,
@@ -2980,6 +2995,7 @@ impl Testnet {
         let cliente =
             data_pipeline::http_cliente::cliente_compartido().ok_or("no hay cliente HTTP")?;
         Ok(Self {
+            sobra: 0.0,
             papel: Papel::Solo,
             #[cfg(test)]
             local: None,
@@ -3008,6 +3024,7 @@ impl Testnet {
     fn en_dos(self) -> Resultado<(Self, Self)> {
         let clave = self.clave.to_str().map_err(|_| "clave inválida")?;
         let bolsa = Self {
+            sobra: self.sobra,
             papel: Papel::Bolsa,
             paradas: (std::env::var("TG_CARTERA_BOLSA_PARADA").as_deref() == Ok("1"))
                 .then(Mutex::default),
@@ -3690,7 +3707,8 @@ impl Bolsa for Testnet {
     async fn cuenta(&self, contrastar: bool) -> Resultado<Cuenta> {
         let canal = self.canal().filter(|c| !c.solo_senal);
         let privada = || canal.map(|c| oido::abre(&c.privada));
-        if let Some(c) = privada().and_then(|mut p| p.cuenta(contrastar, self.ahora())) {
+        if let Some(mut c) = privada().and_then(|mut p| p.cuenta(contrastar, self.ahora())) {
+            c.patrimonio -= self.sobra;
             return Ok(c);
         }
         let (reserva, en_usdc) = (self.reserva()?, self.en_usdc()?);
@@ -3757,6 +3775,7 @@ impl Bolsa for Testnet {
         if let Some(mut p) = privada() {
             p.comparar(&cuenta, &texto, en_usdc.solo_usdt())?;
         }
+        cuenta.patrimonio -= self.sobra;
         Ok(cuenta)
     }
 
@@ -4448,6 +4467,7 @@ struct Motor {
     choques: Mapa<u32>,
     tamano: f64,
     freno: Option<f64>,
+    suelo: Option<f64>,
     /// Las órdenes puestas, para no llegar a las que Binance no deja.
     comun: Arc<Mutex<Comun>>,
     indice: usize,
@@ -4494,6 +4514,7 @@ impl Motor {
             choques: Mapa::new(),
             tamano: 1.0,
             freno: None,
+            suelo: None,
             comun: Arc::default(),
             indice: 0,
             protege: false,
@@ -5273,9 +5294,17 @@ impl Motor {
             let nueva = !self.registro.diario.frenada || self.registro.diario.dia != Some(dia);
             permite =
                 (self.registro.diario).observar(ahora, c.patrimonio, referencia, previo, queda);
-            if c.solo_cierre {
+            let d = &mut self.registro.diario;
+            if !d.agotada && self.suelo.is_some_and(|x| c.patrimonio < x) {
+                eprintln!(
+                    "SUELO {:.2}: se cierra todo y no se vuelve a abrir",
+                    c.patrimonio
+                );
+                d.agotada = true;
+            }
+            if c.solo_cierre || d.agotada {
                 permite = false;
-                self.registro.diario.frenada = true;
+                d.frenada = true;
             }
             if self.registro.diario.frenada && !c.posiciones.is_empty() {
                 self.registro.diario.liquidando = true;
@@ -5283,7 +5312,12 @@ impl Motor {
             let vuelve = self.toca_volver(ahora);
             let d = &mut self.registro.diario;
             if self.espera.is_some() && d.frenada && d.dia == Some(dia) {
-                if c.solo_cierre || c.dobles || c.patrimonio <= 0.0 || !c.patrimonio.is_finite() {
+                if c.solo_cierre
+                    || d.agotada
+                    || c.dobles
+                    || c.patrimonio <= 0.0
+                    || !c.patrimonio.is_finite()
+                {
                     d.vuelta = None;
                 } else if vuelve {
                     d.inicio = Some(c.patrimonio);
@@ -5781,6 +5815,29 @@ pub async fn ejecutar(
         };
         Testnet::estreno(&foto, &abiertas, &condicionales)?;
     }
+    if let Some(ruta) = ensayo::ruta() {
+        let pisa = |r: &Path| se_pisan(&ruta, r);
+        if reparto::activo()
+            || [config.estado, config.alto, &estado].into_iter().any(pisa)
+            || config.velas.is_some_and(pisa)
+        {
+            return Err("el ensayo pide la cuenta entera y un archivo para él solo".into());
+        }
+        b.sobra = match ensayo::sobra(&ruta, &cuenta)? {
+            Some(x) => x,
+            // Un diario de antes mide el freno con el dinero de la cuenta entera
+            None if retoma || reanuda => return Err("el ensayo empieza sin diario".into()),
+            None => {
+                b.contratos().await?;
+                ensayo::estrena(&ruta, &cuenta, b.cuenta(true).await?.patrimonio)?
+            }
+        };
+        println!(
+            "ENSAYO de {} dólares, aparte {:.2}",
+            ensayo::DOLARES,
+            b.sobra
+        );
+    }
     let (b, bolsa) = if config.bolsa {
         let (mut b, mut bolsa) = b.en_dos()?;
         let (de_bolsa, de_monedas) = que_oye(&config);
@@ -6067,6 +6124,7 @@ async fn vigilar<B: Bolsa>(
     };
     let mut motor = Motor::nuevo(registro, b.ahora());
     (motor.tamano, motor.freno) = (config.tamano, config.freno);
+    motor.suelo = config.suelo;
     if config.tope.is_some() {
         motor.comun = b.comun();
         if receta.es_bolsa() {
@@ -6574,7 +6632,8 @@ async fn vigilar<B: Bolsa>(
         let piso = diario
             .inicio
             .filter(|_| !diario.frenada)
-            .map(|base| base * motor.freno.map_or_else(|| queda(motor.tamano), |x| 1. - x));
+            .map(|base| base * motor.freno.map_or_else(|| queda(motor.tamano), |x| 1. - x))
+            .map(|x| x.max(motor.suelo.unwrap_or(0.0)));
         let piso = piso_para_contraste(
             piso,
             diario.liquidando
@@ -8923,6 +8982,37 @@ mod pruebas {
         }
         assert_eq!(espera_bolsa(true, Some("15")), Some(900_000));
         assert_eq!(espera_bolsa(true, Some("240")), Some(14_400_000));
+    }
+
+    /// Por debajo del suelo se cierra todo aunque el freno del día no haya saltado, y no se vuelve a entrar: ni con la vuelta de la
+    /// bolsa, ni otro día con más dinero, ni arrancando otra vez con ese diario y sin suelo. El caso que debe fallar: que la
+    /// medianoche lo borre, como borra el freno.
+    #[test]
+    fn por_debajo_del_suelo_no_se_vuelve_a_abrir() {
+        let mut m = con_vuelta();
+        m.suelo = Some(190.0);
+        assert!(pide_abrir(&mut m, T, 190.0));
+        assert!(!pide_abrir(&mut m, T + HORA_MS, 189.99));
+        let texto = serde_json::to_string(&m.registro.diario).unwrap();
+        for mut m in [m, con_vuelta()] {
+            m.registro.diario = serde_json::from_str(&texto).unwrap();
+            for horas in [3, 24, 72] {
+                assert!(!pide_abrir(&mut m, T + horas * HORA_MS, 500.0), "{horas}");
+            }
+        }
+        for (patrimonio, cierra) in [(960.0, false), (959.99, true)] {
+            let mut m = motor();
+            m.suelo = Some(960.0);
+            let p = paso(&mut m, T, &cuenta(0.02, patrimonio), None);
+            assert_eq!(p.iter().any(|p| p.consulta.contains("type=MARKET")), cierra);
+        }
+        for (x, vale) in [(1.0, true), (0.99, false), (f64::NAN, false)] {
+            let c = Configuracion {
+                suelo: Some(x),
+                ..Default::default()
+            };
+            assert_eq!(c.limites().is_ok(), vale, "{x}");
+        }
     }
 
     // Quitar «d.inicio = Some(c.patrimonio)» dejaría el listón en 200.

@@ -201,6 +201,7 @@ fn arrancar() -> Result<(), String> {
         tamano: numero("TG_CARTERA_TAMANO")?.unwrap_or(1.0),
         tope: numero("TG_CARTERA_TOPE")?,
         freno: numero("TG_CARTERA_FRENO")?,
+        suelo: numero("TG_CARTERA_SUELO")?,
         bolsa,
         tamano_bolsa: numero("TG_CARTERA_BOLSA_TAMANO")?,
         aprendido: sabe.as_ref(),
