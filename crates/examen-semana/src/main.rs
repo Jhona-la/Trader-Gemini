@@ -3,16 +3,21 @@
 //!
 //! examen_semana RECETA.json [AAAA-MM-DD]
 //!
-//! Sin día, hace los que falten: de lunes a viernes, con la grabación entera de ese día en UTC. La receta dice dónde está todo; las
-//! rutas que no empiezan por el disco cuelgan de su carpeta:
+//! Sin nada, en Windows, se pone solo: una tarea que lo corre cada noche a las 19:20 con la receta.json de al lado, sin ventana y con
+//! la prioridad más baja, y la primera vez en el momento. Con --quita se va. Lo que dice queda en ultimo.txt.
 //!
-//! {"grabaciones": ["semana_20261228"], "programa": "programa_examen.exe", "contratos": "contratos.json", "salida": "examenes",
+//! Sin día, hace los que falten: de lunes a viernes, con la grabación entera de ese día en UTC. La receta dice dónde está todo; las
+//! rutas que no empiezan por el disco cuelgan de su carpeta. Una que acaba en * vale por todas las que empiezan así; de los
+//! contratos, la última:
+//!
+//! {"grabaciones": ["semana_*"], "programa": "programa_examen.exe", "contratos": "contratos_*", "salida": "examenes",
 //!  "cuentas": [50, 500, 2000], "maneras": [{"nombre": "nueva", "entorno": {"TG_CARTERA_BOLSA_SEMANA": "sitio.bin"}}]}
 //!
 //! `programa` es el de pruebas de la biblioteca (cargo test --release --lib --no-run), que lleva dentro cartera_viva::simula. A cada
-//! archivo del entorno se le pone solo su _SHA256. Escribe examenes.csv y EXAMENES.md en `salida`. La carpeta del día ocupa medio
-//! giga y se borra al acabar.
+//! archivo del entorno se le pone solo su _SHA256. Escribe examenes.csv y EXAMENES.md en `salida`. La carpeta del día ocupa un giga y
+//! se borra al acabar; los precios de antes se guardan para no volver a bajarlos.
 #![forbid(unsafe_code)]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 use chrono::{DateTime, Datelike, Days, NaiveDate, NaiveDateTime, Weekday};
 use flate2::read::MultiGzDecoder;
@@ -426,8 +431,63 @@ impl Hora {
     }
 }
 
-/// Un archivo de la web pública de Binance. Vacío si ese día no existe.
-fn baja(web: &reqwest::blocking::Client, pide: &Pide) -> Resultado<Vec<Vec<String>>> {
+/// Lo que hay dentro de un archivo de la web pública. Uno vacío es un día en que el contrato no existía.
+fn abre(zip: &[u8]) -> Resultado<Vec<Vec<String>>> {
+    let mut texto = String::new();
+    if !zip.is_empty() {
+        let mut z = zip::ZipArchive::new(std::io::Cursor::new(zip))?;
+        z.by_index(0)?.read_to_string(&mut texto)?;
+    }
+    let filas = texto
+        .lines()
+        .filter(|l| l.starts_with(|c: char| c.is_ascii_digit()));
+    Ok(filas
+        .map(|l| l.split(',').map(str::to_owned).collect())
+        .collect())
+}
+
+/// Un archivo de la web pública de Binance, o el que se guardó otra noche.
+fn trae(
+    web: &reqwest::blocking::Client,
+    pide: &Pide,
+    guardados: &Path,
+) -> Resultado<Vec<Vec<String>>> {
+    let (clase, s, cada, dia) = pide;
+    let suyo = guardados.join(format!("{dia}_{cada}_{clase}_{s}.zip"));
+    if let Some(filas) = fs::read(&suyo).ok().and_then(|b| abre(&b).ok()) {
+        return Ok(filas);
+    }
+    let b = baja(web, pide)?;
+    let filas = abre(&b)?;
+    // El que falta puede salir mañana, si es de ayer
+    if !b.is_empty() || (chrono::Utc::now().date_naive() - *dia).num_days() > 3 {
+        let medio = suyo.with_extension("medio");
+        fs::write(&medio, &b)?;
+        fs::rename(&medio, &suyo)?;
+    }
+    Ok(filas)
+}
+
+/// Los minutos sirven dos noches, y las horas lo que mira el programa.
+fn barre(guardados: &Path, dia: NaiveDate) -> Resultado<()> {
+    for e in fs::read_dir(guardados)? {
+        let ruta = e?.path();
+        let nombre = ruta.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let suyo = nombre.get(..10).and_then(|d| d.parse::<NaiveDate>().ok());
+        let dura = if nombre.contains("_1m_") {
+            7
+        } else {
+            ANTES as i64 + 7
+        };
+        if suyo.is_some_and(|d| (dia - d).num_days() > dura) {
+            fs::remove_file(&ruta)?;
+        }
+    }
+    Ok(())
+}
+
+/// Vacío si ese día no existe.
+fn baja(web: &reqwest::blocking::Client, pide: &Pide) -> Resultado<Vec<u8>> {
     let (clase, s, cada, dia) = pide;
     let url = format!("{WEB}/{clase}/{s}/{cada}/{s}-{cada}-{dia}.zip");
     let mut error = String::new();
@@ -438,17 +498,7 @@ fn baja(web: &reqwest::blocking::Client, pide: &Pide) -> Resultado<Vec<Vec<Strin
             r => r.and_then(|r| r.error_for_status()).and_then(|r| r.bytes()),
         };
         match r {
-            Ok(b) => {
-                let mut z = zip::ZipArchive::new(std::io::Cursor::new(b))?;
-                let mut texto = String::new();
-                z.by_index(0)?.read_to_string(&mut texto)?;
-                let filas = texto
-                    .lines()
-                    .filter(|l| l.starts_with(|c: char| c.is_ascii_digit()));
-                return Ok(filas
-                    .map(|l| l.split(',').map(str::to_owned).collect())
-                    .collect());
-            }
+            Ok(b) => return Ok(b.to_vec()),
             Err(e) => error = e.to_string(),
         }
     }
@@ -463,7 +513,11 @@ struct Precios {
     minutos: Vec<[f32; 2]>,
 }
 
-fn precios_de_antes(nombres: &[String], dia: NaiveDate) -> Resultado<Vec<Precios>> {
+fn precios_de_antes(
+    nombres: &[String],
+    dia: NaiveDate,
+    guardados: &Path,
+) -> Resultado<Vec<Precios>> {
     let hace = |n: usize| dia - Days::new(n as u64);
     let mut piden: Vec<(usize, Pide)> = Vec::new();
     for (i, s) in nombres.iter().enumerate() {
@@ -488,7 +542,7 @@ fn precios_de_antes(nombres: &[String], dia: NaiveDate) -> Resultado<Vec<Precios
             let Some((i, pide)) = cola.lock().map_err(|_| "cola rota")?.next() else {
                 return Ok(());
             };
-            let filas = baja(&web, &pide)?;
+            let filas = trae(&web, &pide, guardados)?;
             let mut p = precios.lock().map_err(|_| "precios rotos")?;
             for f in filas {
                 let x = |k: usize| f.get(k).and_then(|x| x.parse::<f64>().ok());
@@ -593,7 +647,13 @@ fn contratos(ruta: &Path) -> Resultado<Value> {
 }
 
 /// Deja en `carpeta` lo que lee TG_SIMULA. Devuelve la parte de los segundos que vale.
-fn prepara(todos: &[Tramo], carpeta: &Path, dia: NaiveDate, mut info: Value) -> Resultado<f64> {
+fn prepara(
+    todos: &[Tramo],
+    carpeta: &Path,
+    guardados: &Path,
+    dia: NaiveDate,
+    mut info: Value,
+) -> Resultado<f64> {
     for d in ["libro", "indice", "cola"] {
         fs::create_dir_all(carpeta.join(d))?;
     }
@@ -605,7 +665,7 @@ fn prepara(todos: &[Tramo], carpeta: &Path, dia: NaiveDate, mut info: Value) -> 
         .map(nombre)
         .collect();
     nombres.sort();
-    let mut precios = precios_de_antes(&nombres, dia)?;
+    let mut precios = precios_de_antes(&nombres, dia, guardados)?;
     let cual: HashMap<&str, usize> = nombres
         .iter()
         .enumerate()
@@ -842,23 +902,50 @@ fn enteros(todos: &[Tramo]) -> Vec<NaiveDate> {
         .collect()
 }
 
+/// Una ruta, o todas las que empiezan como una que acaba en *, por orden.
+fn las_que(ruta: &Path) -> Resultado<Vec<PathBuf>> {
+    let nombre = ruta.file_name().and_then(|n| n.to_str());
+    let Some(empieza) = nombre.and_then(|n| n.strip_suffix('*')) else {
+        return Ok(vec![ruta.into()]);
+    };
+    let carpeta = ruta.parent().ok_or("ruta sin carpeta")?;
+    let mut v = Vec::new();
+    for e in fs::read_dir(carpeta).map_err(|e| format!("{}: {e}", carpeta.display()))? {
+        let e = e?;
+        if e.file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with(empieza))
+        {
+            v.push(e.path());
+        }
+    }
+    v.sort();
+    Ok(v)
+}
+
 fn haz(receta: &Path, pide: Option<NaiveDate>) -> Resultado<()> {
-    let base = receta
-        .canonicalize()?
+    // Sin canonicalize: en Windows cambia la forma de la ruta y ya no se sabe de qué disco es
+    let base = std::path::absolute(receta)?
         .parent()
         .ok_or("receta sin carpeta")?
         .to_path_buf();
     let r: Receta = serde_json::from_slice(&fs::read(receta)?)?;
     let salida = base.join(&r.salida);
-    fs::create_dir_all(&salida)?;
-    let grabaciones: Vec<_> = r.grabaciones.iter().map(|g| base.join(g)).collect();
+    let guardados = salida.join("precios");
+    fs::create_dir_all(&guardados)?;
+    let mut grabaciones = Vec::new();
+    for g in &r.grabaciones {
+        grabaciones.extend(las_que(&base.join(g))?.into_iter().filter(|c| c.is_dir()));
+    }
     let todos = tramos(&grabaciones, chrono::Utc::now().timestamp_millis())?;
     let csv = salida.join("examenes.csv");
     let mut filas = leidos(&csv);
-    let info = contratos(&base.join(&r.contratos))?;
+    let suyos = las_que(&base.join(&r.contratos))?;
+    let info = contratos(suyos.last().ok_or("no está la lista de contratos")?)?;
     let programa = base.join(&r.programa);
     let clave = |d: NaiveDate, m: &Manera, c: f64| [d.to_string(), m.nombre.clone(), c.to_string()];
     let listos = enteros(&todos);
+    let mut fallos = Vec::new();
     let dias = match pide {
         None => listos,
         Some(d) if listos.contains(&d) => vec![d],
@@ -885,12 +972,15 @@ fn haz(receta: &Path, pide: Option<NaiveDate>) -> Resultado<()> {
         }
         let carpeta = salida.join(format!("trabajo_{dia}"));
         let hecho = (|| {
-            let bien = prepara(&todos, &carpeta, dia, info.clone())?;
-            println!("{dia}: vale el {:.1} % de los segundos", 100.0 * bien);
+            let bien = prepara(&todos, &carpeta, &guardados, dia, info.clone())?;
+            di(&format!(
+                "{dia}: vale el {:.1} % de los segundos",
+                100.0 * bien
+            ));
             for (m, c) in &faltan {
                 let d = corre(&programa, &carpeta, dia, *c, &entorno(m, &base)?)?;
                 let gana = d.fin / c - 1.0;
-                println!("{dia} {} {c}: {:+.2} %", m.nombre, 100.0 * gana);
+                di(&format!("{dia} {} {c}: {:+.2} %", m.nombre, 100.0 * gana));
                 let [a, b, x] = clave(dia, m, *c);
                 filas.push(vec![
                     a,
@@ -906,28 +996,127 @@ fn haz(receta: &Path, pide: Option<NaiveDate>) -> Resultado<()> {
             }
             Resultado::Ok(())
         })();
-        // Medio giga: no se queda ni aunque falle
+        // Un giga: no se queda ni aunque falle
         let _ = fs::remove_dir_all(&carpeta);
-        hecho.map_err(|e| format!("{dia}: {e}"))?;
+        // Un día que falla no deja sin examen a los demás
+        if let Err(e) = hecho {
+            fallos.push(format!("{dia}: {e}"));
+        }
         filas.sort_by(|a, b| a[0].cmp(&b[0]));
         let cuerpo: String = filas.iter().map(|f| f.join(",") + "\n").collect();
         fs::write(csv.with_extension("nuevo"), format!("{CABECERA}\n{cuerpo}"))?;
         fs::rename(csv.with_extension("nuevo"), &csv)?;
         fs::write(salida.join("EXAMENES.md"), informe(&filas))?;
+        barre(&guardados, dia)?;
     }
-    Ok(())
+    if fallos.is_empty() {
+        Ok(())
+    } else {
+        Err(fallos.join("\n").into())
+    }
+}
+
+/// Lo que dice, en pantalla y en ultimo.txt: en Windows corre sin ventana.
+fn di(que: &str) {
+    println!("{que}");
+    let suyo = std::env::current_exe().map(|e| e.with_file_name("ultimo.txt"));
+    let hora = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+    let abierto = suyo.and_then(|r| fs::OpenOptions::new().append(true).create(true).open(r));
+    if let Ok(mut f) = abierto {
+        let _ = writeln!(f, "{hora} {que}");
+    }
+}
+
+const TAREA: &str = "Trader Gemini examen de papel";
+
+/// La tarea de Windows. No arranca con la batería, no despierta el portátil y, si a esa hora estaba apagado, corre al encenderlo.
+fn tarea(exe: &Path, usuario: &str) -> String {
+    let limpio = |x: &str| {
+        x.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    };
+    let carpeta = exe.parent().unwrap_or(Path::new("."));
+    let (exe, carpeta) = (
+        limpio(&exe.display().to_string()),
+        limpio(&carpeta.display().to_string()),
+    );
+    let usuario = limpio(usuario);
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+<RegistrationInfo><Description>Pasa el día grabado por el programa de la cartera y apunta lo que habría ganado. No opera ni usa claves. Se quita con: examen_semana.exe --quita</Description></RegistrationInfo>
+<Triggers><CalendarTrigger><StartBoundary>2026-12-29T19:20:00</StartBoundary><Enabled>true</Enabled><ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger></Triggers>
+<Principals><Principal id="Author"><UserId>{usuario}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>true</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><StartWhenAvailable>true</StartWhenAvailable><WakeToRun>false</WakeToRun><ExecutionTimeLimit>PT4H</ExecutionTimeLimit><Priority>10</Priority></Settings>
+<Actions Context="Author"><Exec><Command>{exe}</Command><Arguments>receta.json</Arguments><WorkingDirectory>{carpeta}</WorkingDirectory></Exec></Actions>
+</Task>"#
+    )
+}
+
+fn schtasks(a: &[&str]) -> Resultado<()> {
+    let windows = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+    let mut c = Command::new(Path::new(&windows).join("System32").join("schtasks.exe"));
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000);
+    let r = c.args(a).output()?;
+    if r.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "schtasks {}: {}",
+            a[0],
+            String::from_utf8_lossy(&r.stderr).trim()
+        )
+        .into())
+    }
+}
+
+fn pon() -> Resultado<()> {
+    let exe = std::env::current_exe()?;
+    if !exe.with_file_name("receta.json").is_file() {
+        return Err("falta receta.json al lado".into());
+    }
+    let de = |k: &str| std::env::var(k).unwrap_or_default();
+    let usuario = format!("{}\\{}", de("USERDOMAIN"), de("USERNAME"));
+    let xml = exe.with_file_name("tarea.xml");
+    let texto: Vec<u8> = [0xfeff]
+        .into_iter()
+        .chain(tarea(&exe, &usuario).encode_utf16())
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    fs::write(&xml, texto)?;
+    let puesta = schtasks(&[
+        "/Create",
+        "/TN",
+        TAREA,
+        "/XML",
+        &xml.display().to_string(),
+        "/F",
+    ]);
+    let _ = fs::remove_file(&xml);
+    puesta?;
+    di("puesta: corre cada noche a las 19:20, y ahora");
+    schtasks(&["/Run", "/TN", TAREA])
 }
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let dia = a.get(1).map(|d| d.parse::<NaiveDate>());
-    let hecho = match (a.first(), dia) {
+    let hecho = match (a.first().map(String::as_str), dia) {
+        (Some("--quita"), None) => {
+            schtasks(&["/Delete", "/TN", TAREA, "/F"]).map(|()| di("quitada"))
+        }
+        (None, _) if cfg!(windows) => pon(),
         (Some(_), Some(Err(e))) => Err(format!("el día va así, 2026-12-28: {e}").into()),
-        (Some(receta), d) if a.len() <= 2 => haz(Path::new(receta), d.and_then(Result::ok)),
+        (Some(receta), d) if a.len() <= 2 => {
+            di("empieza");
+            haz(Path::new(receta), d.and_then(Result::ok)).map(|()| di("acaba"))
+        }
         _ => Err("examen_semana RECETA.json [AAAA-MM-DD]".into()),
     };
     if let Err(e) = hecho {
-        eprintln!("{e}");
+        di(&format!("no pudo: {e}"));
         std::process::exit(1);
     }
 }
@@ -1102,5 +1291,71 @@ mod pruebas {
             enteros(&todos),
             [NaiveDate::from_ymd_opt(2026, 12, 28).unwrap()]
         );
+    }
+
+    #[test]
+    fn las_carpetas_nuevas_entran_solas_y_de_los_contratos_vale_el_ultimo() {
+        let c = carpeta("las_que");
+        for n in ["semana_20270104", "semana_20261228", "cierre_20261227"] {
+            fs::create_dir(c.join(n)).unwrap();
+        }
+        let nombres = |v: Vec<PathBuf>| -> Vec<String> {
+            v.iter()
+                .map(|r| r.file_name().unwrap().to_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(
+            nombres(las_que(&c.join("semana_*")).unwrap()),
+            ["semana_20261228", "semana_20270104"]
+        );
+        assert_eq!(nombres(las_que(&c.join("una")).unwrap()), ["una"]);
+        assert!(las_que(&c.join("no_esta").join("x*")).is_err());
+        fs::remove_dir_all(&c).unwrap();
+    }
+
+    #[test]
+    fn lo_bajado_se_barre_cuando_ya_no_sirve() {
+        let c = carpeta("barre");
+        for n in [
+            "2026-12-20_1m_klines_A.zip",
+            "2026-12-27_1m_klines_A.zip",
+            "2026-12-01_1h_klines_A.zip",
+            "2026-11-20_1h_klines_A.zip",
+            "otro.txt",
+        ] {
+            fs::write(c.join(n), b"").unwrap();
+        }
+        barre(&c, NaiveDate::from_ymd_opt(2026, 12, 28).unwrap()).unwrap();
+        let mut quedan: Vec<_> = fs::read_dir(&c)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        quedan.sort();
+        assert_eq!(
+            quedan,
+            [
+                "2026-12-01_1h_klines_A.zip",
+                "2026-12-27_1m_klines_A.zip",
+                "otro.txt"
+            ]
+        );
+        assert!(abre(b"").unwrap().is_empty() && abre(b"roto").is_err());
+        fs::remove_dir_all(&c).unwrap();
+    }
+
+    #[test]
+    fn la_tarea_es_la_de_menos_prioridad_y_no_arranca_con_la_bateria() {
+        let t = tarea(Path::new("/a & b/examen_semana.exe"), "PC\\yo");
+        for x in [
+            "<Priority>10</Priority>",
+            "<DisallowStartIfOnBatteries>true</DisallowStartIfOnBatteries>",
+            "T19:20:00</StartBoundary>",
+            "<Command>/a &amp; b/examen_semana.exe</Command>",
+            "<UserId>PC\\yo</UserId>",
+            "<Arguments>receta.json</Arguments>",
+            "LeastPrivilege",
+        ] {
+            assert!(t.contains(x), "{x}");
+        }
     }
 }
