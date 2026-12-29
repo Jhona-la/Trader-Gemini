@@ -197,6 +197,8 @@ struct Estado {
     /// Cantidad con signo y precio medio de entrada.
     posiciones: Vec<(f64, f64)>,
     marcas: Vec<f64>,
+    /// Si no, la marca es el último trato.
+    marca: Option<Marca>,
     ordenes: BTreeMap<u64, Orden>,
     /// Las que pueden seguir vivas. En una noche se ponen veinte mil, y en cada segundo sólo importan éstas.
     vivas: BTreeSet<u64>,
@@ -437,6 +439,39 @@ struct Grabada {
 }
 
 /// Lo de cada moneda en ese segundo, una detrás de otra. La hora trae tantas fotos como quiera.
+/// La marca de Binance es la de en medio de tres: el último trato, lo que vale la acción, y eso más lo que se separa el libro, de
+/// media en medio minuto. Las paradas y el dinero de la cuenta miran la marca, y un trato suelto no la mueve.
+struct Marca {
+    ultimos: Vec<f64>,
+    separa: Vec<f64>,
+}
+
+impl Marca {
+    fn nueva(n: usize) -> Self {
+        Self {
+            ultimos: vec![f64::NAN; n],
+            separa: vec![f64::NAN; n],
+        }
+    }
+
+    fn una(&mut self, i: usize, [compra, venta, ultimo]: [f64; 3], indice: f64) -> f64 {
+        self.ultimos[i] = ultimo;
+        let hueco = (compra + venta) / 2.0 - indice;
+        if indice <= 0.0 || !hueco.is_finite() {
+            return ultimo;
+        }
+        // Treinta segundos iguales tienen catorce y medio de edad media; esto, los mismos
+        let media = &mut self.separa[i];
+        *media = match media.is_finite() {
+            true => *media + (hueco - *media) / 15.5,
+            false => hueco,
+        };
+        let mut tres = [ultimo, indice, indice + *media];
+        tres.sort_by(f64::total_cmp);
+        tres[1]
+    }
+}
+
 fn instante(libro: &Option<Vec<f32>>, segundo: u64, ancho: usize) -> Option<&[f32]> {
     let mut fotos = libro.as_ref()?.chunks_exact(ancho);
     let cual = (segundo % 3600) as usize * fotos.len() / 3600;
@@ -777,6 +812,7 @@ impl Grabada {
                 saldo,
                 posiciones: vec![(0.0, 0.0); monedas.len()],
                 marcas: vec![f64::NAN; monedas.len()],
+                marca: None,
                 ordenes: BTreeMap::new(),
                 vivas: BTreeSet::new(),
                 segundo: t0 / 1000,
@@ -923,10 +959,16 @@ impl Grabada {
             let Some(foto) = instante(&e.libro, e.segundo, self.propias * n) else {
                 continue;
             };
+            let indice = (e.marca.as_ref()).and(instante(&e.indice, e.segundo, self.propias));
             for (i, m) in e.marcas.iter_mut().enumerate() {
-                let marca = f64::from(foto[self.de[i] * n + 2]);
-                if marca > 0.0 {
-                    *m = marca;
+                let de = self.de[i];
+                let [compra, venta, ultimo] = [0, 1, 2].map(|k| f64::from(foto[de * n + k]));
+                if ultimo > 0.0 {
+                    let indice = indice.map_or(f64::NAN, |x| f64::from(x[de]));
+                    *m = match &mut e.marca {
+                        Some(marca) => marca.una(i, [compra, venta, ultimo], indice),
+                        None => ultimo,
+                    };
                 }
             }
             #[cfg(not(test))]
@@ -1988,7 +2030,8 @@ impl Bolsa for Grabada {
             }
             Dato::Precios => {
                 let e = self.al_dia();
-                (self.monedas.iter().zip(&e.marcas))
+                let ultimos = e.marca.as_ref().map_or(&e.marcas, |m| &m.ultimos);
+                (self.monedas.iter().zip(ultimos))
                     .filter(|(_, p)| p.is_finite())
                     .map(|(s, p)| json!({"symbol": s, "price": p}))
                     .collect()
@@ -2256,10 +2299,11 @@ pub async fn repasa_bolsa(
     }
     let receta = ajustes(&config)?;
     config.tamano = receta.veces;
-    config.referencia = Some((dia_utc(desde), dinero));
+    config.referencia.get_or_insert((dia_utc(desde), dinero));
     let mut grabada = Grabada::abre(carpeta, desde, dinero, true, 0);
     grabada.tarda = Duration::from_millis(500);
     grabada.paradas = paradas.then(Mutex::default);
+    oido::abre(&grabada.estado).marca = Some(Marca::nueva(grabada.monedas.len()));
     grabada.activa(config.por_precio().is_some() || receta.cada_semana < 15_000);
     grabada.contratos().await?;
     let b = Arc::new(grabada);
@@ -2542,6 +2586,7 @@ pub(super) mod pruebas_cola {
                 saldo: 50.0,
                 posiciones: vec![(0.0, 0.0)],
                 marcas: vec![100.0],
+                marca: None,
                 ordenes: BTreeMap::new(),
                 vivas: BTreeSet::new(),
                 segundo: 0,
@@ -3566,6 +3611,7 @@ mod pruebas_movimiento {
                 saldo: 1000.0,
                 posiciones: vec![(0.35, 99.0)],
                 marcas: vec![100.0],
+                marca: None,
                 ordenes: BTreeMap::from([(7, orden)]),
                 vivas: BTreeSet::from([7]),
                 segundo: 10,
@@ -3607,6 +3653,37 @@ mod pruebas_movimiento {
             solo_reduce: false,
         };
         Pedido::de_mesa("BTCUSDT", m, Some(reglas)).unwrap()
+    }
+
+    /// El caso que debe fallar: un trato suelto a 90, con el libro y la acción en 100, que cerraría una parada puesta en 95.
+    #[tokio::test(start_paused = true)]
+    async fn un_trato_suelto_no_mueve_la_marca() {
+        for (indice, hay, marca) in [
+            (100.0, true, 100.0),
+            (f32::NAN, true, 90.0),
+            (100.0, false, 90.0),
+        ] {
+            let b = con_parcial();
+            {
+                let mut e = b.estado.lock().unwrap();
+                e.marca = hay.then(|| Marca::nueva(1));
+                e.libro = Some(vec![99.0, 101.0, 90.0, 90.0, 101.0]);
+                e.indice = Some(vec![indice]);
+            }
+            assert_eq!(b.al_dia_en(11_000).marcas, [marca]);
+            let precios = b.datos(Dato::Precios).await.unwrap();
+            assert_eq!(precios[0]["price"], 90.0);
+        }
+        // Si el libro se va con el trato, la marca lo sigue poco a poco; si va también la acción, en el acto
+        let mut m = Marca::nueva(1);
+        assert_eq!(m.una(0, [99.0, 101.0, 100.0], 100.0), 100.0);
+        let poco = m.una(0, [89.0, 91.0, 90.0], 100.0);
+        assert!((99.0..100.0).contains(&poco), "{poco}");
+        for _ in 0..200 {
+            m.una(0, [89.0, 91.0, 90.0], 100.0);
+        }
+        assert!((m.una(0, [89.0, 91.0, 90.0], 100.0) - 90.0).abs() < 0.01);
+        assert_eq!(Marca::nueva(1).una(0, [89.0, 91.0, 90.0], 90.0), 90.0);
     }
 
     #[tokio::test(start_paused = true)]

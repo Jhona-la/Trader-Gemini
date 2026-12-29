@@ -244,6 +244,7 @@ impl Opciones {
             tamano_bolsa: Some(self.tamano()?),
             tope: self.numero("TOPE")?,
             freno: self.numero("FRENO")?,
+            referencia: Some((c.desde / DIA, c.base)),
             aprendido: sabe.as_ref(),
             semana: Some(&semana),
             cada_bolsa: self.numero("BOLSA_CADA")?,
@@ -319,6 +320,8 @@ pub(super) struct Lectura {
     pub(super) volumen: BTreeMap<String, f64>,
     /// Hora, contrato y tipo de cada pago por mantener.
     pub(super) pagos: Vec<(u64, String, f64)>,
+    /// Con cuánto empezó el día UTC: de ahí sale el freno.
+    base: f64,
     evidencia: String,
     muestras: usize,
     mayor_pausa_ms: u64,
@@ -627,6 +630,10 @@ pub(super) fn con_escalon(
         let evidencia = huella(&ruta).map_err(|e| format!("sin evidencia de llenados: {e}"))?;
         let registro: Registro = lee_json(&ruta)?;
         let pagos = registro.pagos.clone();
+        let (base, frenada) = registro.dia;
+        if frenada || !base.is_finite() || base <= 0. {
+            return Err("empezó con el freno echado o sin base del día".into());
+        }
         let volumen = registro.concilia(desde, hasta, finales)?;
         if huella(&ruta)? != evidencia {
             return Err("cambiaron los llenados".into());
@@ -634,6 +641,7 @@ pub(super) fn con_escalon(
         elegida = Some(Lectura {
             volumen,
             pagos,
+            base,
             evidencia,
             desde,
             hasta,
@@ -659,6 +667,8 @@ struct Registro {
     ordenes: Vec<(String, String, f64, f64)>,
     ejecuciones: Vec<(u64, String, String, String, f64, f64, f64)>,
     pagos: Vec<(u64, String, f64)>,
+    /// La base del freno al empezar, y si ya estaba echado.
+    dia: (f64, bool),
 }
 impl Registro {
     fn concilia(

@@ -318,7 +318,7 @@ fn escenario(raiz: &Path, caso: Caso) -> Resultado<NaiveDate> {
     guarda_json(
         &salidas.join(format!("llenados-{desde}.json")),
         &json!({"desde":desde,"hasta":hasta-MINUTO,"inicial":{},"cierre":{},"ordenes":[],"ejecuciones":[],
-            "pagos":pagan(desde, hasta - MINUTO, 0.)}),
+            "pagos":pagan(desde, hasta - MINUTO, 0.),"dia":[1000.,false]}),
     )?;
     fs::write(salidas.join("salida_20260913_190000.txt"), texto)?;
     if caso == Caso::Completa {
@@ -997,11 +997,15 @@ fn los_pagos_y_el_freno_entran_en_la_repeticion() -> Resultado<()> {
     let configuracion = salidas.join("configuracion.json");
     let (mut x, mut c): (Value, Value) = (lee_json(&llenados)?, lee_json(&configuracion)?);
     let hasta = x["hasta"].as_u64().ok_or("sin hasta")?;
-    let mut corre = |caso: usize, pagos: Option<Vec<_>>, freno: &str| -> Resultado<f64> {
+    let mut corre = |caso: usize,
+                     pagos: Option<Vec<_>>,
+                     (freno, base, echado): (&str, f64, bool)|
+     -> Resultado<f64> {
         match pagos {
             Some(p) => x["pagos"] = json!(p),
             None => drop(x.as_object_mut().and_then(|x| x.remove("pagos"))),
         }
+        x["dia"] = json!([base, echado]);
         c["entorno"]["TG_CARTERA_FRENO"] = json!(freno);
         guarda_json(&llenados, &x)?;
         guarda_json(&configuracion, &c)?;
@@ -1020,28 +1024,34 @@ fn los_pagos_y_el_freno_entran_en_la_repeticion() -> Resultado<()> {
         let hecho = diario(&carpeta)?.remove(0).par.ok_or("sin par")?;
         Ok(hecho.simulacion.patrimonio)
     };
-    let gratis = corre(0, Some(pagan(desde, hasta, 0.)), "0.5")?;
+    let ancho = ("0.5", 1000., false);
+    let gratis = corre(0, Some(pagan(desde, hasta, 0.)), ancho)?;
     // Todo son compras: con el tipo a favor se gana, y en contra se va más de un 5 %
     let caros = [0.008, -0.008].map(|t| pagan(desde, hasta, t));
-    let [paga, cobra] = [0, 1].map(|i| corre(1 + i, Some(caros[i].clone()), "0.5"));
+    let [paga, cobra] = [0, 1].map(|i| corre(1 + i, Some(caros[i].clone()), ancho));
     let (paga, cobra) = (paga?, cobra?);
     assert!(paga < 0.95 * gratis && cobra > gratis, "{paga} {cobra}");
-    assert!(corre(3, Some(caros[0].clone()), "0.05")? > paga);
+    let frenada = corre(3, Some(caros[0].clone()), ("0.05", 1000., false))?;
+    assert!(frenada > paga);
+    // Si el día había empezado con 1.040, el mismo freno salta antes
+    let antes = corre(8, Some(caros[0].clone()), ("0.05", 1040., false))?;
+    assert!(antes > frenada, "{antes} {frenada}");
     let falla = |r: Resultado<f64>, dice: &str| {
         let e = r.unwrap_err().to_string();
         assert!(e.contains(dice), "{e}");
     };
-    falla(corre(4, None, "0.5"), "pagos");
+    falla(corre(4, None, ancho), "pagos");
+    falla(corre(9, Some(vec![]), ("0.5", 1000., true)), "freno");
     let ocho = |t: u64| t / HORA % 24 == 8;
     let mut p = pagan(desde, hasta, 0.);
     p.retain(|(t, s, _)| !(ocho(*t) && s == "X07USDT"));
-    falla(corre(5, Some(p), "0.5"), "X07USDT a las 8 UTC");
+    falla(corre(5, Some(p), ancho), "X07USDT a las 8 UTC");
     // A media mañana sólo pagan algunos, y los demás no tienen que constar
     let mut p = pagan(desde, hasta, 0.);
     p.retain(|(t, s, _)| ocho(*t) || s != "X07USDT");
-    assert_eq!(corre(6, Some(p.clone()), "0.5")?, gratis);
+    assert_eq!(corre(6, Some(p.clone()), ancho)?, gratis);
     p.push(p[0].clone());
-    falla(corre(7, Some(p), "0.5"), "repetido");
+    falla(corre(7, Some(p), ancho), "repetido");
     Ok(())
 }
 
@@ -1202,6 +1212,13 @@ fn dirige_regla_y_repaso_al_cruzar_700() -> Resultado<()> {
             t
         };
         fs::write(ruta, t)?;
+        let ruta = raiz.join(format!(
+            "salidas/llenados-{}.json",
+            corrida::ventana(noche)?.0
+        ));
+        let mut x: Value = lee_json(&ruta)?;
+        x["dia"] = json!([primero.parse::<f64>()?, false]);
+        guarda_json(&ruta, &x)?;
         pasada(&raiz, noche, Some(&libro))?;
         let a: Value = lee_json(&raiz.join("repaso/repaso.jsonl"))?;
         assert_eq!(
