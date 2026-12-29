@@ -374,7 +374,7 @@ impl Marcha {
                     let hay = ms.parse().ok().zip(hay.filter(|x: &f64| *x > 0.0));
                     m.cuentas.extend(hay);
                     if let Some((ms, _)) = hay {
-                        let parte = pone * if ms > caduca { 0.5 } else { 1.0 };
+                        let parte = pone * if ms >= caduca { 0.5 } else { 1.0 };
                         if m.pone.last().is_none_or(|(_, x)| *x != parte) {
                             m.pone.push((ms, parte));
                         }

@@ -324,7 +324,7 @@ impl Repartidor {
 
     /// La parte de la cuenta que se pone en ese momento.
     pub(super) fn pone(&self, abierta: bool, ahora: u64) -> f64 {
-        let vale = if self.caduca.is_some_and(|x| ahora > x) {
+        let vale = if self.caduca.is_some_and(|x| ahora >= x) {
             0.5
         } else {
             1.0
@@ -401,7 +401,7 @@ mod pruebas {
         // Pasada su hora se pone la mitad de lo que decía, con la bolsa abierta y con ella cerrada
         let r = lee(json!({"pone": [1, 0.5], "caduca": 1_000, "reglas": [{}]})).unwrap();
         let en = |ahora| [r.pone(true, ahora), r.pone(false, ahora)];
-        assert_eq!((en(1_000), en(1_001)), ([1.0, 0.5], [0.5, 0.25]));
+        assert_eq!((en(999), en(1_000)), ([1.0, 0.5], [0.5, 0.25]));
         assert!(lee(json!({"caduca": "nunca", "reglas": [{}]})).is_none());
         let r = lee(json!({"quita": ["AUSDT"], "reglas": [
             {"dolares": 400, "parte": [0.05, 60, 1500], "aguanta": 120, "gana": 40},

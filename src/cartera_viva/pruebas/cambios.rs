@@ -97,7 +97,7 @@ async fn reinicio_entre_hecho_y_guardar_y_luego_otro_parcial() {
     assert_eq!(c.tomar(T, 0).unwrap().hecho.numero, 7);
     let otra = Cambios::nuevo(ruta());
     let mut r = motor().registro;
-    let _tarea = otra.iniciar(&base(), &r, None).unwrap();
+    let _tarea = otra.iniciar(&base(), &r, None, || T).unwrap();
     r.diario.cambio = Some(otra.tomar(T + 1, 0).unwrap().hecho.clone());
     let archivo = ruta().with_extension("diario");
     r.guardar(&archivo).unwrap();
@@ -180,6 +180,14 @@ fn quien_recibe_un_relevo_empieza_con_lo_suyo_y_no_repite_el_cambio() {
     l.revisar(T).unwrap();
     let lote = c.tomar(T, 7).unwrap();
     assert_eq!((lote.ajustes.en_uno, lote.ajustes.pierde), (Some(0.9), 0.1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn el_sondeo_usa_la_hora_de_la_cartera() {
+    let c = Cambios::nuevo(ruta());
+    escribir(1, T, json!({"TG_CARTERA_HASTA":(T+60_000).to_string()}));
+    let _tarea = c.iniciar(&base(), &motor().registro, None, || T).unwrap();
+    assert_eq!(c.tomar(T, 0).unwrap().hasta, Some(T + 60_000));
 }
 
 #[test]

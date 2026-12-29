@@ -144,6 +144,7 @@ impl Cambios {
         c: &Configuracion<'_>,
         r: &Registro,
         otro: Option<&Registro>,
+        hora_bolsa: impl Fn() -> u64 + Send + Sync + 'static,
     ) -> Resultado<JoinSet<()>> {
         let ultimo = std::iter::once(r)
             .chain(otro)
@@ -155,7 +156,7 @@ impl Cambios {
             .collect();
         let mut lector = self.lector(c, inicial, ultimo)?;
         // Antes de la primera decisión.
-        lector.mirar();
+        lector.mirar(hora_bolsa());
         let lector = Arc::new(Mutex::new(lector));
         let mut tareas = JoinSet::new();
         tareas.spawn(async move {
@@ -165,7 +166,10 @@ impl Cambios {
             loop {
                 reloj.tick().await;
                 let l = lector.clone();
-                if let Err(e) = tokio::task::spawn_blocking(move || oido::abre(&l).mirar()).await {
+                let ahora = hora_bolsa();
+                if let Err(e) =
+                    tokio::task::spawn_blocking(move || oido::abre(&l).mirar(ahora)).await
+                {
                     rechazo(e.to_string());
                 }
             }
@@ -208,8 +212,8 @@ fn rechazo(e: String) {
 }
 
 impl Lector {
-    fn mirar(&mut self) {
-        if let Err(e) = self.revisar(chrono::Utc::now().timestamp_millis().max(0) as u64) {
+    fn mirar(&mut self, ahora: u64) {
+        if let Err(e) = self.revisar(ahora) {
             rechazo(e);
         }
     }

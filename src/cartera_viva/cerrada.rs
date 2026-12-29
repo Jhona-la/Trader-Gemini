@@ -368,9 +368,33 @@ pub(super) struct Vivo {
 }
 
 impl Vivo {
+    fn veto_nuevo(&self, s: &str, ahora: u64) -> Option<bool> {
+        let r = self.ajustes.resultados.as_ref()?;
+        if !self.abierta() && !(self.asia.is_some() && self.abre_su_bolsa(s, ahora)) {
+            return None;
+        }
+        r.calla(s, ahora)
+            .filter(|&v| r.calla(s, self.mirado) != Some(v))
+    }
+
+    pub(super) fn aplicar_vetos(&self, ronda: &mut Ronda, ahora: u64) {
+        for (i, s) in ronda.nombres.iter().enumerate() {
+            match self.veto_nuevo(s, ahora) {
+                Some(false) => ronda.mesa.retirar_contrato(i),
+                Some(true) => ronda.mesa.no_abre(i),
+                None => {}
+            }
+        }
+    }
+
     /// ¿Toca volver a mirar los precios?
     pub(super) fn toca(&self, ahora: u64) -> bool {
         self.mirado / self.cada() != ahora / self.cada()
+            || self.ajustes.resultados.is_some()
+                && self
+                    .nombres
+                    .iter()
+                    .any(|s| self.veto_nuevo(s, ahora).is_some())
     }
 
     /// Cada cuánto se decide, en milisegundos.

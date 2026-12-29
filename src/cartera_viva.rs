@@ -1001,8 +1001,15 @@ impl Objetivo {
     /// negociando.
     fn abre(&self, ahora: u64) -> bool {
         let hace = |v: &cerrada::Vivo| (ahora / MINUTO_MS).saturating_sub(v.mirado / MINUTO_MS);
-        (self.vivo.as_ref())
-            .is_none_or(|v| hace(v) <= PRECIO_VIEJO && !v.por_abrir(ahora) && v.parte > 0.0)
+        (self.vivo.as_ref()).is_none_or(|v| {
+            hace(v) <= PRECIO_VIEJO
+                && !v.por_abrir(ahora)
+                && v.parte > 0.0
+                && v.ajustes
+                    .repartidor
+                    .as_ref()
+                    .is_none_or(|r| r.pone(v.abierta(), ahora) == v.parte)
+        })
     }
 
     /// El dinero con el que se hacen sus cuentas.
@@ -1453,7 +1460,10 @@ impl Diario {
             self.inicio = referencia
                 .filter(|(d, x)| *d == dia && x.is_finite() && *x > 0.0)
                 // Una referencia manual baja tampoco debe desarmar el freno sin diario.
-                .map(|(_, x)| x.max(capital))
+                .map(|(_, x)| {
+                    x.max(capital)
+                        .max(previo.filter(|p| p.is_finite()).unwrap_or(x))
+                })
                 .or(previo.filter(|x| x.is_finite() && *x > 0.0))
                 .or_else(|| (ahora % MS_POR_DIA_UTC < 5_000 && capital > 0.0).then_some(capital));
         }
@@ -5199,6 +5209,9 @@ impl Motor {
                 }
             }
         }
+        if let (Some(v), Some(r)) = (actual.and_then(|o| o.vivo.as_ref()), &mut self.ronda) {
+            v.aplicar_vetos(r, ahora);
+        }
         if cuenta.is_some_and(|c| c.frena(0.0, ahora)) {
             if let Some(r) = self.ronda.as_mut().filter(|r| r.bolsa) {
                 r.mesa.solo_reducir();
@@ -5646,7 +5659,10 @@ pub async fn ejecutar(
         )
         .await?;
         let _lector = (config.cambia.filter(|_| config.hasta != Some(1)))
-            .map(|c| c.iniciar(&config, &registro, None))
+            .map(|c| {
+                let reloj = Arc::clone(&b);
+                c.iniciar(&config, &registro, None, move || reloj.ahora())
+            })
             .transpose()?;
         return llevar(b, seis, registro, retoma, config).await;
     };
@@ -5701,7 +5717,10 @@ pub async fn ejecutar(
         ..config
     };
     let _lector = (config.cambia.filter(|_| config.hasta != Some(1)))
-        .map(|c| c.iniciar(&config, &registro, Some(&suyo)))
+        .map(|c| {
+            let reloj = Arc::clone(&b);
+            c.iniciar(&config, &registro, Some(&suyo), move || reloj.ahora())
+        })
         .transpose()?;
     let bolsa = Arc::new(bolsa);
     let aparte = async {
@@ -8665,6 +8684,15 @@ mod pruebas {
                 ..
             }]
         ));
+    }
+
+    #[test]
+    fn la_fecha_adelantada_no_borra_la_perdida_nocturna() {
+        let mut d = Diario::default();
+        let hoy = dia_utc(T);
+        assert!(!d.observar(T, 47.0, Some((hoy, 47.0)), Some(50.0), 0.95));
+        assert_eq!(d.inicio, Some(50.0));
+        assert!(d.frenada && d.liquidando);
     }
 
     #[test]
