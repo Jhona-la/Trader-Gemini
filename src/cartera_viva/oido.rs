@@ -664,7 +664,7 @@ impl Privada {
         }
         self.voz = Some(Instant::now());
     }
-    fn vigente(&self) -> bool {
+    pub(super) fn vigente(&self) -> bool {
         self.voz.is_some_and(|t| t.elapsed() < SILENCIO)
             && self.foto.as_ref().is_some_and(|(_, c)| !c.dobles)
     }
@@ -711,8 +711,8 @@ impl Privada {
                 return Some(c.clone());
             }
         }
-        self.inicio_rest = inicio;
-        (self.leyendo, self.marca) = (true, self.marca.max((inicio, 0)));
+        // Preguntar no es saber: si no contesta, lo que ya se tenía vale igual y un aviso de antes de preguntar aún le toca
+        (self.leyendo, self.inicio_rest) = (true, inicio);
         None
     }
     pub(super) fn comparar(&mut self, c: &Cuenta, texto: &str, solo: bool) -> Resultado<()> {
@@ -741,6 +741,7 @@ impl Privada {
         }
         (self.importes, self.foto) = (bases, Some((Instant::now(), c.clone())));
         self.desde = self.inicio_rest;
+        self.marca = self.marca.max((self.desde, 0));
         Ok(())
     }
 }
@@ -782,6 +783,9 @@ impl Testnet {
                 m = canal.next() => match m?.ok()? {
                     Message::Text(texto) => {
                         let mut v: Value = serde_json::from_str(&texto).ok()?;
+                        if self.papel == Papel::Bolsa && matches!(v["e"].as_str(),Some("ORDER_TRADE_UPDATE"|"ACCOUNT_UPDATE")) {
+                            abre(&self.estado_api).acta.aviso(&v);
+                        }
                         match v["e"].as_str()? {
                             "ORDER_TRADE_UPDATE" => {
                                 // Antes de filtrar por motor, incluso si ya se ejecutó entera.
@@ -822,7 +826,8 @@ impl Testnet {
             }
             return Ok(());
         }
-        (e.marca, e.leyendo) = (t, false);
+        // Lo de antes de preguntar ya viene en lo que se está leyendo
+        (e.marca, e.leyendo) = (t, e.leyendo && t.0 < e.inicio_rest);
         let Some((hora, mut c)) = e.foto.take() else {
             return Ok(());
         };
@@ -843,7 +848,9 @@ impl Testnet {
                 let clave = format!("{}{}", f["s"], f["ps"]);
                 c.actualizar_riesgo(s, &f["ps"], &f["pa"], &f["ep"], &f["up"], &Value::Null);
                 let up = numero(&f["up"])?;
-                c.patrimonio += up - e.importes.insert(clave, up).unwrap_or_default();
+                let cambio = up - e.importes.insert(clave, up).unwrap_or_default();
+                c.patrimonio += cambio;
+                c.flotante += cambio;
             }
             if !self.es_suyo(s)? {
                 continue;

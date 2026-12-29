@@ -316,9 +316,11 @@ impl Series {
                     self.presentes[i] += 1;
                 }
                 let (min, max) = (f(&libro, j * 5 + 3), f(&libro, j * 5 + 4));
-                if segundo == 0 && h > self.grabada {
-                    // Trae lo del último segundo de la hora anterior, que se acaba de cerrar sin él
-                    if nueva && marca.is_finite() {
+                if segundo == 0 {
+                    // Trae lo del último segundo de la hora anterior, que se acaba de cerrar sin él. La publicada ya está entera
+                    let de_cinta =
+                        h > self.grabada && self.ultima_publica.is_some_and(|u| h - 1 > u);
+                    if de_cinta && marca.is_finite() {
                         let v = &mut self.velas[vela - 1];
                         v[0] = marca as f64;
                         v[1] = v[1].max(if max.is_finite() { max } else { marca } as f64);
@@ -545,7 +547,12 @@ pub(super) async fn prepara(
 
 /// Un contrato y dos horas de fotos: último trato, mínimo y máximo de cada segundo. Lo que queda de cierre, máximo y mínimo.
 #[cfg(test)]
-pub(super) fn dos_horas(dir: &Path, foto: impl Fn(usize) -> [f32; 3]) -> Resultado<Vec<[f64; 3]>> {
+/// `publicadas`: cuántas de las dos ya estaban publicadas.
+pub(super) fn dos_horas(
+    dir: &Path,
+    publicadas: u64,
+    foto: impl Fn(usize) -> [f32; 3],
+) -> Resultado<Vec<[f64; 3]>> {
     let h0 = 48;
     let mut s = Series {
         h0,
@@ -558,7 +565,7 @@ pub(super) fn dos_horas(dir: &Path, foto: impl Fn(usize) -> [f32; 3]) -> Resulta
         precios: vec![[f32::NAN; 2]; 120],
         reglas: Value::Null,
         presentes: vec![0],
-        ultima_publica: Some(h0 - 1),
+        ultima_publica: Some(h0 - 1 + publicadas),
     };
     for nombre in ["libro", "indice"] {
         fs::create_dir_all(dir.join(nombre))?;

@@ -62,6 +62,41 @@ impl Fuente for Doble {
     }
 }
 
+#[test]
+fn la_reserva_se_resta_del_patrimonio_operativo() {
+    assert_eq!(capital_ensayo(68., 59., &Ok(Some(9.))), Some(50.));
+    assert_eq!(capital_ensayo(57., 59., &Ok(Some(9.))), Some(48.));
+}
+
+#[test]
+fn el_minimo_solo_rige_al_estrenar() {
+    assert_eq!(capital_ensayo(50., 50., &Ok(None)), Some(50.));
+    assert_eq!(capital_ensayo(59., 49.99, &Ok(None)), None);
+    assert_eq!(capital_ensayo(49.99, 49.99, &Ok(Some(0.))), Some(49.99));
+}
+
+#[tokio::test]
+async fn el_nominal_aportado_exige_su_propia_palanca() {
+    let mut d = buena();
+    d[TRAMOS][0]["brackets"][0]["notionalCap"] = json!(58);
+    d[TRAMOS][0]["brackets"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "notionalFloor":58,"notionalCap":1000,"initialLeverage":5,
+            "maintMarginRatio":0.02,"cum":0.58
+        }));
+    d["cesta"] = json!([["C00USDT", -56., 1.]]);
+    assert!(hoja(d.clone()).await.lista);
+    d["cesta"][0][1] = json!(-80.);
+    let h = hoja(d).await;
+    assert!(
+        !h.lista
+            && h.markdown()
+                .contains("palanca incompatible con el tramo de la cesta")
+    );
+}
+
 fn buena() -> Value {
     con(14)
 }

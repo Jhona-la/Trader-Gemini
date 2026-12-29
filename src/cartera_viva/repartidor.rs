@@ -317,6 +317,21 @@ fn toca(desde: &[f64], cuenta: f64, antes: Option<usize>) -> usize {
 }
 
 impl Repartidor {
+    /// Compara igual que ensayos, también cuando se omiten valores por defecto.
+    pub fn distintas<'a>(textos: impl Iterator<Item = &'a str>) -> bool {
+        let mut vistas = Vec::new();
+        for texto in textos {
+            let Ok(m) = serde_json::from_str::<Manda>(texto) else {
+                return false;
+            };
+            if vistas.contains(&m) {
+                return false;
+            }
+            vistas.push(m);
+        }
+        true
+    }
+
     /// ¿La cartera haría caso a este archivo? Quien lo escribe lo pregunta antes.
     pub fn admite(bytes: &[u8]) -> bool {
         Self::lee(bytes).is_some()

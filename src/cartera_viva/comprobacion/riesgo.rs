@@ -195,6 +195,13 @@ pub(super) fn exigir(h: &mut Hoja, c: &Cuenta, salto: f64, cesta: Value) -> Dato
             if explicita {
                 let n = q.abs();
                 let ts = c.tramos.get(&s).ok_or("sin tramos de la cesta")?;
+                let maxima = mantenimiento::tramo(ts, n)
+                    .and_then(|t| t.palanca)
+                    .filter(|x| *x > 0)
+                    .ok_or("tramo sin palanca en la cesta")?;
+                if c.palancas.get(&s).is_none_or(|p| *p > maxima) {
+                    return Err("palanca incompatible con el tramo de la cesta");
+                }
                 mantenimiento_inicial +=
                     mantenimiento::margen(ts, n).ok_or("fuera de tramo inicial")?;
                 if c.techos.get(&s).is_none_or(|techo| n > *techo)

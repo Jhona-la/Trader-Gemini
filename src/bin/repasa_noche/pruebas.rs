@@ -1019,11 +1019,29 @@ fn un_dia_que_empieza_con_una_puesta() -> Resultado<()> {
     Ok(())
 }
 
+/// La primera foto de la cinta trae el último segundo de la víspera, que ya está publicada: ni es de hoy ni la cambia.
+#[test]
+fn la_cinta_no_empieza_con_lo_de_ayer() -> Resultado<()> {
+    let dir = temporal()?;
+    let foto = |s| match s {
+        0 => [90., 70., 130.],
+        3600 => [90., 80., 120.],
+        _ => [100.; 3],
+    };
+    // La primera hora se cierra con lo que trae la segunda, que es de su último segundo; la de la víspera no se toca
+    let velas = mercado::dos_horas(&dir, 0, foto)?;
+    assert_eq!(velas, [[90., 120., 80.], [100.; 3]]);
+    let velas = mercado::dos_horas(&dir, 1, foto)?;
+    assert!(velas[0].iter().all(|x| x.is_nan()));
+    assert_eq!(velas[1], [100.; 3]);
+    Ok(())
+}
+
 /// Un trato a las 04:59:59 sale en la primera foto de las 05:00, y es de la hora de las 04.
 #[test]
 fn el_ultimo_segundo_cierra_su_hora_y_no_la_siguiente() -> Resultado<()> {
     let dir = temporal()?;
-    let velas = mercado::dos_horas(&dir, |segundo| match segundo {
+    let velas = mercado::dos_horas(&dir, 0, |segundo| match segundo {
         3600 => [90., 80., 120.],
         s if s > 3600 => [95.; 3],
         _ => [100.; 3],
@@ -1484,7 +1502,8 @@ fn sin_sitio_en_cada_reemplazo_y_reintento() -> Resultado<()> {
             "cuenta",
         )?;
         let dir = raiz.join("repaso");
-        let leer = || dirige::historia_confirmada(&dir.join("SESIONES.csv"));
+        let bytes = fs::read(&libro)?;
+        let leer = || dirige::historia_confirmada(&dir.join("SESIONES.csv"), &bytes);
         disco::FALLO.set(nombre);
         let fallo = pasada(&raiz, noche, Some(&libro));
         disco::FALLO.set("");
@@ -1493,6 +1512,9 @@ fn sin_sitio_en_cada_reemplazo_y_reintento() -> Resultado<()> {
         pasada(&raiz, noche, Some(&libro))?;
         assert_eq!(leer()?.lines().count(), 4);
         assert_eq!(diario(&dir)?.len(), 1);
+        // Con otro libro, lo que ya está probado no vale
+        let otro = dirige::historia_confirmada(&dir.join("SESIONES.csv"), b"{}");
+        assert!(otro.unwrap_err().to_string().contains("otro libro"));
     }
     Ok(())
 }
