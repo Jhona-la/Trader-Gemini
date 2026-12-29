@@ -282,6 +282,19 @@ struct Orden {
 }
 
 impl Orden {
+    fn admisible(&self, f: Filtro, posicion: f64, previa: Option<&Orden>) -> bool {
+        // El resto intacto ya estaba en el libro. Cambiar precio o cantidad exige otra validación.
+        if previa.is_some_and(|o| {
+            o.lado == self.lado
+                && o.precio == self.precio
+                && (o.falta - self.falta).abs() < 0.5 * f.step_size
+        }) {
+            return true;
+        }
+        let reduce = (self.lado == 1) == (posicion > 0.) && self.falta <= posicion.abs();
+        self.falta >= f.min_qty && (reduce || self.falta * self.precio >= f.min_notional)
+    }
+
     /// Lo que se le llena en un paso, con su signo.
     fn espera(&mut self, p: &Paso, lote: f64) -> f64 {
         let nuestro = |x: f64| NOS_TOCA * x;
@@ -820,12 +833,14 @@ impl<'a> Visto<'a> {
                 let vale = falta.abs() > 0.5 * filtro.step_size && hay;
                 // Si no cambia de precio, sigue en su sitio de la cola
                 let sigue = (ordenes[*i].take()).filter(|o| (o.lado, o.precio) == (lado, precio));
-                ordenes[*i] = vale.then(|| Orden {
-                    lado,
-                    precio,
-                    falta: falta.abs(),
-                    le_toca: sigue.map_or(0.0, |o| o.le_toca),
-                });
+                ordenes[*i] = vale
+                    .then(|| Orden {
+                        lado,
+                        precio,
+                        falta: falta.abs(),
+                        le_toca: sigue.as_ref().map_or(0.0, |o| o.le_toca),
+                    })
+                    .filter(|o| o.admisible(*filtro, tiene[*i], sigue.as_ref()));
             }
         }
         for (j, i, _) in suyos.iter().filter(|(_, i, _)| tiene[*i] != 0.0) {
@@ -879,6 +894,30 @@ mod pruebas {
 
     /// Sábado 19 de diciembre de 2026, 01:00 UTC: acaba de cerrar.
     const CIERRA: u64 = 1_797_642_000_000;
+
+    #[test]
+    fn el_viaje_no_inventa_una_apertura_menor_al_minimo() {
+        let f = Filtro::new(0.01, 1., 5.);
+        let mut o = Orden {
+            lado: 0,
+            precio: 1.,
+            falta: 6.,
+            le_toca: 0.,
+        };
+        let mut p = Paso::nuevo(1., [1., 1.01], [1., 1.01]);
+        p.pasa[0] = 60.;
+        p.toca[0] = 60.;
+        let [vista, extra] = o.llena(&p, 1., false);
+        assert_eq!([vista, extra], [0., 6.]);
+        let nueva = Orden {
+            falta: 8. - extra,
+            ..o.clone()
+        };
+        assert!(!nueva.admisible(f, extra, Some(&o)));
+        assert!(nueva.admisible(f, extra, Some(&nueva)));
+        assert!(nueva.admisible(f, -extra, None));
+        assert!(Orden { falta: 5., ..nueva }.admisible(f, extra, None));
+    }
 
     #[test]
     fn los_cambios_no_se_adelantan() {
