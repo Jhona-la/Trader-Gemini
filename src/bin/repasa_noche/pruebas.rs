@@ -988,7 +988,7 @@ fn los_pagos_y_el_freno_entran_en_la_repeticion() -> Resultado<()> {
     fs::write(raiz.join("semana.bin"), con_senal())?;
     declara(
         &raiz,
-        json!({"reglas":[{"desde":0,"dolares":400}]}),
+        json!({"reglas":[{"desde":0,"dolares":300,"cruza":[15,50],"gana":0}]}),
         "cuenta",
     )?;
     let salidas = raiz.join("salidas");
@@ -1021,17 +1021,12 @@ fn los_pagos_y_el_freno_entran_en_la_repeticion() -> Resultado<()> {
         Ok(hecho.simulacion.patrimonio)
     };
     let gratis = corre(0, Some(pagan(desde, hasta, 0.)), "0.5")?;
-    let caros = [0.1, -0.1].map(|t| pagan(desde, hasta, t / 2.));
-    let mut peor = (f64::INFINITY, 0);
-    for (i, p) in caros.iter().enumerate() {
-        let con = corre(1 + i, Some(p.clone()), "0.5")?;
-        assert_ne!(con, gratis);
-        if con < peor.0 {
-            peor = (con, i);
-        }
-    }
-    assert!(peor.0 < 0.95 * gratis, "{peor:?} {gratis}");
-    assert_ne!(corre(3, Some(caros[peor.1].clone()), "0.05")?, peor.0);
+    // Todo son compras: con el tipo a favor se gana, y en contra se va más de un 5 %
+    let caros = [0.008, -0.008].map(|t| pagan(desde, hasta, t));
+    let [paga, cobra] = [0, 1].map(|i| corre(1 + i, Some(caros[i].clone()), "0.5"));
+    let (paga, cobra) = (paga?, cobra?);
+    assert!(paga < 0.95 * gratis && cobra > gratis, "{paga} {cobra}");
+    assert!(corre(3, Some(caros[0].clone()), "0.05")? > paga);
     let falla = |r: Resultado<f64>, dice: &str| {
         let e = r.unwrap_err().to_string();
         assert!(e.contains(dice), "{e}");
