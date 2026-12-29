@@ -480,6 +480,8 @@ trait Bolsa: Send + Sync + 'static {
     const SOLO_MEMORIA: bool = false;
     #[cfg(any(test, feature = "repaso-noche"))]
     fn mide(&self, _: bool, _: bool, _: Option<&Objetivo>, _: &[Pedido]) {}
+    /// El freno del día está echado: no hay nada que decidir.
+    fn frenada(&self) {}
     fn revisar_cupo(&self, _: u64) -> impl Future<Output = ()> + Send {
         async {}
     }
@@ -6894,6 +6896,9 @@ async fn vigilar<B: Bolsa>(
         motor.renovar(&b, ahora, fin);
         #[cfg(any(test, feature = "repaso-noche"))]
         b.mide(despierta, extra, objetivo.as_ref(), &pedidos);
+        if motor.registro.diario.frenada {
+            b.frenada();
+        }
         camino.lectura = (pedido_libros, inicio);
         camino.libros = libros;
         camino.mandar(&mut motor, pedidos, ahora).await;

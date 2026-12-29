@@ -1869,6 +1869,16 @@ impl Bolsa for Grabada {
     fn canal(&self) -> Option<&oido::Canal> {
         self.canal.as_ref()
     }
+    fn frenada(&self) {
+        let ahora = self.ahora();
+        let mut e = oido::abre(&self.estado);
+        let m = &mut e.medidas;
+        #[cfg(feature = "repaso-noche")]
+        {
+            m.silencio = m.silencio.max(ahora.saturating_sub(m.ultima.max(self.t0)));
+        }
+        m.ultima = ahora;
+    }
     fn mide(&self, despierta: bool, extra: bool, o: Option<&Objetivo>, pedidos: &[Pedido]) {
         let mut guarda = self.estado.lock().unwrap();
         if guarda.medidas.diario.is_some() && guarda.ms < self.ahora() {
