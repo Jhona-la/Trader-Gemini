@@ -3167,6 +3167,11 @@ impl Testnet {
                 .ok()
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok());
             let mut c = oido::abre(&self.estado_api);
+            if ruta == CONDICIONALES {
+                if let Some(lista) = lista.as_ref().and_then(Value::as_array) {
+                    c.contrastar_paradas(lista);
+                }
+            }
             let r = &mut c.revision;
             let Some(filas) = lista.as_ref().and_then(Value::as_array) else {
                 r.ultima = None;
@@ -3202,6 +3207,9 @@ impl Testnet {
     fn separa(&self, ruta: &str, texto: &str) -> Resultado<Value> {
         let texto = texto.replace(self.prefijo(), PREFIJO);
         let mut v: Value = serde_json::from_str(&texto).map_err(|_| format!("{ruta} ilegible"))?;
+        if ruta == CONDICIONALES {
+            oido::abre(&self.estado_api).contrastar_paradas(filas(&v)?);
+        }
         if self.papel != Papel::Solo {
             // Antes de separar, también se ve la posición que ambos catálogos descartarían.
             if matches!(ruta, CUENTA | BREVE) {
@@ -3250,9 +3258,11 @@ impl Bolsa for Testnet {
     fn paradas(&self) -> Option<&Mutex<Vec<Value>>> {
         self.paradas.as_ref()
     }
-    async fn auxiliar(&self, s: &str, p: Peticion) -> Resultado<Value> {
+    async fn auxiliar(&self, s: &str, mut p: Peticion) -> Resultado<Value> {
         self.reserva()?.comprobar(s)?;
-        if self.paradas.is_none() || !self.es_suyo(s)? {
+        let reloj = p.ruta == "/fapi/v1/countdownCancelAll"
+            && oido::abre(&self.estado_api).oscuras.is_some();
+        if self.paradas.is_none() && !reloj || !self.es_suyo(s)? {
             return Err("fuera de bolsa".into());
         }
         // La consulta previa a un cero puede retrasarlo hasta otra ventana.
@@ -3262,8 +3272,23 @@ impl Bolsa for Testnet {
                 return Err("sin peso para el reloj".into());
             }
         }
+        let contrato = if reloj {
+            let real = self.en_usdc()?.contrato(s);
+            p.consulta = p.consulta.replacen(&codificar(s), &codificar(&real), 1);
+            Some(real)
+        } else {
+            None
+        };
         let (http, texto) = self.enviar(p).await?.ok_or("sin turno")?;
-        parada::contestacion(http, &texto)
+        let mut v = parada::contestacion(http, &texto)?;
+        if let Some(real) = contrato {
+            if v["symbol"] == real {
+                v["symbol"] = s.into();
+            } else if v["symbol"].is_string() {
+                return Err("acuse de otro contrato".into());
+            }
+        }
+        Ok(v)
     }
     async fn revisar_cupo(&self, ahora: u64) {
         let consulta = Arc::clone(&oido::abre(&self.estado_api).consulta_cupo);
@@ -3817,6 +3842,16 @@ impl Comun {
 
     // Al modificar, el total sustituye al anterior. La posición inicial sigue contando.
     fn libre_para(&self, s: &str, t: u64) -> Option<f64> {
+        if self.oscuras.is_some()
+            && (!self.retirando.is_empty()
+                || self
+                    .coberturas
+                    .values()
+                    .any(|v| v.keys().any(|id| self.caducadas.contains(id))))
+        {
+            // La lista o el canal contradicen al diario. Ni siquiera recortar otra alta hasta conciliar.
+            return None;
+        }
         (!self.revision.bloquea()).then_some(())?;
         let mut libre = self.capital()? * self.tope?;
         for (k, q) in self.fotos.iter().flat_map(|c| &c.posiciones) {
@@ -4078,6 +4113,7 @@ impl CambiosNota {
 
 struct Motor {
     // Primera y última respuesta seguidas durante la entrega.
+    inicio_relevo: Option<Instant>,
     entrega: Option<(u64, u64)>,
     /// Desde cuándo no se puede decidir mientras se entrega.
     sin_decidir: Option<u64>,
@@ -4133,6 +4169,7 @@ impl Motor {
             })
             .collect();
         Self {
+            inicio_relevo: None,
             entrega: None,
             sin_decidir: None,
             espera: None,
@@ -4610,6 +4647,20 @@ impl Motor {
         mut altas: Vec<(usize, Pedido, f64)>,
         mas: bool,
     ) -> Vec<Pedido> {
+        let retirar = {
+            let c = oido::abre(&self.comun);
+            !c.retirando.is_empty()
+                || c.oscuras.is_some() && c.libre_oscuras("", ahora).is_some_and(|v| v < 0.)
+        };
+        if retirar {
+            for v in self
+                .seguimiento
+                .values_mut()
+                .filter(|v| v.entrada.is_some())
+            {
+                v.quitar = true;
+            }
+        }
         let ocupados = self.seguimiento.values().filter(|v| v.en_vuelo).count();
         let cupo = self.simultaneas().saturating_sub(ocupados);
         let mut salida = Vec::new();
@@ -4661,7 +4712,9 @@ impl Motor {
                     .as_ref()
                     .and_then(|m| m.get(&p.simbolo))
                     .is_some_and(|c| c.vetada || (c.minuto >= ahora / MINUTO_MS && c.usados >= 5));
-            let lleno = salida.len() == cupo || frenada;
+            let lleno = salida.len() == cupo
+                || frenada
+                || !p.no_abre() && comun.oscuras.is_some() && !self.registro.con_reloj(&p.simbolo);
             let mut admite = |p: &mut Pedido, r: Option<&mut Ronda>| {
                 comun.admite(p, ahora, r, i, compra).is_some()
             };
@@ -6226,7 +6279,12 @@ async fn vigilar<B: Bolsa>(
             motor.contrastar_cuenta = true;
         }
         if let (Some(_), Ok(c)) = (privado, &cuenta) {
-            let consultas = motor.por_conciliar(c);
+            let consultas = motor.consultas_previas(
+                c,
+                config.alto.exists()
+                    || config.hasta.is_some_and(|h| b.ahora() >= h)
+                    || motor.inicio_relevo.is_some(),
+            );
             let leer = consultas.iter().map(|p| b.orden(p));
             let acuses = esperar!(futures_util::future::join_all(leer));
             for (p, a) in consultas.iter().zip(acuses) {
@@ -6401,13 +6459,16 @@ async fn vigilar<B: Bolsa>(
             }
         }
         let alto = config.alto.exists();
-        let hasta = config.hasta.filter(|&h| ahora >= h);
+        let hasta = config
+            .hasta
+            .filter(|&h| ahora >= h || motor.inicio_relevo.is_some());
         let entrega = hasta.filter(|_| config.relevo && !alto);
         let parar = alto || hasta.is_some() && !config.relevo;
         let fin = parar && iniciada && motor.a_cero(cuenta.as_ref());
         if entrega.is_some() {
             objetivo = None;
         } else if parar {
+            motor.inicio_relevo = None;
             motor.entrega = None;
             motor.registro.diario.relevo = None;
             motor.impedir_vuelta();
@@ -6451,8 +6512,13 @@ async fn vigilar<B: Bolsa>(
             b.seguir_libros(c, ronda);
         }
         let decidida = decision.is_ok();
-        let mut pedidos = motor.pedidos(decision, entrega.map(|_| ahora));
         let desde = entrega.map(|_| motor.plazo_entrega(ahora, cuenta.is_some()));
+        let reloj_entrega = entrega.map(|_| {
+            motor
+                .inicio_relevo
+                .map_or(ahora, |u| u.elapsed().as_millis() as u64)
+        });
+        let mut pedidos = motor.pedidos(decision, reloj_entrega);
         if let Some(c) = &cuenta {
             if (recibe || numero != 0) && confiable && !parar && motor.resueltas.is_empty() {
                 if let Receta::Bolsa(a) = &receta {
@@ -6464,7 +6530,12 @@ async fn vigilar<B: Bolsa>(
                     }
                 }
             }
-            if let Some(h) = desde.filter(|_| iniciada && decidida) {
+            if let Some(h) = desde.filter(|_| {
+                iniciada
+                    && decidida
+                    && (motor.inicio_relevo.is_none()
+                        || !pedidos.iter().any(|p| p.no_abre() && p.esperado.is_some()))
+            }) {
                 match motor.entregar(&b, c, &reglas, h, &mut pedidos).await {
                     Ok(true)
                         if camino.envios.is_empty()
@@ -6564,6 +6635,9 @@ impl<B: Bolsa> Camino<'_, B> {
             .map(|h| h.saturating_sub(self.config.recoge * MINUTO_MS));
         let compartido = self.config.tope.map(|_| Arc::clone(&motor.comun));
         let marca_freno = motor.marca_freno;
+        let exigir_reloj = compartido
+            .as_ref()
+            .is_some_and(|c| oido::abre(c).oscuras.is_some());
         let mut lanzar = |p: Pedido| {
             if let (Some(t), Some(_)) = (&mut self.tramo, p.esperado) {
                 t.pide(&p.simbolo);
@@ -6572,6 +6646,16 @@ impl<B: Bolsa> Camino<'_, B> {
             let libro = self.libros.get(&p.simbolo).copied();
             let marcas = [self.precio, Some(decision), None, None, None];
             let comun = compartido.clone();
+            let reloj = if exigir_reloj {
+                motor
+                    .registro
+                    .diario
+                    .seguros
+                    .get(&p.simbolo)
+                    .and_then(|a| a.vence_reloj)
+            } else {
+                None
+            };
             let alto = (!p.no_abre()).then(|| self.config.alto.to_owned());
             self.envios.spawn(RED.scope(marcas.into(), async move {
                 let parado = alto.is_some_and(|ruta| ruta.exists());
@@ -6580,7 +6664,8 @@ impl<B: Bolsa> Camino<'_, B> {
                     .is_none_or(|c| oido::abre(c).respalda(&p, bolsa.ahora()));
                 let t = bolsa.ahora();
                 let vigente = p.no_abre()
-                    || !parado
+                    || (!exigir_reloj || parada::margen(reloj))
+                        && !parado
                         && hasta.is_none_or(|h| t < h)
                         && (!bolsa_horaria || t / MINUTO_MS == ahora / MINUTO_MS);
                 // UTC puede retroceder durante la escritura del diario.
@@ -6772,7 +6857,7 @@ mod pruebas {
         assert!(reserva.comprobar_pedido(&pedido).is_err());
     }
 
-    fn reglas_prueba() -> Reglas {
+    pub(super) fn reglas_prueba() -> Reglas {
         let f = Filtro::new(0.01, 0.001, 5.0);
         Reglas {
             limite: f,

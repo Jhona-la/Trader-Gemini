@@ -1074,6 +1074,8 @@ fn un_acuse_anterior_no_retira_el_cupo_del_envio_actual() {
 #[test]
 fn cien_repartidos_entre_motores_y_relectura() {
     let (mut a, mut b) = dos_motores(Some(14.));
+    armar(&mut a, S);
+    armar(&mut b, "X");
     oido::abre(&a.comun).oscuras = Some(2.);
     let c = cuenta(0., 50.);
     let primero = decidir_en(&mut a, T, &c, &[(S, 0.6)]).remove(0);
@@ -1108,6 +1110,8 @@ fn dos_motores(tope: Option<f64>) -> (Motor, Motor) {
 #[test]
 fn la_mejor_meta_gana_aunque_llegue_segunda() {
     let (mut a, _) = dos_motores(Some(14.));
+    armar(&mut a, "A");
+    armar(&mut a, "Z");
     oido::abre(&a.comun).oscuras = Some(2.);
     let pedidos = decidir_con_pesos(&mut a, T, &cuenta(0., 50.), &[("A", 1.), ("Z", 1.)], |s| {
         if s == "Z" {
@@ -1120,7 +1124,7 @@ fn la_mejor_meta_gana_aunque_llegue_segunda() {
     assert_eq!(pedidos[0].simbolo, "Z");
 }
 
-fn decidir_en(m: &mut Motor, t: u64, c: &Cuenta, metas: &[(&str, f64)]) -> Vec<Pedido> {
+pub(super) fn decidir_en(m: &mut Motor, t: u64, c: &Cuenta, metas: &[(&str, f64)]) -> Vec<Pedido> {
     decidir_con_pesos(m, t, c, metas, |_| 0.1)
 }
 
@@ -2347,4 +2351,48 @@ fn una_ida_y_vuelta_entre_dos_listas_deja_aviso() {
         .insert("propia".into(), (S.into(), Instant::now()));
     c.observar_orden(&json!({"c":"propia","s":"OTRAUSDT"}));
     assert!(c.revision.bloquea());
+}
+
+pub(super) fn armar(m: &mut Motor, s: &str) {
+    m.registro
+        .diario
+        .seguros
+        .entry(s.into())
+        .or_default()
+        .vence_reloj = Some(Instant::now() + Duration::from_secs(60));
+}
+
+#[test]
+pub(super) fn sin_reloj_solo_cierre() {
+    let (mut m, _) = dos_motores(Some(14.));
+    oido::abre(&m.comun).oscuras = Some(2.);
+    let c = cuenta(0., 50.);
+    assert!(decidir_en(&mut m, T, &c, &[(S, 0.6)]).is_empty());
+    armar(&mut m, S);
+    assert_eq!(decidir_en(&mut m, T + 1000, &c, &[(S, 0.6)]).len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+pub(super) async fn alto_no_espera_la_consulta_ajena() {
+    let mut m = motor();
+    let p = primero(&mut m);
+    m.respuesta(&p, acuse(&p, "NEW", 100., 0.75, 0.), 10);
+    let mut c = cuenta(0.15, INICIO);
+    c.posiciones.insert("B".into(), 1.);
+    oido::abre(&m.comun).oscuras = Some(2.);
+    assert_eq!(m.por_conciliar(&c).len(), 1);
+    let inicio = Instant::now();
+    for _ in m.consultas_previas(&c, true) {
+        tokio::time::sleep(Duration::from_secs(25)).await;
+    }
+    let mut pedidos = Vec::new();
+    m.liquidar(
+        T,
+        &c,
+        &Mapa::from([("B".into(), reglas_prueba())]),
+        &mut pedidos,
+    )
+    .unwrap();
+    assert_eq!(pedidos[0].simbolo, "B");
+    assert_eq!(inicio.elapsed(), Duration::ZERO);
 }

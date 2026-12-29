@@ -11,8 +11,9 @@ impl Comun {
 
     pub(super) fn cubierta(&self, s: &str, q: f64, t: u64) -> bool {
         self.coberturas.get(s).is_some_and(|v| {
-            v.values()
-                .any(|&(x, u)| x * q > 0. && u > 0 && u <= t && t - u < 120_000)
+            v.iter().any(|(id, &(x, u))| {
+                !self.caducadas.contains(id) && x * q > 0. && u > 0 && u <= t && t - u < 120_000
+            })
         })
     }
 
@@ -98,6 +99,17 @@ mod pruebas {
         assert_eq!(c.libre_para("C", 10), Some(20.));
         c.oscuras = None;
         assert_eq!(c.libre_para("C", 10), Some(560.));
+    }
+
+    #[test]
+    fn parcial_reservado_no_libera_hasta_confirmar() {
+        let mut c = dos_motores();
+        c.reservas.insert("B".into(), (0., 4.));
+        for (hora, esperado) in [(0, -20.), (10, 40.), (0, -20.)] {
+            c.coberturas
+                .insert("B".into(), Mapa::from([("id".into(), (-19., hora))]));
+            assert_eq!(c.libre_para("C", 10), Some(esperado));
+        }
     }
 
     #[test]

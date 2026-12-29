@@ -4,6 +4,8 @@ use std::collections::{BTreeSet, VecDeque};
 
 const SIMBOLOS: [&str; 2] = [S, "ETHUSDT"];
 const TOPE: f64 = 0.12;
+const OSCURAS: f64 = 0.08;
+const OTRO: &str = "XUSDT";
 const PASOS: usize = 200;
 
 #[test]
@@ -18,6 +20,13 @@ fn mil_caminos_al_azar() {
     } else {
         300
     };
+    // Controles deterministas antes de variar las semillas.
+    super::proteccion::apagar_despues_de_cada_acuse();
+    parada::caduca_y_no_resucita();
+    super::por_canal::sin_reloj_solo_cierre();
+    super::proteccion::altas_con_reloj_en_tres_tandas();
+    super::por_canal::alto_no_espera_la_consulta_ajena();
+    super::proteccion::relevo_con_lista_caida_y_utc_atras();
     for i in 0..n {
         let semilla = unica.unwrap_or(i + 1);
         let mut historia = Historia::default();
@@ -207,6 +216,9 @@ struct Plaza {
     ventanas: Ventanas,
     puerta: Gobernador,
     respuestas: Vec<(u64, Pedido, Resultado<Respuesta>)>,
+    // Sin paradas en esta plaza. La otra conserva una entrada propia.
+    otra: Option<Box<Plaza>>,
+    limitada: bool,
     canal: bool,
 }
 impl Plaza {
@@ -219,6 +231,8 @@ impl Plaza {
             ventanas: Ventanas::default(),
             puerta: Gobernador::nuevo(),
             respuestas: Vec::new(),
+            otra: None,
+            limitada: false,
             canal: true,
         }
     }
@@ -243,8 +257,15 @@ impl Plaza {
     }
     // Proyectar incluso el envío que la plaza acabará rechazando.
     fn comprobar(&self, propuesta: Option<(u64, &Orden)>) {
-        let mut riesgo = 0;
-        for s in SIMBOLOS {
+        let mut riesgo = self.otra.as_ref().map_or(0, |p| {
+            p.posiciones.values().map(|q| q.abs()).sum::<i64>()
+                + p.ordenes
+                    .values()
+                    .filter(|o| o.viva && !o.cierre)
+                    .map(|o| o.total - o.hecho)
+                    .sum::<i64>()
+        });
+        for s in SIMBOLOS.into_iter().chain([OTRO]) {
             let posicion = self.posiciones.get(s).copied().unwrap_or(0);
             let mut entradas = 0;
             let mut salidas = 0;
@@ -282,6 +303,12 @@ impl Plaza {
         } else {
             INICIO
         };
+        if self.limitada {
+            assert!(
+                cantidad(riesgo) * 100. <= capital * OSCURAS + 1e-8,
+                "R9 {riesgo} lotes descubiertos"
+            );
+        }
         assert!(
             cantidad(riesgo) * 100. <= capital * TOPE + 1e-8,
             "R3 {riesgo} lotes"
@@ -386,6 +413,15 @@ impl Plaza {
                 self.llenar(id, true, h);
             }
         } else if p.metodo == Metodo::Delete || p.metodo == Metodo::Put {
+            if self.limitada
+                && p.metodo == Metodo::Delete
+                && self.ordenes.get(&id).is_some_and(|o| o.viva)
+                && d.sacar(1000) < f.carrera / 4
+            {
+                self.llenar(id, false, h);
+                h.anota(format!("llena antes de retirar {id}"));
+                return interpretar(p, 400, r#"{"code":-2011}"#);
+            }
             let Some(o) = self.ordenes.get_mut(&id).filter(|o| o.viva) else {
                 return interpretar(p, 400, r#"{"code":-2011}"#);
             };
@@ -515,6 +551,23 @@ fn camino(semilla: u64, h: &mut Historia) {
     let mut b = Plaza::nueva();
     let mut m = motor();
     configurar(&m);
+    b.limitada = true;
+    let mut otro = motor();
+    otro.indice = 1;
+    otro.comun = Arc::clone(&m.comun);
+    {
+        let mut comun = oido::abre(&m.comun);
+        comun.oscuras = Some(OSCURAS);
+        comun.fotos = vec![cuenta(0., INICIO); 2];
+    }
+    let mut bolsa = Plaza::nueva();
+    bolsa.limitada = true;
+    super::por_canal::armar(&mut otro, OTRO);
+    let q = 0.1 + cantidad((semilla % 101) as i64);
+    let p = super::por_canal::decidir_en(&mut otro, T, &bolsa.cuenta(), &[(OTRO, q)]).remove(0);
+    let r = bolsa.ejecutar(&p, T, Fallos::default(), &mut d, h);
+    otro.respuesta(&p, r, 0);
+    b.otra = Some(Box::new(bolsa));
     let reinicio = 1 + d.sacar(198) as usize;
     let reglas: Mapa<Reglas> = SIMBOLOS
         .into_iter()
@@ -549,10 +602,29 @@ fn camino(semilla: u64, h: &mut Historia) {
             b.respuestas.clear();
             drop(m);
             m = Motor::nuevo(serde_json::from_slice(&escritos).unwrap(), t);
-            configurar(&m);
+            m.comun = Arc::clone(&otro.comun);
+            {
+                let mut comun = oido::abre(&m.comun);
+                comun.fotos[0] = Cuenta::default();
+                for s in SIMBOLOS {
+                    comun.reservas.remove(s);
+                }
+            }
             m.confirmar(&b.abiertas(), t).unwrap();
         }
         b.entregar(&mut m, t, h);
+        let anterior = b.cuenta();
+        if i == 1 + (semilla % 100) as usize {
+            let otra = b.otra.as_mut().unwrap();
+            if otra.ordenes[&p.id].viva {
+                otra.llenar(p.id, false, h);
+                let _ = otro.aviso(PREFIJO, &otra.ordenes[&p.id].aviso(p.id, t));
+            }
+            assert!(otra.abiertas().is_empty());
+            let mut comun = oido::abre(&otro.comun);
+            comun.fotos[1] = otra.cuenta();
+            assert!(!comun.reservas.contains_key(OTRO));
+        }
         b.mercado(&mut m, t, f, &mut d, h, recuperando);
         if m.revisar_abiertas() {
             m.confirmar(&b.abiertas(), t).unwrap();
@@ -584,7 +656,9 @@ fn camino(semilla: u64, h: &mut Historia) {
             ofrecer = i < PASOS + 12;
         }
         meta.ultima = corte(t);
-        let c = b.cuenta();
+        let atraso =
+            !sano && !recuperando && i % 11 == 3 && anterior.posiciones != b.cuenta().posiciones;
+        let c = if atraso { anterior } else { b.cuenta() };
         if i >= PASOS + 24 && !comparado && !c.posiciones.is_empty() && !alto {
             // Reconstruir la mesa sin pedir exposición adicional.
             meta.pesos = c
@@ -594,13 +668,19 @@ fn camino(semilla: u64, h: &mut Historia) {
                 .collect();
             ofrecer = true;
         }
-        m.contrastar_cuenta = false;
+        m.contrastar_cuenta = atraso;
+        let vieja = !recuperando && !sano && i % 17 == 4;
+        for s in SIMBOLOS {
+            super::por_canal::armar(&mut m, s);
+        }
         let mut libros = libro(t);
         libros.insert(SIMBOLOS[1].into(), libros[S]);
         {
             let mut comun = oido::abre(&m.comun);
+            comun.marcas.insert(OTRO.into(), (t, 100.));
             for s in SIMBOLOS {
-                comun.marcas.insert(s.into(), (t, 100.));
+                let hora = if vieja && s == S { t - 60001 } else { t };
+                comun.marcas.insert(s.into(), (hora, 100.));
             }
         }
         let bloqueada = alto
@@ -617,7 +697,7 @@ fn camino(semilla: u64, h: &mut Historia) {
                 reglas: &reglas,
                 libros: &libros,
                 referencia: Some((dia_utc(T), INICIO)),
-                confiable: true,
+                confiable: !atraso,
             })
             .unwrap();
         // El único punto de caída está después de persistir y antes de recibir respuestas.
@@ -647,6 +727,10 @@ fn camino(semilla: u64, h: &mut Historia) {
             } else {
                 50
             };
+            assert!(
+                p.no_abre() || !atraso && !(vieja && p.simbolo == S),
+                "R10 foto o marca atrasada"
+            );
             let r = b.ejecutar(&p, t, f, &mut d, h);
             b.respuestas.push((t + demora, p, r));
         }
@@ -662,6 +746,25 @@ fn camino(semilla: u64, h: &mut Historia) {
         } else if comparado && m.a_cero(Some(&b.cuenta())) && b.abiertas().is_empty() {
             b.coinciden(&m);
             assert!(b.posiciones.values().all(|&q| q == 0), "R7 posición");
+            let otra = b.otra.as_mut().unwrap();
+            otro.resueltas.clear();
+            let mut cierres = Vec::new();
+            otro.liquidar(
+                t,
+                &otra.cuenta(),
+                &Mapa::from([(OTRO.into(), reglas_prueba())]),
+                &mut cierres,
+            )
+            .unwrap();
+            for cierre in cierres {
+                assert!(cierre.no_abre());
+                let r = otra.ejecutar(&cierre, t, Fallos::default(), &mut d, h);
+                otro.respuesta(&cierre, r, t - T);
+            }
+            assert!(
+                otra.posiciones.values().all(|&q| q == 0),
+                "R7 segundo motor"
+            );
             return;
         }
     }

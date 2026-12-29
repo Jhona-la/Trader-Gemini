@@ -675,6 +675,7 @@ impl Testnet {
                                 }
                                 tx.send(v).await.ok()?;
                             }
+                            "ALGO_UPDATE" => { abre(&self.estado_api).aviso_parada(&v["o"]); continue; },
                             "ACCOUNT_UPDATE" => self.actualizar(&v).ok()?,
                             "listenKeyExpired" => return None,
                             _ => continue,
