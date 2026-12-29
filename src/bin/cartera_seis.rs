@@ -38,6 +38,9 @@
 //! TG_CARTERA_BOLSA_CONTRATOS, de 10 a 40, en cuántos contratos de bolsa se tienen órdenes a la vez. Binance no deja abrir a
 //! quien pone muchas en muchos: sin ella, 35 con la bolsa cerrada, y entre semana 33, 28 o 25 según se decida cada 60, 15
 //! o 5 segundos. A un segundo el máximo es 20 (PREREGISTRO_LAS_ORDENES_QUE_DEJA_PONER_BINANCE.md).
+//! TG_CARTERA_BOLSA_JUNTOS, de 10 a 49, en cuántos contratos de bolsa se tiene posición a la vez, contando los que están
+//! entrando. Binance se guarda dejar en sólo cerrar a la cuenta que tenga posición u orden en 50 o más. Los de las monedas no se
+//! cuentan aquí. Con lo que se lleva no se hace nada: no entra uno nuevo hasta que se vaya otro.
 //! TG_CARTERA_BOLSA_QUITA son los contratos de bolsa que esta vez no se operan, separados por comas: los de las acciones que
 //! se parten o se juntan esos días.
 //! TG_CARTERA_BOLSA_SEMANA_QUITA son los contratos en los que no se abre con la bolsa abierta, separados por comas: los que no
@@ -215,6 +218,7 @@ fn arrancar() -> Result<(), String> {
         dolares_semana: numero("TG_CARTERA_BOLSA_SEMANA_DOLARES")?,
         delante_bolsa: std::env::var("TG_CARTERA_BOLSA_DELANTE").as_deref() == Ok("1"),
         contratos_bolsa: numero("TG_CARTERA_BOLSA_CONTRATOS")?,
+        juntos_bolsa: numero("TG_CARTERA_BOLSA_JUNTOS")?,
         quita_bolsa: quita.as_deref(),
         quita_semana: quita_semana.as_deref(),
         repartidor: repartidor.as_ref(),

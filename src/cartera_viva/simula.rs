@@ -1582,6 +1582,9 @@ async fn la_cartera_entera_contra_el_libro_grabado() {
             contratos: std::env::var("TG_CARTERA_BOLSA_CONTRATOS")
                 .ok()
                 .map(|x| x.parse().unwrap()),
+            juntos: std::env::var("TG_CARTERA_BOLSA_JUNTOS")
+                .ok()
+                .map(|x| x.parse().unwrap()),
             quita: lista(&std::env::var("TG_CARTERA_BOLSA_QUITA").unwrap_or_default()).unwrap(),
             quita_semana: match &manda {
                 Some(r) => r.quita.clone(),
