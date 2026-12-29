@@ -283,6 +283,7 @@ impl Opciones {
                         c.desde,
                         c.hasta,
                         c.dinero,
+                        &c.inicial,
                         self.texto("BOLSA_PARADA") == Some("1"),
                         config,
                     ))?;
@@ -316,6 +317,8 @@ pub(super) struct Lectura {
     pub(super) desde: u64,
     pub(super) hasta: u64,
     pub(super) dinero: f64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) inicial: BTreeMap<String, (f64, f64, f64)>,
     pub(super) final_real: f64,
     pub(super) volumen: BTreeMap<String, f64>,
     /// Hora, contrato y tipo de cada pago por mantener.
@@ -623,9 +626,6 @@ pub(super) fn con_escalon(
         {
             return Err("programa interrumpido: extremos o continuidad sin acreditar".into());
         }
-        if posiciones != Some(0) {
-            return Err("posiciones heredadas sin precio inicial".into());
-        }
         let ruta = salidas.join(format!("llenados-{inicio}.json"));
         let evidencia = huella(&ruta).map_err(|e| format!("sin evidencia de llenados: {e}"))?;
         let registro: Registro = lee_json(&ruta)?;
@@ -637,11 +637,13 @@ pub(super) fn con_escalon(
         if abiertas != 0 {
             return Err("empezó con órdenes ya puestas".into());
         }
-        let (volumen, ganado) = registro.concilia(desde, hasta, finales)?;
+        let inicial = registro.inicial.clone();
+        let (volumen, ganado) = registro.concilia(desde, hasta, posiciones, finales)?;
         if huella(&ruta)? != evidencia {
             return Err("cambiaron los llenados".into());
         }
         elegida = Some(Lectura {
+            inicial,
             volumen,
             pagos,
             base,
@@ -666,7 +668,8 @@ pub(super) fn con_escalon(
 struct Registro {
     desde: u64,
     hasta: u64,
-    inicial: BTreeMap<String, f64>,
+    /// Cantidad con signo, entrada media y marca en desde.
+    inicial: BTreeMap<String, (f64, f64, f64)>,
     /// Lo que se lleva al acabar, y a qué marca.
     cierre: BTreeMap<String, (f64, f64)>,
     ordenes: Vec<(String, String, f64, f64)>,
@@ -682,10 +685,11 @@ impl Registro {
         self,
         desde: u64,
         hasta: u64,
+        iniciales: Option<usize>,
         finales: Option<usize>,
     ) -> Resultado<(BTreeMap<String, f64>, f64)> {
         if (self.desde, self.hasta) != (desde, hasta)
-            || !self.inicial.is_empty()
+            || iniciales != Some(self.inicial.len())
             || finales != Some(self.cierre.len())
         {
             return Err("inventario o intervalo sin acreditar".into());
@@ -703,6 +707,19 @@ impl Registro {
             }
         }
         let mut ganado = 0.;
+        let mut posiciones = BTreeMap::<String, f64>::new();
+        for (s, &(q, entrada, marca)) in &self.inicial {
+            if s.trim().is_empty()
+                || !q.is_finite()
+                || q.abs() <= 1e-10
+                || !(entrada.is_finite() && entrada > 0. && marca.is_finite() && marca > 0.)
+                || !(q * (marca - entrada)).is_finite()
+            {
+                return Err("posición inicial inválida".into());
+            }
+            posiciones.insert(s.clone(), q);
+            ganado -= q * marca;
+        }
         let mut cobros = BTreeMap::new();
         for (t, s, x) in &self.cobros {
             if !x.is_finite() || cobros.insert((t / HORA, s), x).is_some() {
@@ -713,7 +730,14 @@ impl Registro {
         // Un cobro por cada pago de lo que se llevaba a esa hora, y con el signo que toca
         for (t, s, tipo) in &self.pagos {
             let antes = (self.ejecuciones.iter()).filter(|e| e.1 == *s && e.0 <= t / HORA * HORA);
-            let paga = antes.map(|e| e.4).sum::<f64>() * tipo;
+            let mut cantidad = antes.map(|e| e.4).sum::<f64>();
+            if let Some(q) = posiciones.get(s) {
+                if t / HORA * HORA <= desde {
+                    return Err("pago ambiguo en la foto inicial".into());
+                }
+                cantidad += q;
+            }
+            let paga = cantidad * tipo;
             let cobra = cobros.remove(&(t / HORA, s)).copied().unwrap_or(0.);
             if match paga.abs() > 1e-15 {
                 true => paga * cobra >= 0.,
@@ -736,7 +760,6 @@ impl Registro {
             }
         }
         let mut vistos = BTreeSet::new();
-        let mut posiciones = BTreeMap::<String, f64>::new();
         let mut volumen = BTreeMap::<String, f64>::new();
         for (t, s, o, id, q, p, coste) in self.ejecuciones {
             if t <= desde
@@ -779,4 +802,34 @@ impl Registro {
         }
         Ok((volumen, ganado))
     }
+}
+
+#[test]
+fn hereda_cobra_y_cambia_de_lado() {
+    let foto = || {
+        serde_json::from_value::<Registro>(json!({
+            "desde": 1, "hasta": HORA + 2, "empieza": [1000, false, 0],
+            "inicial": {"X": [2, 80, 100]}, "cierre": {"X": [-1, 105]},
+            "ordenes": [["X", "a", -3, 1]],
+            "ejecuciones": [[HORA + 1, "X", "a", "1", -3, 110, 1]],
+            "pagos": [[HORA, "X", 0.01]], "cobros": [[HORA, "X", -2]]
+        }))
+        .unwrap()
+    };
+    let concilia = |r: Registro| r.concilia(1, HORA + 2, Some(1), Some(1));
+    let (volumen, ganado) = concilia(foto()).unwrap();
+    assert_eq!((volumen["X"], ganado), (330., 22.));
+    let mut plana = foto();
+    plana.inicial.clear();
+    plana.cierre.insert("X".into(), (-3., 105.));
+    plana.cobros.clear();
+    let (_, g) = plana.concilia(1, HORA + 2, Some(0), Some(1)).unwrap();
+    assert_eq!(g.to_bits(), (330_f64 - 1. - 315.).to_bits());
+    assert!(foto().concilia(1, HORA + 2, Some(0), Some(1)).is_err());
+    let mut r = foto();
+    r.cobros.clear();
+    assert!(concilia(r).is_err());
+    let mut r = foto();
+    r.inicial.get_mut("X").unwrap().2 = 0.;
+    assert!(concilia(r).is_err());
 }

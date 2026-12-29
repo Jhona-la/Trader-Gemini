@@ -514,6 +514,9 @@ pub(super) async fn prepara(
     if let Some(s) = c.volumen.keys().find(|s| !series.nombres.contains(s)) {
         return Err(format!("contrato ejecutado sin cobertura: {s}").into());
     }
+    if let Some(s) = c.inicial.keys().find(|s| !series.nombres.contains(s)) {
+        return Err(format!("posición inicial sin cobertura: {s}").into());
+    }
     series.paga(c)?;
     let huella = series.guarda(&elegido, c.desde, c.hasta, &huellas)?;
     Ok(Mercado {

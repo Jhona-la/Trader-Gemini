@@ -432,6 +432,7 @@ fn una_simulacion_ajena_con_el_mismo_dinero_y_modelo_no_se_empareja() {
         desde: 1_789_344_000_000,
         hasta: 1_789_392_600_000,
         dinero: "1000".into(),
+        inicial: BTreeMap::new(),
         base: "1000".into(),
         aprendido: "a".into(),
         regla: "b".into(),
@@ -447,6 +448,10 @@ fn una_simulacion_ajena_con_el_mismo_dinero_y_modelo_no_se_empareja() {
         decisiones: 123,
     };
     assert!(s.coteja(&id).is_ok());
+    assert!(serde_json::to_value(&id).unwrap().get("inicial").is_none());
+    s.identidad.inicial.insert("X".into(), (1., 90., 100.));
+    assert!(s.coteja(&id).is_err());
+    s.identidad.inicial.clear();
     s.identidad.noche = "2026-09-15".into();
     assert!(s
         .coteja(&id)

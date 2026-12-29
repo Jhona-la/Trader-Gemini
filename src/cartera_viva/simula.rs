@@ -1272,6 +1272,30 @@ impl Estado {
         }
     }
 
+    #[cfg(feature = "repaso-noche")]
+    fn hereda(
+        &mut self,
+        monedas: &[String],
+        dinero: f64,
+        inicial: &std::collections::BTreeMap<String, (f64, f64, f64)>,
+    ) -> Resultado<()> {
+        for (s, &(q, entrada, marca)) in inicial {
+            let i = monedas
+                .iter()
+                .position(|x| x == s)
+                .ok_or("posición inicial sin contrato")?;
+            self.posiciones[i] = (q, entrada);
+            self.marcas[i] = marca;
+        }
+        // dinero ya incluye la plusvalía latente.
+        self.saldo = 0.;
+        self.saldo = dinero - self.patrimonio();
+        if !self.saldo.is_finite() || (self.patrimonio() - dinero).abs() > 1e-8 {
+            return Err("patrimonio inicial incoherente".into());
+        }
+        Ok(())
+    }
+
     fn patrimonio(&self) -> f64 {
         let abierto = |(&(q, entrada), &marca): (&(f64, f64), &f64)| {
             if q == 0.0 {
@@ -2286,6 +2310,7 @@ pub async fn repasa_bolsa(
     desde: u64,
     hasta: u64,
     dinero: f64,
+    inicial: &std::collections::BTreeMap<String, (f64, f64, f64)>,
     paradas: bool,
     mut config: Configuracion<'_>,
 ) -> Resultado<(u64, u64, f64, u64, std::collections::BTreeMap<String, f64>)> {
@@ -2315,6 +2340,11 @@ pub async fn repasa_bolsa(
     oido::abre(&grabada.estado).marca = Some(Marca::nueva(grabada.monedas.len()));
     grabada.activa(config.por_precio().is_some() || receta.cada_semana < 15_000);
     grabada.contratos().await?;
+    if !inicial.is_empty() {
+        // Consumir la cinta hasta la foto sin volver a cobrar la hora de apertura.
+        let mut e = grabada.al_dia_en(desde);
+        e.hereda(&grabada.monedas, dinero, inicial)?;
+    }
     let b = Arc::new(grabada);
     let registro = Registro::leer(config.estado, "simulada".into())?;
     let tarea = llevar(
@@ -2544,6 +2574,20 @@ pub(super) mod pruebas_cola {
 
     fn venta(ms: u32, precio: f64, cantidad: f64) -> Fila {
         (ms, 1, [precio, cantidad, 0.0, 0.0])
+    }
+
+    #[cfg(feature = "repaso-noche")]
+    #[test]
+    fn el_corto_heredado_ya_esta_valorado() {
+        let b = bolsa(&[]);
+        let mut e = b.estado.lock().unwrap();
+        let inicial = std::collections::BTreeMap::from([("X".into(), (-2., 110., 100.))]);
+        e.hereda(&b.monedas, 1000., &inicial).unwrap();
+        assert_eq!(e.saldo, 980.);
+        assert_eq!(e.patrimonio(), 1000.);
+        e.marcas[0] = 105.;
+        assert_eq!(e.patrimonio(), 990.);
+        assert!(e.hereda(&[], 1000., &inicial).is_err());
     }
 
     fn bolsa(filas: &[Fila]) -> Grabada {
