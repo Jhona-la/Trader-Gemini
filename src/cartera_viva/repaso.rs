@@ -411,12 +411,17 @@ impl Cierre {
                 .get(nombre)
                 .filter(|v| !v.is_empty())
                 .ok_or_else(mal)?;
-            // El primer par de cuatro horas acorta el plazo desde ese pago en adelante.
+            // Un par de pagos a una o cuatro horas sólo puede acortar el plazo.
             let mut maximo = 8 * HORA_MS + 1000;
             let mut previo: Option<u64> = None;
             for &(ms, tipo, marca) in filas {
-                if previo.is_some_and(|t| ms.abs_diff(t).abs_diff(4 * HORA_MS) <= 1000) {
-                    maximo = 4 * HORA_MS + 1000;
+                if let Some(t) = previo {
+                    let paso = ms.abs_diff(t);
+                    if paso.abs_diff(HORA_MS) <= 1000 {
+                        maximo = HORA_MS + 1000;
+                    } else if paso.abs_diff(4 * HORA_MS) <= 1000 {
+                        maximo = maximo.min(4 * HORA_MS + 1000);
+                    }
                 }
                 if !tipo.is_finite()
                     || marca.is_some_and(|x| !x.is_finite() || x <= 0.0)
@@ -1342,6 +1347,17 @@ mod pruebas {
             carga(&mut c, &pagos).is_err(),
             "se aceptó un hueco tras el cambio"
         );
+    }
+
+    #[test]
+    fn pagos_horarios_sin_huecos() {
+        let mut c = lee(&inventa(48, precio)).unwrap();
+        let mut pagos: Mapa<Vec<UnPago>> = c.nombres().map(|s| {
+            (s.to_owned(), (1..=49).map(|h| (h * HORA_MS, 0.0, None)).collect())
+        }).collect();
+        assert!(c.lee_pagos(serde_json::to_vec(&pagos).unwrap().as_slice()).is_ok());
+        pagos.get_mut("C05USDT").unwrap().retain(|p| p.0 <= 2 * HORA_MS || p.0 >= 10 * HORA_MS);
+        assert!(c.lee_pagos(serde_json::to_vec(&pagos).unwrap().as_slice()).is_err());
     }
 
     #[test]

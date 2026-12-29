@@ -164,6 +164,23 @@ fn con_sufijo(ruta: &Path, sufijo: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
+// Los comandos directos y vigilar comparten el temporal de cada salida.
+// El archivo queda en su sitio para que nadie bloquee otro archivo con el mismo nombre.
+fn reservar_salida(salida: &Path) -> io::Result<std::fs::File> {
+    let archivo = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(con_sufijo(salida, ".lock"))?;
+    match archivo.try_lock() {
+        Ok(()) => Ok(archivo),
+        Err(std::fs::TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::WouldBlock, format!("salida ocupada: {}", salida.display()),
+        )),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
 // ---------- Sumidero que deja huella ----------
 
 /// Sumidero que calcula SHA256, cuenta bytes y cuenta lineas (LF, mas una
@@ -473,6 +490,7 @@ fn recomprimir(tgll1: &Path, modelo: u8) -> io::Result<Value> {
 
     let tmp = dir.join(format!("{base}.tgll2.tmp"));
     let fin = dir.join(format!("{base}.tgll2"));
+    let _reserva = reservar_salida(&fin)?;
     let mj = dir.join(format!("{base}.tgll2.json"));
     if fin.exists() {
         // H1: si el proceso murio entre el rename del final y el manifiesto,
@@ -646,6 +664,7 @@ fn desde_gz(gz: &Path, salida: &Path) -> io::Result<Value> {
             "la salida debe terminar en .tgll2, recibido: {nombre_salida}"
         )));
     }
+    let _reserva = reservar_salida(salida)?;
     let sha_gz = sha_archivo(gz)?;
     let bytes_gz = std::fs::metadata(gz)?.len();
     let mj = con_sufijo(salida, ".json");
@@ -1661,6 +1680,10 @@ mod pruebas {
         let dir = carpeta("ida");
         let (ruta_tgll, jsonl, rep, sha) = fixture_tgll1(&dir, "hour-0-0001");
         escribir_recode(&dir, "hour-0-0001", &rep, &sha, rep.lines);
+        let bloqueo = fs::File::create(dir.join("hour-0-0001.tgll2.lock")).unwrap();
+        bloqueo.try_lock().unwrap();
+        assert_eq!(recomprimir(&ruta_tgll, 3).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        drop(bloqueo);
         let man = recomprimir(&ruta_tgll, 3).unwrap();
         assert!(
             !dir.join("hour-0-0001.tgll2.tmp").exists(),
@@ -1810,6 +1833,10 @@ mod pruebas {
             w.finish().unwrap();
         }
         let salida = dir.join("fuente.tgll2");
+        let bloqueo = fs::File::create(dir.join("fuente.tgll2.lock")).unwrap();
+        bloqueo.try_lock().unwrap();
+        assert_eq!(desde_gz(&ruta_gz, &salida).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        drop(bloqueo);
         let man = desde_gz(&ruta_gz, &salida).unwrap();
         assert_eq!(man["gzip_completo"], true);
         assert_eq!(man["identical"], true);
