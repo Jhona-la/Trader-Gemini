@@ -27,6 +27,8 @@ struct Dinero {
     pagos: f64,
     perdido: bool,
     operaciones: i64,
+    /// Incluye avisos que se compensan y los de importe cero.
+    avisos: u64,
 }
 #[derive(Default)]
 pub(super) struct Acta {
@@ -37,6 +39,10 @@ pub(super) struct Acta {
     hora: Hora,
     continuo: u64,
     partes: [(u64, f64, f64, f64); 2],
+    // Por motor, incluso al cambiar de hora. Dos pérdidas inutilizan la última exposición.
+    perdidas: [u8; 2],
+    #[cfg(test)]
+    tramos: Vec<(u64, u64, Hora)>,
     inicial: Option<(f64, f64)>,
     cierre: Option<(f64, f64)>,
     dinero: Dinero,
@@ -45,10 +51,15 @@ pub(super) struct Acta {
     muda: bool,
     /// Ha pasado la hora de cerrar el día y falta una cuenta que lo cierre.
     toca: Option<u64>,
+    /// El pulso que agotó el plazo no sirve de partida al siguiente periodo.
+    vencio: Option<u64>,
+    ultimo_cierre: Option<u64>,
     /// Alguna cuenta ha cuadrado ya con la de partida.
     firme: bool,
     #[cfg(test)]
     ultimo_cuadre: Option<bool>,
+    #[cfg(test)]
+    cierres_prueba: Vec<String>,
 }
 impl Acta {
     pub(super) fn iniciar(&mut self, t: u64, dos: bool) {
@@ -61,43 +72,61 @@ impl Acta {
         self.desde = t;
     }
     fn medir(&mut self, t: u64) {
+        let lapso = t - self.ultimo;
+        let mut cubierto = lapso;
         let mut capital = f64::INFINITY;
         let (mut bruto, mut libre) = (0., 0.);
-        for &(lectura, c, b, d) in &self.partes[..self.motores] {
-            if lectura == 0 {
-                self.hora.incompleta |= t > self.ultimo;
-                return;
+        let mut simultaneas = true;
+        for (j, &(lectura, c, b, d)) in self.partes[..self.motores].iter().enumerate() {
+            // También interesa el hueco del otro motor cuando éste perdió su exposición.
+            if lectura != 0 && lapso > 0 {
+                self.hora.hueco = self.hora.hueco.max(t.saturating_sub(lectura));
             }
-            self.hora.hueco = self.hora.hueco.max(t.saturating_sub(lectura));
-            self.hora.incompleta |= self.hora.hueco > CALLADA_MS;
+            if lectura == 0 || self.perdidas[j] >= 2 {
+                cubierto = 0;
+                simultaneas = false;
+                continue;
+            }
+            simultaneas &= lectura == t;
+            let vence = lectura.saturating_add(CALLADA_MS);
+            cubierto = cubierto.min(vence.saturating_sub(self.ultimo));
             capital = capital.min(c);
             bruto += b;
             libre += d;
         }
-        let lapso = t - self.ultimo;
-        self.hora.pico = self.hora.pico.max(bruto / capital);
-        self.hora.descubierto = self.hora.descubierto.max(libre);
-        if libre > 0. {
-            self.hora.segundos += lapso
+        // En el mismo instante, no mezclar la foto nueva de uno con la anterior del otro.
+        if cubierto > 0 || simultaneas {
+            self.hora.pico = self.hora.pico.max(bruto / capital);
+            self.hora.descubierto = self.hora.descubierto.max(libre);
         }
-        self.continuo = if libre > 2. * capital {
-            self.continuo + lapso
-        } else {
-            0
-        };
-        self.hora.racha = self.hora.racha.max(self.continuo);
+        if cubierto > 0 {
+            if libre > 0. {
+                self.hora.segundos += cubierto
+            }
+            self.continuo = if libre > 2. * capital {
+                self.continuo + cubierto
+            } else {
+                0
+            };
+            self.hora.racha = self.hora.racha.max(self.continuo);
+        }
+        // Una exposición sólo acredita la racha hasta el primer vencimiento.
+        if cubierto < lapso {
+            self.hora.incompleta = true;
+            self.continuo = 0;
+        }
     }
     pub(super) fn avanzar(&mut self, t: u64, fin: bool) {
         if self.motores == 0 {
             return;
         }
+        let t = t.max(self.ultimo);
         if fin && t <= self.inicio {
-            if self.inicio > self.desde {
-                self.cerrar(self.inicio, true)
+            if self.inicio > self.desde || self.hay_novedades() {
+                self.cerrar(self.inicio, self.toca.is_none())
             }
             return;
         }
-        let t = t.max(self.ultimo);
         loop {
             let corte = (self.inicio / HORA_MS + 1) * HORA_MS;
             let hasta = t.min(corte);
@@ -109,21 +138,35 @@ impl Acta {
             let a = self.inicio;
             let h = std::mem::take(&mut self.hora);
             println!("TRAMO {a} {hasta} veces={:.10} descubierto={:.8} segundos={} racha={} hueco={} completo={}",h.pico,h.descubierto,h.segundos as f64/1000.,h.racha as f64/1000.,h.hueco as f64/1000.,!h.incompleta);
-            for (motor, e) in ["Seis", "Bolsa"].iter().zip(h.envios).take(self.motores) {
+            for (motor, e) in ["Seis", "Bolsa"].iter().zip(&h.envios).take(self.motores) {
                 let n = e.aceptadas + e.dudosas + e.rechazos.values().sum::<u64>();
                 println!("ENVIOS {a} {hasta} motor={motor} mandadas={n} aceptadas={} rechazadas={:?} dudosas={} sin_turno={}",e.aceptadas,e.rechazos,e.dudosas,e.turno);
+            }
+            #[cfg(test)]
+            {
+                self.tramos.push((a, hasta, h));
             }
             self.inicio = hasta;
             if [0, 5 * HORA_MS].contains(&(hasta % MS_POR_DIA_UTC)) {
                 self.toca.get_or_insert(hasta);
             }
-            if fin && hasta == t {
-                self.cerrar(hasta, true)
+            if fin && hasta == t && (self.ultimo_cierre != Some(hasta) || self.hay_novedades()) {
+                // Si aún falta una cuenta del nuevo periodo, la de antes no certifica el corte.
+                self.cerrar(hasta, self.toca.is_none())
             }
             if hasta == t {
                 break;
             }
         }
+        // Se avanza por muestras, avisos y acuses, siempre antes de contabilizar el pulso.
+        self.vence(self.ultimo);
+    }
+    fn hay_movimientos(&self) -> bool {
+        self.dinero.avisos != 0 || self.dinero.perdido
+    }
+    fn hay_novedades(&self) -> bool {
+        self.hay_movimientos()
+            || (self.inicial.is_some() && (self.muda || self.inicial != self.cierre))
     }
     /// Lo que falta para que el dinero cuadre, y si cuadra de verdad.
     fn cuadra(&self) -> Option<(f64, bool)> {
@@ -135,6 +178,9 @@ impl Acta {
     /// Contesta la cuenta principal. El día no se corta por la hora de cada aviso, sino por lo que había llegado: lo cierra la
     /// primera de después que cuadra, y lo que llegue más tarde cuenta en el siguiente.
     fn mira(&mut self, t: u64, foto: (f64, f64), privado: bool) {
+        if self.vencio == Some(t) {
+            return;
+        }
         self.muda = false;
         self.canal |= privado;
         self.cierre = Some(foto);
@@ -146,7 +192,8 @@ impl Acta {
             }
         } else if !self.firme {
             // Lo que llegó antes de tener de dónde partir puede venir ya dentro: se parte de ésta, hasta que otra cuadre con ella
-            if self.toca.is_some() {
+            // Antes de adoptar una nueva base, documentar también los movimientos no conciliados.
+            if self.toca.is_some() || self.hay_movimientos() {
                 self.cerrar(t, false);
             }
             (self.desde, self.inicial, self.canal) = (t, Some(foto), privado);
@@ -156,10 +203,12 @@ impl Acta {
     /// Si en cinco minutos ninguna cuadra, o ninguna contesta, se dice y se vuelve a empezar.
     fn vence(&mut self, t: u64) {
         if self.toca.is_some_and(|corte| t >= corte + MARGEN_MS) {
-            self.cerrar(t, false)
+            self.cerrar(t, false);
+            self.vencio = Some(t);
         }
     }
     fn cerrar(&mut self, t: u64, vale: bool) {
+        self.ultimo_cierre = Some(t);
         let cuadra = self.cuadra();
         self.toca = None;
         let d = std::mem::take(&mut self.dinero);
@@ -169,12 +218,25 @@ impl Acta {
         {
             self.ultimo_cuadre = Some(bien);
         }
-        if let (Some((i, p)), Some((f, u)), Some((falta, _))) = (self.inicial, self.cierre, cuadra)
-        {
-            println!("CIERRE {a} {t} inicial={i:.8} realizado={:.8} comisiones={:.8} pagos={:.8} previo={p:.8} abierto={u:.8} final={f:.8} falta={falta:.8} completo={bien}",d.realizado,d.comisiones,d.pagos);
-        } else {
-            println!("CIERRE {a} {t} completo=false")
-        }
+        let linea = match (self.inicial, self.cierre, cuadra) {
+            (Some((i, p)), Some((f, u)), Some((falta, _))) => format!(
+                "CIERRE {a} {t} inicial={i:.8} realizado={:.8} comisiones={:.8} pagos={:.8} previo={p:.8} abierto={u:.8} final={f:.8} falta={falta:.8} completo={bien}",
+                d.realizado, d.comisiones, d.pagos
+            ),
+            _ => format!(
+                "CIERRE {a} {t} sin_base={} realizado={:.8} comisiones={:.8} pagos={:.8} operaciones={} avisos={} perdido={} completo=false",
+                self.inicial.is_none(),
+                d.realizado,
+                d.comisiones,
+                d.pagos,
+                d.operaciones,
+                d.avisos,
+                d.perdido
+            ),
+        };
+        println!("{linea}");
+        #[cfg(test)]
+        self.cierres_prueba.push(linea);
         // Una cuenta que no cuadra no vale para empezar el siguiente: lo que cambió antes sería de hoy
         (self.inicial, self.firme) = (self.cierre.filter(|_| bien), bien);
         self.canal = false;
@@ -204,10 +266,12 @@ impl Acta {
                 return;
             };
             d.perdido |= n != 0. && o["N"] != "USDT" && o["N"] != "USDC";
+            d.avisos += 1;
             d.realizado += r;
             d.comisiones += n;
             d.operaciones += 1;
         } else {
+            d.avisos += 1;
             let a = &v["a"];
             if a["m"] == "ORDER" {
                 d.operaciones -= 1;
@@ -257,17 +321,28 @@ impl Comun {
     }
     fn apunta(&mut self, j: usize, foto: Option<&Cuenta>, privado: bool) {
         let (principal, t) = (j + 1 == self.acta.motores, self.acta.ultimo);
-        let Some(c) = foto else { return };
+        let Some(c) = foto else {
+            let n = &mut self.acta.perdidas[j];
+            *n = n.saturating_add(1);
+            self.acta.hora.incompleta |= *n >= 2;
+            return;
+        };
         if principal {
             self.acta.muda = true;
         }
         let (mut bruto, mut libre) = (0., 0.);
         if c.dobles || !c.patrimonio.is_finite() || c.patrimonio <= 0. {
+            self.acta.perdidas[j] = 2;
             self.acta.hora.incompleta = true;
             return;
         }
         for (s, &q) in &c.posiciones {
-            let Some(p) = self.marca(s, t).or_else(|| c.marcas.get(s).copied()) else {
+            let Some(p) = self
+                .marca(s, t)
+                .or_else(|| c.marcas.get(s).copied())
+                .filter(|p| p.is_finite() && *p > 0.)
+            else {
+                self.acta.perdidas[j] = 2;
                 self.acta.hora.incompleta = true;
                 return;
             };
@@ -277,6 +352,7 @@ impl Comun {
             }
         }
         let a = &mut self.acta;
+        a.perdidas[j] = 0;
         a.partes[j] = (a.ultimo, c.patrimonio, bruto, libre);
         if principal {
             a.mira(t, (c.patrimonio, c.flotante), privado);
@@ -329,6 +405,167 @@ mod pruebas {
         e.muestra(corte - 3000, 1, Some(&con(50.)), true);
         assert!(e.acta.firme);
         e
+    }
+    #[test]
+    fn el_plazo_del_dia_vence_antes_de_la_foto_que_cuadra() {
+        for corte in [MS_POR_DIA_UTC, 5 * HORA_MS] {
+            for espera in [MARGEN_MS - 1, MARGEN_MS, MARGEN_MS + 1] {
+                let mut e = firme(corte);
+                let t = corte + espera;
+                e.muestra(corte + 1, 1, None, true);
+                e.muestra(t, 1, Some(&con(50.)), true);
+                let a_tiempo = espera < MARGEN_MS;
+                assert_eq!(e.acta.ultimo_cuadre, Some(a_tiempo));
+                assert_eq!(e.acta.firme, a_tiempo);
+                assert_eq!(e.acta.inicial, a_tiempo.then_some((50., 0.)));
+                assert_eq!(e.acta.toca, None);
+                e.acta.ultimo_cuadre = None;
+                e.acta.avanzar(t, true);
+                assert_eq!(e.acta.ultimo_cuadre, None);
+            }
+        }
+    }
+    #[test]
+    fn una_foto_auxiliar_no_certifica_el_corte_al_terminar() {
+        for corte in [MS_POR_DIA_UTC, 5 * HORA_MS] {
+            for (espera, fin) in [(0, 0), (MINUTO_MS, MINUTO_MS + 1000)] {
+                let mut e = firme(corte);
+                e.muestra(corte + espera, 0, Some(&con(50.)), true);
+                assert_eq!(e.acta.toca, Some(corte));
+                e.acta.avanzar(corte + fin, true);
+                assert_eq!(e.acta.ultimo_cuadre, Some(false));
+                assert_eq!(e.acta.inicial, None);
+            }
+        }
+    }
+    #[test]
+    fn aunque_solo_lleguen_avisos_o_acuses_el_cierre_vence() {
+        let corte = MS_POR_DIA_UTC;
+        let t = corte + MARGEN_MS;
+        for aviso in [true, false] {
+            let mut e = firme(corte);
+            if aviso {
+                for v in llena(t, "2") {
+                    e.acta.aviso(&v);
+                }
+                assert_eq!(e.acta.dinero.realizado, 2.);
+                assert_eq!(e.acta.dinero.operaciones, 0);
+            } else {
+                e.acta.acuse(t, 1, &Ok(Respuesta::SinTurno));
+            }
+            assert_eq!(e.acta.ultimo_cuadre, Some(false));
+            e.muestra(t, 1, Some(&con(52.)), true);
+            assert_eq!(e.acta.inicial, None);
+            e.muestra(t + 1, 1, Some(&con(52.)), true);
+            assert_eq!(e.acta.inicial, Some((52., 0.)));
+            assert!(!e.acta.firme);
+            e.muestra(t + 2, 1, Some(&con(52.)), true);
+            assert!(e.acta.firme);
+        }
+    }
+    #[test]
+    fn terminar_sin_corte_pendiente_conserva_el_cuadre() {
+        let corte = MS_POR_DIA_UTC;
+        let mut e = firme(corte);
+        e.acta.avanzar(corte - 1000, true);
+        assert_eq!(e.acta.ultimo_cuadre, Some(true));
+    }
+    #[test]
+    fn un_par_sin_base_se_desglosa_antes_de_reanclar_o_terminar() {
+        for corte in [MS_POR_DIA_UTC, 5 * HORA_MS] {
+            let t = corte + MARGEN_MS;
+            for fin in [true, false] {
+                let mut e = firme(corte);
+                for v in llena(t, "2") {
+                    e.acta.aviso(&v);
+                }
+                e.muestra(t, 1, Some(&con(52.)), true);
+                assert_eq!(e.acta.cierres_prueba.len(), 1);
+                let hasta = if fin { t } else { t + 1 };
+                if fin {
+                    e.acta.avanzar(hasta, true);
+                } else {
+                    e.muestra(hasta, 1, Some(&con(52.)), true);
+                    assert_eq!(e.acta.inicial, Some((52., 0.)));
+                    assert!(!e.acta.firme);
+                }
+                let serie = &e.acta.cierres_prueba;
+                assert_eq!(serie.len(), 2);
+                assert_eq!(
+                    serie[0],
+                    format!(
+                        "CIERRE {} {t} inicial=50.00000000 realizado=0.00000000 comisiones=0.00000000 pagos=0.00000000 previo=0.00000000 abierto=0.00000000 final=50.00000000 falta=0.00000000 completo=false",
+                        corte - 4000
+                    )
+                );
+                assert_eq!(
+                    serie[1],
+                    format!(
+                        "CIERRE {t} {hasta} sin_base=true realizado=2.00000000 comisiones=0.00000000 pagos=0.00000000 operaciones=0 avisos=2 perdido=false completo=false"
+                    )
+                );
+                assert_eq!(e.acta.dinero.avisos, 0);
+                if !fin {
+                    e.muestra(t + 2, 1, Some(&con(52.)), true);
+                    assert!(e.acta.firme);
+                    assert_eq!(e.acta.cierres_prueba.len(), 2);
+                }
+            }
+        }
+    }
+    #[test]
+    fn al_final_se_distingue_una_foto_distinta_en_el_mismo_instante() {
+        let corte = MS_POR_DIA_UTC;
+        for t in [corte, corte + 1] {
+            for (saldo, cambio) in [(49., true), (50., false)] {
+                let mut e = firme(corte);
+                e.muestra(t, 1, Some(&con(50.)), true);
+                e.muestra(t, 1, Some(&con(saldo)), true);
+                e.acta.avanzar(t, true);
+                let serie = &e.acta.cierres_prueba;
+                assert!(serie[0].ends_with("final=50.00000000 falta=0.00000000 completo=true"));
+                if cambio {
+                    assert_eq!(serie.len(), 2);
+                    assert_eq!(
+                        serie[1],
+                        format!(
+                            "CIERRE {t} {t} inicial=50.00000000 realizado=0.00000000 comisiones=0.00000000 pagos=0.00000000 previo=0.00000000 abierto=0.00000000 final=49.00000000 falta=1.00000000 completo=false"
+                        )
+                    );
+                } else {
+                    assert_eq!(serie.len(), 1);
+                }
+            }
+        }
+    }
+    #[test]
+    fn antes_del_limite_el_par_se_concilia_una_sola_vez() {
+        let corte = 5 * HORA_MS;
+        let t = corte + MARGEN_MS - 1;
+        let mut e = firme(corte);
+        for v in llena(t, "2") {
+            e.acta.aviso(&v);
+        }
+        e.muestra(t, 1, Some(&con(52.)), true);
+        e.acta.avanzar(t, true);
+        let serie = &e.acta.cierres_prueba;
+        assert_eq!(serie.len(), 1);
+        assert!(serie[0].contains("realizado=2.00000000"));
+        assert!(serie[0].ends_with("final=52.00000000 falta=0.00000000 completo=true"));
+    }
+    #[test]
+    fn incluso_un_par_de_importe_cero_deja_constancia_sin_base() {
+        let corte = MS_POR_DIA_UTC;
+        let t = corte + MARGEN_MS;
+        let mut e = firme(corte);
+        for v in llena(t, "0") {
+            e.acta.aviso(&v);
+        }
+        e.acta.avanzar(t, true);
+        let serie = &e.acta.cierres_prueba;
+        assert_eq!(serie.len(), 2);
+        assert!(serie[1].contains("sin_base=true realizado=0.00000000"));
+        assert!(serie[1].ends_with("operaciones=0 avisos=2 perdido=false completo=false"));
     }
     /// El día se cierra con la primera cuenta de después que cuadra, no con la última de antes ni a la hora en punto.
     #[test]
@@ -402,19 +639,167 @@ mod pruebas {
     /// Lo que llevaba la cuenta la última vez que contestó no vale para el resto de la hora.
     #[test]
     fn sin_leer_la_cuenta_la_hora_no_esta_completa() {
-        let mut e = Comun::default();
-        let c = Cuenta {
-            patrimonio: 50.,
-            ..Default::default()
-        };
-        e.acta.iniciar(1000, false);
-        e.muestra(1000, 0, Some(&c), true);
         for (t, falta) in [(121_000, false), (151_000, false), (151_001, true)] {
+            let mut e = Comun::default();
+            e.acta.iniciar(1000, false);
+            e.muestra(1000, 0, Some(&con(50.)), true);
             e.muestra(t, 0, None, true);
             assert_eq!(e.acta.hora.incompleta, falta, "{t}");
+            if falta {
+                e.muestra(t + 1, 0, Some(&con(50.)), true);
+                assert!(e.acta.hora.incompleta);
+            }
         }
-        e.muestra(152_000, 0, Some(&c), true);
+    }
+    #[test]
+    fn una_perdida_se_perdona_dos_se_notan_en_el_tramo_emitido() {
+        let h = HORA_MS;
+        for doble in [false, true] {
+            let mut e = Comun::default();
+            let c = con(50.);
+            e.acta.iniciar(h - 121_000, true);
+            for j in 0..2 {
+                e.muestra(h - 121_000, j, Some(&c), true);
+            }
+            e.muestra(h - 61_000, 0, None, true);
+            e.muestra(h - 61_000, 1, Some(&c), true);
+            e.muestra(h - 1_000, 0, (!doble).then_some(&c), true);
+            e.muestra(h - 1_000, 1, None, true);
+            e.muestra(h + 59_000, 0, Some(&c), true);
+            assert_eq!(
+                e.acta.tramos.last().map(|(_, _, v)| !v.incompleta),
+                Some(!doble)
+            );
+            assert_eq!(e.acta.hora.incompleta, doble);
+        }
+    }
+    #[test]
+    fn el_instante_del_corte_pertenece_a_la_hora_nueva() {
+        let h = HORA_MS;
+        for (segunda, recupera, anterior, nueva) in [
+            (h - 1, h, false, true),
+            (h - 1, h - 1, false, true),
+            (h, h + 1, true, false),
+        ] {
+            let mut e = Comun::default();
+            e.acta.iniciar(h - 121_000, false);
+            e.muestra(h - 121_000, 0, Some(&con(50.)), true);
+            e.muestra(h - 61_000, 0, None, true);
+            e.muestra(segunda, 0, None, true);
+            e.muestra(recupera, 0, Some(&con(50.)), true);
+            e.acta.avanzar(h + 2, false);
+            assert_eq!(
+                e.acta.tramos.last().map(|(_, _, v)| !v.incompleta),
+                Some(anterior)
+            );
+            assert_eq!(!e.acta.hora.incompleta, nueva);
+        }
+    }
+    #[test]
+    fn la_exposicion_invalida_no_se_arrastra_como_cero() {
+        let h = HORA_MS;
+        for precio in [
+            None,
+            Some(0.),
+            Some(-1.),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+        ] {
+            let mut e = Comun::default();
+            let mut c = con(50.);
+            e.acta.iniciar(h - 61_000, false);
+            e.muestra(h - 61_000, 0, Some(&c), true);
+            c.posiciones.insert("A".into(), 2.);
+            if let Some(p) = precio {
+                c.marcas.insert("A".into(), p);
+            }
+            e.muestra(h - 1_000, 0, Some(&c), true);
+            e.muestra(h + 59_000, 0, Some(&con(50.)), true);
+            assert_eq!(
+                e.acta.tramos.last().map(|(_, _, v)| !v.incompleta),
+                Some(false)
+            );
+            assert!(e.acta.hora.incompleta);
+            assert_eq!(e.acta.perdidas[0], 0);
+        }
+    }
+    #[test]
+    fn el_hueco_del_otro_motor_se_mide_y_la_racha_exige_continuidad() {
+        let h = HORA_MS;
+        let mut libre = con(50.);
+        libre.posiciones.insert("A".into(), 3.);
+        libre.marcas.insert("A".into(), 50.);
+        for corte in [false, true] {
+            for orden in [[0, 1], [1, 0]] {
+                let mut e = Comun::default();
+                e.acta.iniciar(h - 60_000, true);
+                let fotos = [libre.clone(), con(50.)];
+                for j in orden {
+                    e.muestra(h - 60_000, j, Some(&fotos[j]), true);
+                }
+                e.muestra(h - 40_000, 0, Some(&libre), true);
+                let mut dudosa = libre.clone();
+                dudosa.dobles = corte;
+                e.muestra(h - 20_000, 0, Some(&dudosa), true);
+                for j in orden {
+                    e.muestra(h, j, Some(&fotos[j]), true);
+                }
+                e.acta.avanzar(h + 1000, true);
+                assert_eq!(e.acta.tramos.len(), 2);
+                let (a, b, anterior) = &e.acta.tramos[0];
+                assert_eq!((*a, *b, anterior.hueco), (h - 60_000, h, 60_000));
+                assert_eq!(anterior.incompleta, corte);
+                assert_eq!(anterior.segundos, if corte { 40_000 } else { 60_000 });
+                let (a, b, nueva) = &e.acta.tramos[1];
+                assert_eq!((*a, *b, nueva.hueco), (h, h + 1000, 1000));
+                assert!(!nueva.incompleta);
+                assert_eq!(nueva.segundos, 1000);
+                assert_eq!(nueva.racha, if corte { 1000 } else { 61_000 });
+                assert_eq!((nueva.pico, nueva.descubierto), (3., 150.));
+            }
+        }
+    }
+    #[test]
+    fn ninguna_foto_caducada_contamina_el_instante_de_recuperacion() {
+        let h = HORA_MS;
+        for orden in [[0, 1], [1, 0]] {
+            for demora in [0, 1] {
+                let mut e = Comun::default();
+                let c = con(50.);
+                e.acta.iniciar(h - 180_000, true);
+                for j in 0..2 {
+                    e.muestra(h - 180_000, j, Some(&c), true);
+                }
+                for t in [h - 120_000, h - 60_000] {
+                    e.muestra(t, 0, Some(&c), true);
+                    e.muestra(t, 1, None, true);
+                }
+                for j in orden {
+                    e.muestra(h + demora, j, Some(&c), true);
+                }
+                e.acta.avanzar(h + 1000, true);
+                assert_eq!(e.acta.tramos.len(), 2);
+                let anterior = &e.acta.tramos[0].2;
+                let nueva = &e.acta.tramos[1].2;
+                assert_eq!((anterior.hueco, anterior.incompleta), (180_000, true));
+                assert_eq!(nueva.incompleta, demora > 0);
+                assert_eq!(nueva.hueco, if demora == 0 { 1000 } else { 180_001 });
+            }
+        }
+    }
+    #[test]
+    fn el_vencimiento_solo_acredita_el_prefijo_cubierto() {
+        let mut e = Comun::default();
+        let mut c = con(50.);
+        c.posiciones.insert("A".into(), 3.);
+        c.marcas.insert("A".into(), 50.);
+        e.acta.iniciar(1000, false);
+        e.muestra(1000, 0, Some(&c), true);
+        e.muestra(151_001, 0, Some(&c), true);
         assert!(e.acta.hora.incompleta);
+        assert_eq!(e.acta.continuo, 0);
+        assert_eq!(e.acta.hora.racha, 150_000);
+        assert_eq!(e.acta.hora.segundos, 150_000);
     }
     #[test]
     fn descubre_el_pico_entre_dos_horas() {

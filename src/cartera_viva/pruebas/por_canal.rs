@@ -1052,6 +1052,68 @@ async fn en_las_monedas_se_aplica_el_contrato_de_cada_pata_al_aviso_de_cuenta() 
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn seis_sin_tope_mide_solo_su_contrato_en_las_dos_respuestas_rest() {
+    let info = json!({"symbols":[{"symbol":"ETHUSDT"},{"symbol":"ETHUSDC"},{"symbol":S}]});
+    let (b, _) = dos_plazas(info);
+    let mut v = json!({
+        "assets":[{"asset":"USDT","walletBalance":"290","unrealizedProfit":"0"},
+                  {"asset":"USDC","walletBalance":"100","unrealizedProfit":"10"}],
+        "positions":[
+            {"symbol":"ETHUSDC","positionSide":"LONG","positionAmt":"2",
+             "entryPrice":"95","unrealizedProfit":"10"},
+            {"symbol":"ETHUSDT","positionSide":"LONG","positionAmt":"2",
+             "entryPrice":"7","unrealizedProfit":"0"},
+            {"symbol":S,"positionSide":"SHORT","positionAmt":"-3",
+             "entryPrice":"20","unrealizedProfit":"0"}
+        ]
+    });
+    responder(&b, CUENTA, Ok(v.to_string()));
+    let c = b.cuenta(false).await.unwrap();
+    assert_eq!(c.marcas, Mapa::from([("ETHUSDT".into(), 100.)]));
+    assert_eq!(
+        c.posiciones["ETHUSDT"].abs() * c.marcas["ETHUSDT"] / c.patrimonio,
+        0.5
+    );
+    assert_eq!(c.riesgo_diario.len(), 3);
+    assert!(oido::abre(&b.estado_api).marcas.is_empty());
+
+    v["positions"][0] = json!({"symbol":"ETHUSDC","positionSide":"SHORT",
+        "positionAmt":"-2","notional":"-204","unrealizedProfit":"-4"});
+    v["assets"][1]["unrealizedProfit"] = json!("-4");
+    responder(&b, BREVE, Ok(v.to_string()));
+    let c = b.cuenta(false).await.unwrap();
+    assert_eq!(c.marcas, Mapa::from([("ETHUSDT".into(), 102.)]));
+
+    for n in [Value::Null, json!("NaN"), json!("0")] {
+        v["positions"][0]["notional"] = n;
+        responder(&b, BREVE, Ok(v.to_string()));
+        let c = b.cuenta(false).await.unwrap();
+        assert_eq!(c.posiciones["ETHUSDT"], -2.);
+        assert!(c.marcas.is_empty());
+    }
+    assert!(oido::abre(b.respuestas.as_ref().unwrap()).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn seis_solo_no_presta_una_marca_a_otro_lado_o_a_otra_cantidad() {
+    let (mut b, _) = dos_plazas(json!({"symbols":[{"symbol":S}]}));
+    b.papel = Papel::Solo;
+    let mut c = cuenta(2., 400.);
+    let clave = (S.into(), "LONG".into());
+    c.riesgo_diario.insert(clave, (2., 100.));
+    assert_eq!(b.entregar_cuenta(c.clone()).marcas[S], 100.);
+    c.marcas.insert(S.into(), 123.);
+    for q in [-2., 1.] {
+        c.posiciones.insert(S.into(), q);
+        assert!(b.entregar_cuenta(c.clone()).marcas.is_empty());
+    }
+    c.posiciones.insert(S.into(), 2.);
+    c.marcas.clear();
+    oido::abre(&b.estado_api).tope = Some(2.);
+    assert!(b.entregar_cuenta(c).marcas.is_empty());
+}
+
 // La misma cuenta para los dos. Lo de una moneda no entra en la de la bolsa aunque llegue por su canal, las monedas siguen
 // preguntando en cada vuelta, y con el canal callado la bolsa pregunta también.
 #[tokio::test(start_paused = true)]
