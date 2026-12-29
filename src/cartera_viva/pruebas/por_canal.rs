@@ -64,6 +64,40 @@ async fn la_voz_no_alarga_los_dos_minutos() {
     }
 }
 
+/// Una compra se llena, se vuelve a preguntar por la cuenta, no contesta, y el aviso de la compra llega después de preguntar.
+#[tokio::test(start_paused = true)]
+async fn preguntar_sin_respuesta_no_borra_lo_que_se_sabia() {
+    let b = plaza();
+    b.origen_utc.store(T, std::sync::atomic::Ordering::Relaxed);
+    let canal = b.canal().unwrap();
+    responder(&b, CUENTA, red("0", "1000"));
+    b.cuenta(false).await.unwrap();
+    advance(Duration::from_millis(10)).await;
+    responder(&b, CUENTA, Err(format!("{CUENTA} devolvió HTTP 408")));
+    assert!(falta_transporte(&b.cuenta(true).await.err().unwrap()));
+    let compra = json!({"e":"ACCOUNT_UPDATE","T":T+5,"E":T+6,"a":{"B":[],"P":[
+        {"s":S,"ps":"LONG","pa":"0.5","ep":"100","up":"0"}]}});
+    b.actualizar(&compra).unwrap();
+    let cierre = Pedido::cierre(S, 0.5, 20, Some(reglas_prueba())).unwrap();
+    assert!(oido::abre(&canal.privada).admite_salida(&cierre));
+    // Con la siguiente lectura en marcha, un aviso de antes de pedirla no la estropea; uno de después, sí
+    for (cuando, vale) in [(T + 7, true), (T + 40, false)] {
+        advance(Duration::from_millis(10)).await;
+        let inicio = T + 30;
+        oido::abre(&canal.privada).cuenta(true, inicio);
+        let aviso = json!({"T":cuando,"E":cuando+1,"a":{"B":[],"P":[
+            {"s":S,"ps":"LONG","pa":"0.6","ep":"100","up":"0"}]}});
+        b.actualizar(&aviso).unwrap();
+        let nueva = Cuenta {
+            patrimonio: 999.,
+            ..Default::default()
+        };
+        let texto = red("0.6", "999").unwrap();
+        let leida = oido::abre(&canal.privada).comparar(&nueva, &texto, false);
+        assert_eq!(leida.is_ok(), vale, "{cuando}");
+    }
+}
+
 // Binance USD-M, User Data Streams. Las cantidades y los identificadores son los de la mesa de prueba.
 fn orden(t: u64, estado: &str, total: &str) -> Value {
     json!({"e":"ORDER_TRADE_UPDATE","E":t+1,"T":t,"o":{

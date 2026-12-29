@@ -711,8 +711,8 @@ impl Privada {
                 return Some(c.clone());
             }
         }
-        self.inicio_rest = inicio;
-        (self.leyendo, self.marca) = (true, self.marca.max((inicio, 0)));
+        // Preguntar no es saber: si no contesta, lo que ya se tenía vale igual y un aviso de antes de preguntar aún le toca
+        (self.leyendo, self.inicio_rest) = (true, inicio);
         None
     }
     pub(super) fn comparar(&mut self, c: &Cuenta, texto: &str, solo: bool) -> Resultado<()> {
@@ -741,6 +741,7 @@ impl Privada {
         }
         (self.importes, self.foto) = (bases, Some((Instant::now(), c.clone())));
         self.desde = self.inicio_rest;
+        self.marca = self.marca.max((self.desde, 0));
         Ok(())
     }
 }
@@ -825,7 +826,8 @@ impl Testnet {
             }
             return Ok(());
         }
-        (e.marca, e.leyendo) = (t, false);
+        // Lo de antes de preguntar ya viene en lo que se está leyendo
+        (e.marca, e.leyendo) = (t, e.leyendo && t.0 < e.inicio_rest);
         let Some((hora, mut c)) = e.foto.take() else {
             return Ok(());
         };
