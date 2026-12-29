@@ -4485,14 +4485,18 @@ struct LimiteLados {
 
 impl LimiteLados {
     fn de(v: &cerrada::Vivo, c: &Cuenta) -> Option<Self> {
-        let cerrada::Regla::Abierta(dia, _) = &v.regla else {
-            return None;
+        let (maximo, juntos) = v.limite_lados()?;
+        // En cierres la inclinación neta ya se decide en la foto.
+        let inclina = if v.abierta() {
+            v.manda.inclina * v.manda.veces(v.ajustes.veces)
+        } else {
+            f64::INFINITY
         };
         Some(Self {
-            maximo: v.manda.lado?,
-            inclina: v.manda.inclina * v.manda.veces(v.ajustes.veces),
+            maximo,
+            inclina,
             parte: v.dinero(c) / c.patrimonio,
-            beta: v.nombres.iter().cloned().zip(dia.con_todos()).collect(),
+            beta: v.nombres.iter().cloned().zip(juntos).collect(),
         })
     }
 }
