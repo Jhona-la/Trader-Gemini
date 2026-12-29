@@ -641,6 +641,50 @@ async fn diez_segundos_muda_el_llenado_se_concilia_antes_de_decidir() {
     assert!(paso(&mut m, T + 10_000, &al_dia, Some(&objetivo())).is_empty());
 }
 
+/// El canal deja de hablar sin cerrarse, la orden se llena y medio segundo después se decide con la cuenta de antes. El caso que
+/// debe fallar: pedir otra vez lo que ya entró, o que al preguntar por la red no quede apuntado.
+#[tokio::test(start_paused = true)]
+async fn medio_segundo_de_silencio_no_compra_dos_veces() {
+    let b = plaza();
+    let mut m = motor();
+    let p = primero(&mut m);
+    let espera = Ok(Respuesta::Parte {
+        llenado: 0.0,
+        sigue: true,
+    });
+    m.respuesta(&p, espera, 0);
+    let quieta = |q, ruta| {
+        let mut v: Value = serde_json::from_str(&red(q, "1000").unwrap()).unwrap();
+        v["positions"].as_array_mut().unwrap().truncate(1);
+        responder(&b, ruta, Ok(v.to_string()));
+    };
+    quieta("0", CUENTA);
+    assert!(b.cuenta(false).await.unwrap().posiciones.is_empty());
+    advance(Duration::from_millis(500)).await;
+    // Sin respuesta preparada: si preguntara, fallaría
+    let de_antes = b.cuenta(false).await.unwrap();
+    assert!(de_antes.posiciones.is_empty());
+    let salen = paso(&mut m, T + 500, &de_antes, Some(&objetivo()));
+    assert!(salen.iter().all(|p| p.metodo != Metodo::Post), "{salen:?}");
+    advance(Duration::from_secs(3)).await;
+    quieta("0.75", BREVE);
+    responder(
+        &b,
+        ORDEN,
+        Ok(
+            r#"{"symbol":"BTCUSDT","clientOrderId":"bolsa-v1-7","orderId":8886774,
+        "side":"BUY","origQty":"0.750","executedQty":"0.750","status":"FILLED"}"#
+                .into(),
+        ),
+    );
+    let al_dia = b.cuenta(false).await.unwrap();
+    let consulta = unico(m.por_conciliar(&al_dia), Metodo::Get);
+    m.respuesta(&consulta, b.orden(&consulta).await, 3_500);
+    assert_eq!(m.ronda.as_ref().unwrap().mesa.posicion(0), 0.75);
+    assert!(m.registro.pendientes.is_empty());
+    assert!(paso(&mut m, T + 3_500, &al_dia, Some(&objetivo())).is_empty());
+}
+
 #[tokio::test(start_paused = true)]
 async fn sin_canal_se_consultan_ambas_cosas_en_cada_vuelta() {
     let mut b = plaza();

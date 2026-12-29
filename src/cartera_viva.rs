@@ -5982,13 +5982,7 @@ async fn vigilar<B: Bolsa>(
                     if let Some(foto) = local {
                         Some(Ok(foto))
                     } else if minuto && con_indice && !rellenos.is_empty() {
-                        let _ = rellenos.join_next().await;
-                        Some(
-                            b.canal()
-                                .and_then(oido::Canal::reciente)
-                                .map(|(m, _)| m)
-                                .ok_or_else(|| "canal interrumpido".to_owned()),
-                        )
+                        Some(abierta::Mirada::al_completar(b.as_ref(), &mut rellenos).await)
                     } else {
                         Some(abierta::Mirada::pide(b.as_ref(), con_indice).await)
                     }

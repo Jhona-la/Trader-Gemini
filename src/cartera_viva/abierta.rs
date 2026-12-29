@@ -413,6 +413,19 @@ impl Mirada {
         Ok(m)
     }
 
+    /// La del minuto cuando al canal le faltaba lo que se decide y ya se había pedido: lo último que ha oído. Si entretanto se ha
+    /// cortado, se pregunta todo: perder el minuto entero es peor.
+    pub(super) async fn al_completar(
+        b: &impl Bolsa,
+        completan: &mut JoinSet<Resultado<()>>,
+    ) -> Resultado<Self> {
+        let _ = completan.join_next().await;
+        match b.canal().and_then(Canal::reciente) {
+            Some((m, _)) => Ok(m),
+            None => Self::pide(b, true).await,
+        }
+    }
+
     pub(super) async fn por_red(b: &impl Bolsa, falta: [bool; 3]) -> Resultado<Self> {
         let solo_si = |dato, pedir| async move {
             match pedir {
@@ -2498,6 +2511,66 @@ mod pruebas {
         }
         assert_eq!(con(Some(30), true, true), (Some(true), false));
         assert_eq!(con(None, true, true), (Some(false), false));
+        // Con un cambio pendiente ya se oye lo que la regla de después puede necesitar, aunque la de ahora no sepa de entre semana
+        let cambios = cambios::Cambios::nuevo("no_se_lee.json".into());
+        for (cada, cada_precio, oye) in [
+            (5, false, Some(true)),
+            (30, true, Some(true)),
+            (30, false, None),
+        ] {
+            let c = Configuracion {
+                bolsa: true,
+                en_uno: Some(1.12),
+                cada_semana: Some(cada),
+                cada_precio,
+                cambia: Some(&cambios),
+                ..Default::default()
+            };
+            assert_eq!(que_oye(&c), (oye, false), "{cada} {cada_precio}");
+        }
+    }
+
+    /// Los índices son viejos y se piden. El canal sigue; se corta a los 100 ms; o la red no contesta. Los casos que deben fallar:
+    /// quedarse sin nada con que decidir ese minuto porque se cortó, volver a preguntarlo todo sin que se haya cortado, y decidir
+    /// con el índice de hace dos segundos porque la red falló.
+    #[tokio::test(start_paused = true)]
+    async fn si_el_canal_se_corta_mientras_se_completa_se_pregunta_todo() {
+        for (corta, contesta, indices, veces) in [
+            (false, true, TODOS, 1),
+            (true, true, TODOS, 2),
+            (false, false, 0, 0),
+        ] {
+            let feria = Feria::nueva(T);
+            let foto = Mirada::pide(&feria, true).await.unwrap();
+            let mut b = EnMarcha::nueva(Some(Canal::falso(&foto)), feria, 0..0);
+            b.red_ms = 230;
+            let b = Arc::new(b);
+            tokio::time::advance(Duration::from_millis(2001)).await;
+            for (s, p) in &foto.precios {
+                let trato = json!({"e":"aggTrade","s":s,"p":p});
+                b.canal().unwrap().inyecta(trato);
+            }
+            let mut completan = JoinSet::new();
+            let bolsa = Arc::clone(&b);
+            completan.spawn(async move {
+                if !contesta {
+                    return Err("sin red".to_owned());
+                }
+                let falta = [false, true, false];
+                (bolsa.canal().unwrap())
+                    .completar(bolsa.as_ref(), falta)
+                    .await
+            });
+            let corte = async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if corta {
+                    b.canal().unwrap().corta();
+                }
+            };
+            let (m, ()) = tokio::join!(Mirada::al_completar(b.as_ref(), &mut completan), corte);
+            assert_eq!(m.unwrap().indices.len(), indices, "{corta} {contesta}");
+            assert_eq!(b.indices.lock().unwrap().len(), veces, "{corta} {contesta}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
