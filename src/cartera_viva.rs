@@ -5255,6 +5255,14 @@ impl Motor {
         d.vuelta = None;
     }
 
+    /// Por debajo de esto se cierra todo: lo del día o el suelo, lo que llegue antes.
+    fn piso(&self) -> Option<f64> {
+        let d = &self.registro.diario;
+        let parte = self.freno.map_or_else(|| queda(self.tamano), |x| 1. - x);
+        let base = d.inicio.filter(|_| !d.frenada)?;
+        Some((base * parte).max(self.suelo.unwrap_or(0.0)))
+    }
+
     fn toca_volver(&self, ahora: u64) -> bool {
         matches!((self.espera, self.registro.diario.vuelta),
             (Some(n), Some(Vuelta::Desde(t))) if dia_utc(t) == dia_utc(ahora) && ahora.saturating_sub(t) >= n)
@@ -6704,15 +6712,9 @@ async fn vigilar<B: Bolsa>(
                 let _ = bolsa.datos(Dato::Libros).await;
             });
         }
-        let diario = &motor.registro.diario;
-        let piso = diario
-            .inicio
-            .filter(|_| !diario.frenada)
-            .map(|base| base * motor.freno.map_or_else(|| queda(motor.tamano), |x| 1. - x))
-            .map(|x| x.max(motor.suelo.unwrap_or(0.0)));
         let piso = piso_para_contraste(
-            piso,
-            diario.liquidando
+            motor.piso(),
+            motor.registro.diario.liquidando
                 || config.alto.exists()
                 || config.hasta.is_some_and(|h| inicio >= h) && !config.relevo,
         );
@@ -9111,7 +9113,10 @@ mod pruebas {
     #[test]
     fn por_debajo_del_suelo_no_se_vuelve_a_abrir() {
         let mut m = con_vuelta();
+        m.freno = Some(0.2);
+        assert_eq!(m.piso(), Some(160.0));
         m.suelo = Some(190.0);
+        assert_eq!(m.piso(), Some(190.0));
         assert!(pide_abrir(&mut m, T, 190.0));
         assert!(!pide_abrir(&mut m, T + HORA_MS, 189.99));
         let texto = serde_json::to_string(&m.registro.diario).unwrap();

@@ -70,7 +70,12 @@ mod pruebas {
         assert_eq!(capital(6_400.0, &sobra(&ruta, huella)), Some(50.0));
         assert!(estrena(&ruta, huella, 49.99).is_err() && !ruta.exists());
         assert_eq!(estrena(&ruta, huella, 6_400.0), Ok(6_350.0));
-        for (cuenta, vale) in [(huella, true), ("abcdef", true), ("abcdee", false), ("", false)] {
+        for (cuenta, vale) in [
+            (huella, true),
+            ("abcdef", true),
+            ("abcdee", false),
+            ("", false),
+        ] {
             let hay = sobra(&ruta, cuenta);
             assert_eq!(hay.is_ok(), vale, "{cuenta}");
             assert_eq!(capital(6_395.0, &hay), vale.then_some(45.0), "{cuenta}");
