@@ -1024,7 +1024,8 @@ fn un_dia_que_empieza_con_una_puesta() -> Resultado<()> {
 fn la_cinta_no_empieza_con_lo_de_ayer() -> Resultado<()> {
     let dir = temporal()?;
     let foto = |s| match s {
-        0 | 3600 => [90., 80., 120.],
+        0 => [90., 70., 130.],
+        3600 => [90., 80., 120.],
         _ => [100.; 3],
     };
     // La primera hora se cierra con lo que trae la segunda, que es de su último segundo; la de la víspera no se toca
