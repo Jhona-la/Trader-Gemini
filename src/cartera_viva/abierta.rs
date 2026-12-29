@@ -2823,6 +2823,23 @@ mod pruebas {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn la_primera_lectura_no_trae_una_compra_ya_retirada() {
+        let feria = Feria::nueva(T);
+        let foto = Mirada::pide(&feria, true).await.unwrap();
+        let s = nombre(3);
+        assert!(foto.libros.contains_key(&s));
+        let c = Canal::falso(&foto);
+        c.corta();
+        c.inyecta(json!({"e":"bookTicker","s":s,"b":0,"a":777.}));
+        assert!(c.mirada().is_none());
+        let b = EnMarcha::nueva(Some(c), feria, 0..0);
+        let m = Mirada::pide(&b, true).await.unwrap();
+        assert!(!m.libros.contains_key(&s));
+        assert_eq!(m.libros.len(), foto.libros.len() - 1);
+        assert_eq!(m.precios, foto.precios);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn el_respaldo_no_pisa_el_indice_recibido_en_vuelo() {
         let feria = Feria::nueva(T);
         let foto = Mirada::pide(&feria, true).await.unwrap();

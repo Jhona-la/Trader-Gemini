@@ -1004,6 +1004,19 @@ fn en_invierno_la_hora_de_las_cero_sale_de_la_cinta() -> Resultado<()> {
         (hora[0] - 100.01).abs() < 1e-4 && hora[3] > 10_000.,
         "{hora:?}"
     );
+    // Sin la víspera publicada tampoco se inventa: se vuelve a intentar más tarde
+    let mut p = mercado::Publicos::nuevos(&raiz.join("sin"));
+    (p.inventados, p.falta) = (true, desde / DIA - 1);
+    let sin = Trabajo {
+        libro: None,
+        grabacion: &raiz.join("grabacion"),
+        salidas: &raiz.join("salidas"),
+        configuracion: &raiz.join("salidas/configuracion.json"),
+        carpeta: &raiz.join("sin"),
+        noche,
+    };
+    let falta = sin.repasa(&mut p).unwrap_err().to_string();
+    assert!(falta.contains("la víspera"), "{falta}");
     // Sin la cinta de esa hora no hay noche
     let cinta = raiz.join("grabacion/tratos_20261214_0030.csv.gz");
     fs::rename(&cinta, cinta.with_extension("ausente"))?;
