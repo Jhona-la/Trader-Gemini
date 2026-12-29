@@ -547,7 +547,12 @@ pub(super) async fn prepara(
 
 /// Un contrato y dos horas de fotos: último trato, mínimo y máximo de cada segundo. Lo que queda de cierre, máximo y mínimo.
 #[cfg(test)]
-pub(super) fn dos_horas(dir: &Path, foto: impl Fn(usize) -> [f32; 3]) -> Resultado<Vec<[f64; 3]>> {
+/// `publicadas`: cuántas de las dos ya estaban publicadas.
+pub(super) fn dos_horas(
+    dir: &Path,
+    publicadas: u64,
+    foto: impl Fn(usize) -> [f32; 3],
+) -> Resultado<Vec<[f64; 3]>> {
     let h0 = 48;
     let mut s = Series {
         h0,
@@ -560,7 +565,7 @@ pub(super) fn dos_horas(dir: &Path, foto: impl Fn(usize) -> [f32; 3]) -> Resulta
         precios: vec![[f32::NAN; 2]; 120],
         reglas: Value::Null,
         presentes: vec![0],
-        ultima_publica: Some(h0 - 1),
+        ultima_publica: Some(h0 - 1 + publicadas),
     };
     for nombre in ["libro", "indice"] {
         fs::create_dir_all(dir.join(nombre))?;

@@ -75,9 +75,8 @@ async fn preguntar_sin_respuesta_no_borra_lo_que_se_sabia() {
     advance(Duration::from_millis(10)).await;
     responder(&b, CUENTA, Err(format!("{CUENTA} devolvió HTTP 408")));
     assert!(falta_transporte(&b.cuenta(true).await.err().unwrap()));
-    let compra = json!({"e":"ACCOUNT_UPDATE","T":T+5,"E":T+6,"a":{"B":[],"P":[
-        {"s":S,"ps":"LONG","pa":"0.5","ep":"100","up":"0"}]}});
-    b.actualizar(&compra).unwrap();
+    let posicion = |t: u64, q: &str| json!({"T":t,"E":t+1,"a":{"B":[],"P":[{"s":S,"ps":"LONG","pa":q,"ep":"100","up":"0"}]}});
+    b.actualizar(&posicion(T + 5, "0.5")).unwrap();
     let cierre = Pedido::cierre(S, 0.5, 20, Some(reglas_prueba())).unwrap();
     assert!(oido::abre(&canal.privada).admite_salida(&cierre));
     // Con la siguiente lectura en marcha, un aviso de antes de pedirla no la estropea; uno de después, sí
@@ -85,9 +84,7 @@ async fn preguntar_sin_respuesta_no_borra_lo_que_se_sabia() {
         advance(Duration::from_millis(10)).await;
         let inicio = T + 30;
         oido::abre(&canal.privada).cuenta(true, inicio);
-        let aviso = json!({"T":cuando,"E":cuando+1,"a":{"B":[],"P":[
-            {"s":S,"ps":"LONG","pa":"0.6","ep":"100","up":"0"}]}});
-        b.actualizar(&aviso).unwrap();
+        b.actualizar(&posicion(cuando, "0.6")).unwrap();
         let nueva = Cuenta {
             patrimonio: 999.,
             ..Default::default()
@@ -95,6 +92,12 @@ async fn preguntar_sin_respuesta_no_borra_lo_que_se_sabia() {
         let texto = red("0.6", "999").unwrap();
         let leida = oido::abre(&canal.privada).comparar(&nueva, &texto, false);
         assert_eq!(leida.is_ok(), vale, "{cuando}");
+        if vale {
+            // Uno de antes de preguntar que llega tarde ya venía en la respuesta
+            b.actualizar(&posicion(T + 12, "0.9")).unwrap();
+            let privada = oido::abre(&canal.privada);
+            assert!(privada.para_salir().unwrap().posiciones.is_empty());
+        }
     }
 }
 

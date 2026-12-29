@@ -1023,11 +1023,16 @@ fn un_dia_que_empieza_con_una_puesta() -> Resultado<()> {
 #[test]
 fn la_cinta_no_empieza_con_lo_de_ayer() -> Resultado<()> {
     let dir = temporal()?;
-    let velas = mercado::dos_horas(&dir, |s| match s {
-        0 => [90., 80., 120.],
+    let foto = |s| match s {
+        0 | 3600 => [90., 80., 120.],
         _ => [100.; 3],
-    })?;
-    assert_eq!(velas, [[100.; 3]; 2]);
+    };
+    // La primera hora se cierra con lo que trae la segunda, que es de su último segundo; la de la víspera no se toca
+    let velas = mercado::dos_horas(&dir, 0, foto)?;
+    assert_eq!(velas, [[90., 120., 80.], [100.; 3]]);
+    let velas = mercado::dos_horas(&dir, 1, foto)?;
+    assert!(velas[0].iter().all(|x| x.is_nan()));
+    assert_eq!(velas[1], [100.; 3]);
     Ok(())
 }
 
@@ -1035,7 +1040,7 @@ fn la_cinta_no_empieza_con_lo_de_ayer() -> Resultado<()> {
 #[test]
 fn el_ultimo_segundo_cierra_su_hora_y_no_la_siguiente() -> Resultado<()> {
     let dir = temporal()?;
-    let velas = mercado::dos_horas(&dir, |segundo| match segundo {
+    let velas = mercado::dos_horas(&dir, 0, |segundo| match segundo {
         3600 => [90., 80., 120.],
         s if s > 3600 => [95.; 3],
         _ => [100.; 3],
