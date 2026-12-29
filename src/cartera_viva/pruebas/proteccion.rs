@@ -766,6 +766,7 @@ impl Plaza {
 
 #[derive(Default)]
 struct Simulada {
+    probar_freno: bool,
     plaza: Mutex<Plaza>,
     heredadas: Mutex<Vec<Value>>,
     historicas: Mutex<usize>,
@@ -781,7 +782,17 @@ impl Bolsa for Simulada {
     async fn auxiliar(&self, s: &str, p: Peticion) -> Resultado<Value> {
         self.plaza.lock().unwrap().procesar(s, p)
     }
-    async fn cuenta(&self, _: bool) -> Resultado<Cuenta> {
+    async fn cuenta(&self, contrastar: bool) -> Resultado<Cuenta> {
+        if self.probar_freno {
+            if contrastar {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                return Ok(cuenta(0.2, 39.));
+            }
+            let mut c = cuenta(0., 50.);
+            c.posiciones = [(A.into(), 1.), (B.into(), -1.)].into();
+            c.marcas = [(A.into(), 100.), (B.into(), 100.)].into();
+            return Ok(c);
+        }
         let posiciones = self.plaza.lock().unwrap().posiciones.clone();
         Ok(Cuenta {
             marcas: posiciones.keys().map(|s| (s.clone(), 100.0)).collect(),
@@ -846,6 +857,44 @@ fn iniciar() -> (Arc<Simulada>, Motor) {
     let mut m = motor();
     m.iniciar_paradas(b.as_ref(), true);
     (b, m)
+}
+
+#[tokio::test(start_paused = true)]
+async fn la_parada_rechazada_no_libera_el_contrato() {
+    for rechazo in [None, Some(-1111)] {
+        let (b, mut m) = iniciar();
+        b.plaza.lock().unwrap().niega = rechazo;
+        {
+            let mut c = oido::abre(&m.comun);
+            c.tope = Some(14.);
+            c.oscuras = Some(2.);
+            let mut foto = Cuenta {
+                patrimonio: 50.,
+                ..Cuenta::default()
+            };
+            foto.posiciones.insert(A.into(), 1.);
+            c.fotos.push(foto);
+            c.marcas.insert(A.into(), (T, 100.));
+        }
+        pulso(&b, &mut m, 0, 100., false).await;
+        let libre = oido::abre(&m.comun).libre_para("X", T);
+        assert_eq!(libre, Some(if rechazo.is_some() { 0. } else { 100. }));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn reloj_corto_se_renueva_a_veinte() {
+    let (b, mut m) = iniciar();
+    oido::abre(&m.comun).oscuras = Some(2.);
+    m.registro.pendientes.insert(7, A.into());
+    for (ms, fin) in [(0, 60_000), (19_999, 60_000), (20_000, 80_000)] {
+        b.plaza.lock().unwrap().avanzar(T + ms);
+        m.renovar(&b, T + ms, false);
+        while let Some(fin) = m.auxiliares.join_next().await {
+            m.acuse_parada(fin.unwrap(), T + ms);
+        }
+        assert_eq!(b.plaza.lock().unwrap().vencen[A], T + fin);
+    }
 }
 
 async fn pulso(b: &Arc<Simulada>, m: &mut Motor, ms: u64, marca: f64, fin: bool) {
@@ -1241,6 +1290,32 @@ async fn tras_el_corte_adopta_y_al_terminar_no_quedan_paradas_ni_relojes() {
         .iter()
         .any(|(_, q, _, _)| q.ends_with("countdownTime=0")));
     assert!(!m.bloqueada(A, T + 60_000));
+}
+
+#[tokio::test(start_paused = true)]
+async fn de_la_marca_al_primer_cierre_con_ochenta_ms_de_red() {
+    let b = Simulada {
+        probar_freno: true,
+        ..Default::default()
+    };
+    b.plaza.lock().unwrap().avanzar(T);
+    for antes in [true, false] {
+        let mut m = motor();
+        m.freno = Some(0.20);
+        m.registro.diario.dia = Some(dia_utc(T));
+        m.registro.diario.inicio = Some(50.);
+        oido::abre(&m.comun).marcas = [(A.into(), (T, 95.)), (B.into(), (T, 106.))].into();
+        let inicio = Instant::now();
+        if antes {
+            tokio::time::sleep(Duration::from_millis(29_999)).await;
+        }
+        let (foto, alerta) = cuenta_con_marcas(&b, &m.comun, antes, Some(40.), &mut None).await;
+        assert_eq!(alerta, (!antes).then_some(T));
+        let pedidos = paso(&mut m, T, &foto.unwrap(), None);
+        assert!(pedidos[0].no_abre() && pedidos[0].precio.is_none());
+        let ms = inicio.elapsed().as_millis();
+        assert_eq!(ms, if antes { 30_079 } else { 80 });
+    }
 }
 
 #[tokio::test]
@@ -1723,4 +1798,146 @@ async fn cambio_quita_una_posicion_cubierta_sin_liquidar_las_demas() {
         panic!("no salió la excluida");
     };
     tokio::select! {r=lazo=>panic!("fin prematuro {r:?}"),_=comprueba=>{}}
+}
+
+#[tokio::test(start_paused = true)]
+pub(super) async fn altas_con_reloj_en_tres_tandas() {
+    let (b, mut m) = iniciar();
+    oido::abre(&m.comun).oscuras = Some(2.);
+    for (ms, n) in [(0, 19), (10000, 19), (20000, 21), (21000, 1)] {
+        if ms > 0 {
+            tokio::time::advance(Duration::from_millis(if ms == 21000 {
+                1000
+            } else {
+                10000
+            }))
+            .await;
+        }
+        b.plaza.lock().unwrap().avanzar(T + ms);
+        let nombres: Vec<_> = (0..n).map(|i| format!("R{ms}X{i}")).collect();
+        for s in &nombres {
+            assert!(!m.registro.con_reloj(s));
+        }
+        m.renovar(&b, T + ms, false);
+        while let Some(r) = m.auxiliares.join_next().await {
+            m.acuse_parada(r.unwrap(), T + ms + 200);
+        }
+        for s in &nombres {
+            assert_eq!(m.registro.con_reloj(s), ms != 21000);
+        }
+    }
+    assert_eq!(oido::abre(&m.comun).relojes.len(), 59);
+    tokio::time::advance(Duration::from_secs(39)).await;
+    b.plaza.lock().unwrap().avanzar(T + 60000);
+    m.renovar(&b, T + 60000, false);
+    while let Some(r) = m.auxiliares.join_next().await {
+        m.acuse_parada(r.unwrap(), T + 60200);
+    }
+    assert!(m.registro.con_reloj("R21000X0"));
+    assert!(b.plaza.lock().unwrap().vencen.contains_key("R21000X0"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn lista_normal_caida_no_prorroga_relevo() {
+    let (b, mut m) = iniciar();
+    m.indice = 1;
+    oido::abre(&m.comun).oscuras = Some(2.);
+    b.plaza.lock().unwrap().posiciones.insert(A.into(), 0.6);
+    let c = b.cuenta(true).await.unwrap();
+    let reglas = b.contratos().await.unwrap();
+    let mut pedidos = Vec::new();
+    m.plazo_entrega(T, true);
+    for (avance, cantidad) in [(119, 0), (1, 1), (1, 1)] {
+        tokio::time::advance(Duration::from_secs(avance)).await;
+        m.reducir_sin_lista(T, &c, &reglas, &mut pedidos).unwrap();
+        assert_eq!(pedidos.len(), cantidad);
+    }
+    assert!(pedidos[0].no_abre());
+}
+
+#[tokio::test(start_paused = true)]
+pub(super) async fn relevo_con_lista_caida_y_utc_atras() {
+    let (b, mut m) = iniciar();
+    m.indice = 1;
+    oido::abre(&m.comun).oscuras = Some(2.);
+    pulso(&b, &mut m, 0, 100., false).await;
+    pulso(&b, &mut m, 30000, 100., false).await;
+    let c = b.cuenta(true).await.unwrap();
+    let reglas = b.contratos().await.unwrap();
+    let mut pedidos = Vec::new();
+    b.plaza.lock().unwrap().sin_condicionales = true;
+    for segundos in [0, 119, 1] {
+        tokio::time::advance(Duration::from_secs(segundos)).await;
+        b.plaza.lock().unwrap().avanzar(if segundos == 119 {
+            T + 35000
+        } else {
+            T + 30000
+        });
+        m.plazo_entrega(T - 1, false);
+        let desde = m.plazo_entrega(b.ahora(), true);
+        assert!(!m
+            .entregar(&b, &c, &reglas, desde, &mut pedidos)
+            .await
+            .unwrap());
+        if segundos != 1 {
+            assert!(pedidos.is_empty());
+        }
+    }
+    assert_eq!(pedidos.len(), 1);
+    assert!(pedidos[0].no_abre());
+}
+
+#[tokio::test(start_paused = true)]
+pub(super) async fn apagar_despues_de_cada_acuse() {
+    let (b, mut m) = iniciar();
+    b.plaza.lock().unwrap().posiciones.insert(A.into(), 0.6);
+    let mut foto = b.cuenta(true).await.unwrap();
+    foto.patrimonio = 50.;
+    {
+        let mut c = oido::abre(&m.comun);
+        c.tope = Some(14.);
+        c.oscuras = Some(2.);
+        c.fotos.push(foto.clone());
+        c.marcas = Mapa::from([(A.into(), (T, 100.)), (B.into(), (T, 100.))]);
+    }
+    let mut objetivo = de_bolsa(Mapa::new());
+    let reglas = Mapa::from([(A.into(), reglas_prueba())]);
+    for (paso, salto, resto) in [(0, 0.05, 0), (1, 0.20, 100), (2, 0.20, 40), (3, 0.20, 40)] {
+        let t = T + paso;
+        let comprobar = || {
+            let plaza = b.plaza.lock().unwrap();
+            let cubierta = plaza.vivas().iter().any(|v| {
+                v["symbol"] == A && v["positionSide"] == "LONG" && v["closePosition"] == true
+            });
+            let descubierto = if cubierta {
+                0.
+            } else {
+                plaza.posiciones[A].abs() * 100.
+            };
+            assert!(descubierto + f64::from(resto) <= 100.);
+            cubierta
+        };
+        oido::abre(&m.comun)
+            .reservas
+            .insert(B.into(), (0., f64::from(resto) / 100.));
+        objetivo.saltos.insert(A.into(), salto);
+        m.cuidar(
+            &b,
+            &Foto {
+                ahora: t,
+                cuenta: Some(&foto),
+                objetivo: Some(&objetivo),
+                reglas: &reglas,
+                libros: &Mapa::new(),
+                referencia: None,
+                confiable: true,
+            },
+        );
+        while let Some(r) = m.auxiliares.join_next().await {
+            comprobar();
+            m.acuse_parada(r.unwrap(), t);
+            comprobar();
+        }
+        assert_eq!(comprobar(), paso != 2);
+    }
 }

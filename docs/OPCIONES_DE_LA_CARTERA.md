@@ -11,6 +11,10 @@ Un nombre que empiece por TG_CARTERA_ y no esté aquí, o un interruptor que no 
 | TG_CARTERA_TAMANO | Multiplica las posiciones de los modelos, de 1 a 5 veces el capital | 1.0 | Número de 1 a 5 | No numérico o fuera de rango: no arranca |
 | TG_CARTERA_TOPE | Tope de veces el capital entre los dos motores; con él Binance cuenta las órdenes de los dos juntas | Sin tope: cada motor cuenta las suyas | Número de 1 a 20 | Fuera de rango: no arranca |
 | TG_CARTERA_EMPRESAS | Sólo permite abrir los contratos de empresas enumerados que el catálogo clasifica como EQUITY de Bolsa en USDT. Las salidas siguen libres | Ausente, sin restricción adicional | Símbolos USDT separados por comas. Requiere Bolsa dedicada, sin parejas y TOPE de 1 a 14 | Lista vacía, mal escrita o configuración incompatible impide arrancar |
+| TG_CARTERA_CALENDARIO | Con EMPRESAS, la plaza, el huso y los días de cada empresa, y si se retira, se divide o se suspende | No se entra en ninguna; salir se puede siempre | JSON con cada contrato: `plaza`, `huso`, `hasta` (ms), `dias` y `unidad`, que es `[baseAsset, contractSize, quantityPrecision, stepSize]` tal como lo dice Binance; si hace falta, `baja_ms`, `division_ms` o `suspension_ms` | Con menos de diez días por delante, con otra unidad o con un dato contradictorio, en esa empresa no se entra |
+| TG_CARTERA_CALENDARIO_SHA256 | La huella del archivo anterior | Como si no hubiera calendario | SHA-256 en hexadecimal | Si no coincide, como si no hubiera calendario |
+| TG_CARTERA_CESTA | Sólo para la hoja de la cuenta: la cartera que se va a llevar, para ver si aguanta el salto | Con EMPRESAS, no hay LISTA; sin ella, se prueban los casos de la hoja | JSON: `[["AAAUSDT",20,1],["BBBUSDT",-15,0.8]]`, con lo que se lleva en dólares y su sensibilidad | No hay LISTA |
+| TG_CARTERA_SALTO | Sólo para la hoja de la cuenta: el salto en contra que tiene que aguantar el lado más cargado | 0,075 | Entre 0 y 1, en tanto por uno | No hay LISTA |
 | TG_CARTERA_PAREJAS | Veces el capital en parejas (misma moneda vendida en un contrato y comprada en el otro) | 0: ninguna | 0.1 a 5, o 0 | Fuera de rango o con reparto de cuenta: no arranca |
 | TG_CARTERA_BOLSA_TAMANO | Tamaño propio de los contratos de bolsa | El de TG_CARTERA_TAMANO | 1 a 8; hasta 14 sólo con TG_CARTERA_BOLSA_EN_UNO | Fuera de rango: no arranca |
 | TG_CARTERA_BOLSA_EN_UNO | Cada contrato de bolsa lleva lo suyo según su peor salto | Apagado: todos llevan lo mismo | 0.05 a 1.2 | Fuera de rango: no arranca |
@@ -53,6 +57,7 @@ Un nombre que empiece por TG_CARTERA_ y no esté aquí, o un interruptor que no 
 | Opción | Para qué sirve | Si no se pone | Valores que admite | Si se pone mal |
 |---|---|---|---|---|
 | TG_CARTERA_BOLSA_PARADA | Parada en Binance por cada posición de bolsa y temporizador si el programa calla | Off | `1` | Otro valor: no arranca |
+| TG_CARTERA_A_OSCURAS | Lo que puede quedar sin parada si se apaga todo, en veces la cuenta: lo que espera en el libro más lo ya lleno cuya parada no ha confirmado Binance. Con menos de veinte contratos, el temporizador baja a 60 segundos | Sin tope aparte, y 120 segundos | Un número mayor que cero, con TOPE. En 66 días de simulación, 2 no cuesta nada | No numérico, cero o sin TOPE: no arranca |
 | TG_CARTERA_FRENO | Lo que puede perder la cuenta en el día antes de cerrarlo todo, en partes de como empezó | 0,05 por cada vez el tamaño, y 0,10 como mucho | De 0.05 a 0.5 | Fuera de rango o no numérico: no arranca |
 | TG_CARTERA_BOLSA_VUELVE | Minutos de espera tras el freno del día antes de volver a entrar, una vez al día | Sin espera extra | Entero de 15 a 240, sólo con bolsa | Fuera de rango o no numérico: no arranca. El 27 de diciembre no pasó su examen: no se usa |
 | TG_CARTERA_MUEVE | Cambia la misma orden GTX con PUT en vez de quitar y poner | Off | `1` | Otro valor: no arranca |
@@ -104,7 +109,8 @@ seguir haciéndolo.
 | por_nota | Cuántas veces la nota se le suma a `gana` | 2 | De 0 a 10 |
 | inclina | Lo más que se inclina hacia un lado lo que se lleva, en partes de lo que se pone entre todos. Se mira con todo lo que le falta a cada contrato, no con la parte de esa decisión | 0,30 | De 0,05 a 0,5 |
 | lado | Lo más que se lleva hacia un mismo lado, en veces la cuenta y contando lo que se mueve cada contrato cuando se mueven todos. Es lo que salva la cuenta si todo salta a la vez | Sin tope | De 1 a 14 |
-| cruza | La entrada que promete, una vez llena, estos puntos básicos o más no espera en el libro: en cada decisión coge lo que haya al mejor precio del otro lado, hasta estos dólares (el doble en los que negocian diez millones al día o más, y nunca más de lo que ese contrato negocia en un minuto). Lo demás espera como siempre. Paga la comisión de cruzar | Todo espera | [de 15 a 200, de 10 a 1.000] |
+| cruza | La entrada que, descontado lo que cuesta de más no esperar, promete estos puntos básicos o más, no espera en el libro: en cada decisión coge lo que haya al otro lado, hasta el último precio al que aún compensa y hasta estos dólares (el doble en los que negocian diez millones al día o más, y nunca más de lo que ese contrato negocia en un minuto). Lo demás espera como siempre. Paga la comisión de cruzar | Todo espera | [de 4 a 200, de 10 a 1.000] |
+| con_ella | Con Nueva York abierta no entra nada. Con esto, de once de la mañana a tres de la tarde de allí entra la que promete más de estos puntos básicos | No entra nada hasta que cierra | 5 a 200 |
 
 ## La regla con la bolsa cerrada (`cierres`, en el mismo archivo)
 

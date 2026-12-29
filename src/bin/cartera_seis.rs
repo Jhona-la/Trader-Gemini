@@ -9,6 +9,8 @@
 //! MODELOS es cartera_seis.bin; ESTADO, el diario del programa; ALTO, un archivo que no existe: cuando
 //! aparece, cierra todo y termina. PATRIMONIO son los USDT con los que se empieza el día si ya está
 //! empezado; sin él no abre nada hasta la medianoche UTC. Sólo arranca con TG_CARTERA_SEIS=1.
+//! TG_CARTERA_FRENO (0.05 a 0.50) sustituye el umbral diario. Por encima de 0.10 siempre afloja el freno.
+//! Con 0.20 admite perder el 20 % antes de cerrar. Por defecto admite el 5 % por unidad de tamaño, hasta el 10 %.
 //! Con TG_CARTERA_HASTA (milisegundos UTC) cierra todo a esa hora. Con TG_CARTERA_RELEVO=1 entrega
 //! las posiciones al siguiente. ALTO y HASTA=1 siempre cierran.
 //! TG_CARTERA_TAMANO, de 1 a 5, multiplica las posiciones. Si el dinero no da para cien monedas, usa menos.

@@ -28,6 +28,32 @@ pub type Lectura = Result<(BinanceRateLimits, String), &'static str>;
 
 /// None es pública. Some("") pide toda la cuenta, sin símbolo ni fechas.
 pub trait Fuente {
+    fn calendario(&self) -> Option<Value> {
+        calendario_firmado()
+    }
+    /// Lo que aguanta siempre, en el lado más cargado, la regla que más crece con 50 dólares: ninguno de
+    /// sus 76.978 minutos de 66 días se liquida con el 7,5 por ciento. DICTAMEN_DEL_SALTO, 28 dic 2026.
+    fn salto(&self) -> f64 {
+        std::env::var_os("TG_CARTERA_SALTO")
+            .map_or(0.075, |x| x.to_string_lossy().parse().unwrap_or(f64::NAN))
+    }
+    fn cesta(&self) -> Value {
+        std::env::var_os("TG_CARTERA_CESTA").map_or_else(
+            || {
+                if std::env::var_os("TG_CARTERA_EMPRESAS").is_some() {
+                    Value::Bool(false)
+                } else {
+                    Value::Null
+                }
+            },
+            |x| {
+                serde_json::from_str::<Value>(&x.to_string_lossy())
+                    .ok()
+                    .filter(Value::is_array)
+                    .unwrap_or(Value::Bool(false))
+            },
+        )
+    }
     fn get(&mut self, ruta: &'static str, firma: Option<&str>) -> impl Future<Output = Lectura>;
 
     fn hora_del_pc(&self) -> i64 {
@@ -369,6 +395,7 @@ async fn revisar(
     );
     let mercado = Mercado::leer(&info, &indices, &libros, &horarios, ahora)?;
     let mut fallos = Vec::new();
+    let calendario = l.fuente.calendario().unwrap_or(Value::Null);
     let mut cesta = vec![];
     for (s, v) in lista {
         let mut datos = Value::Null;
@@ -377,6 +404,16 @@ async fn revisar(
         if sin_cruce.contains(&s) {
             datos["cruzado"] = json!(false);
             ficha = Err("margen aislado o sin confirmar cruzado");
+        }
+        if ficha.is_ok() {
+            let a = &calendario[s.as_str()];
+            if let Err(e) = validar_plaza(a, ahora) {
+                ficha = Err(e);
+            } else {
+                datos["plaza"] = a["plaza"].clone();
+                datos["huso"] = a["huso"].clone();
+                datos["calendario_hasta"] = a["hasta"].clone();
+            }
         }
         match ficha {
             Ok((n, palanca)) => cesta.push((s, n, palanca)),
@@ -415,16 +452,11 @@ async fn revisar(
         );
     }
     if capital.is_some() {
-        riesgo::estimar(h, &cuenta, cesta)?;
-        // LISTA certifica la lectura de Testnet. El mismo golpe del informe SALTO es otra comprobación.
-        let resiste = !h.escenarios.is_empty()
-            && h.escenarios
-                .iter()
-                .all(|e| e["variacion"].as_f64().is_some_and(|x| x > 0.10));
-        h.cuenta["resiste_salto_10"] = json!(resiste);
-        if !resiste {
-            h.lineas.push("CUIDADO Hay un escenario que liquida con un movimiento del 10 % o menor. LISTA sólo certifica los controles de Testnet.".into());
+        let posiciones = l.fuente.cesta();
+        if posiciones.is_null() {
+            riesgo::estimar(h, &cuenta, cesta)?;
         }
+        riesgo::exigir(h, &cuenta, l.fuente.salto(), posiciones)?;
     } else {
         h.anotar(
             false,
@@ -853,4 +885,84 @@ fn horario(v: &Value, horarios: &Value, t: u64) -> Option<String> {
     Some(format!(
         "{mercado} {sesion} {desde} a {hasta} UTC · regla {regla}"
     ))
+}
+
+pub(super) fn calendario_firmado() -> Option<Value> {
+    let (bytes, _) = firmado(
+        std::env::var_os("TG_CARTERA_CALENDARIO"),
+        std::env::var_os("TG_CARTERA_CALENDARIO_SHA256"),
+    )
+    .ok()??;
+    serde_json::from_slice(&bytes).ok()
+}
+
+pub(super) fn validar_plaza(a: &Value, t: u64) -> DatoLeido<()> {
+    use chrono::Datelike;
+    for campo in ["division_ms", "suspension_ms", "baja_ms"] {
+        if a.get(campo)
+            .is_some_and(|x| x.as_u64().is_none_or(|u| u < t.saturating_add(RETIRADA_MS)))
+        {
+            return Err("división, suspensión o baja próxima");
+        }
+    }
+    let plaza = a["plaza"]
+        .as_str()
+        .ok_or("falta plaza o calendario firmado")?;
+    let (huso, horas) = match plaza {
+        "XNYS" | "XNAS" => ("America/New_York", -5),
+        "XHKG" => ("Asia/Hong_Kong", 8),
+        "XKRX" => ("Asia/Seoul", 9),
+        "XTKS" => ("Asia/Tokyo", 9),
+        _ => return Err("plaza desconocida"),
+    };
+    if a["huso"] != huso {
+        return Err("huso contradictorio");
+    }
+    let fin = t.saturating_add(10 * MS_POR_DIA_UTC);
+    if a["hasta"].as_u64().is_none_or(|u| u < fin) {
+        return Err("calendario sin diez días de cobertura");
+    }
+    let local = |u: u64| -> DatoLeido<chrono::NaiveDate> {
+        let ms = i64::try_from(u).map_err(|_| "fecha inválida")?;
+        let utc = DateTime::<Utc>::from_timestamp_millis(ms).ok_or("fecha inválida")?;
+        let mut desfase = horas;
+        if huso == "America/New_York" {
+            // Segundo domingo de marzo a las 07 UTC y primero de noviembre a las 06 UTC.
+            let domingo = |mes, dia, hora| {
+                let d = chrono::NaiveDate::from_ymd_opt(utc.year(), mes, dia)?;
+                let faltan = (7 - d.weekday().num_days_from_sunday()) % 7;
+                d.checked_add_days(chrono::Days::new(faltan.into()))?
+                    .and_hms_opt(hora, 0, 0)
+            };
+            if utc.naive_utc() >= domingo(3, 8, 7).ok_or("marzo inválido")?
+                && utc.naive_utc() < domingo(11, 1, 6).ok_or("noviembre inválido")?
+            {
+                desfase += 1;
+            }
+        }
+        Ok((utc + chrono::Duration::hours(desfase)).date_naive())
+    };
+    let mut dia = local(t)?;
+    let ultimo = local(fin)?;
+    while dia <= ultimo {
+        let clave = dia.to_string();
+        let estado = a["dias"][clave.as_str()]
+            .as_str()
+            .ok_or("día sin declarar")?;
+        let fin_semana = dia.weekday().num_days_from_monday() >= 5;
+        let festivo = (dia.month(), dia.day()) == (1, 1)
+            || plaza == "XTKS" && matches!((dia.month(), dia.day()), (12, 31) | (1, 2) | (1, 3))
+            || plaza == "XKRX" && clave == "2026-12-31";
+        if !(if fin_semana {
+            estado == "fin"
+        } else if festivo {
+            estado == "festivo"
+        } else {
+            matches!(estado, "sesion" | "festivo" | "parcial")
+        }) {
+            return Err("sesión contradictoria con festivo o fin de semana");
+        }
+        dia = dia.succ_opt().ok_or("fecha inválida")?;
+    }
+    Ok(())
 }

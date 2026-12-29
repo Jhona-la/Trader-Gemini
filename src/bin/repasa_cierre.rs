@@ -374,7 +374,7 @@ impl Marcha {
                     let hay = ms.parse().ok().zip(hay.filter(|x: &f64| *x > 0.0));
                     m.cuentas.extend(hay);
                     if let Some((ms, _)) = hay {
-                        let parte = pone * if ms > caduca { 0.5 } else { 1.0 };
+                        let parte = pone * if ms >= caduca { 0.5 } else { 1.0 };
                         if m.pone.last().is_none_or(|(_, x)| *x != parte) {
                             m.pone.push((ms, parte));
                         }
@@ -891,6 +891,12 @@ fn main() {
 #[cfg(test)]
 mod pruebas {
     use super::*;
+
+    #[test]
+    fn la_marcha_reduce_en_el_instante_exacto() {
+        let m = Marcha::lee("BOLSA PONE abierta=1 cerrada=1 caduca=1000\nBOLSA CUENTA 999 patrimonio=50\nBOLSA CUENTA 1000 patrimonio=50");
+        assert_eq!(m.pone, vec![(999, 1.), (1000, 0.5)]);
+    }
 
     const CIERRA: u64 = 1_797_642_000_000;
 

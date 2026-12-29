@@ -529,8 +529,45 @@ fn un_cambio_sin_turno_no_inicia_calma_y_un_put_confirmado_si() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn intento_fallido_no_certifica_la_foto_anterior() {
+    let b = plaza();
+    b.origen_utc.store(T, std::sync::atomic::Ordering::Relaxed);
+    responder(&b, CUENTA, red("0", "1000"));
+    b.cuenta(false).await.unwrap();
+    advance(Duration::from_millis(10)).await;
+    responder(&b, CUENTA, Err("sin respuesta".into()));
+    assert!(b.cuenta(true).await.is_err());
+    b.actualizar(&json!({"T":T+5,"E":T+5,"a":{"B":[],"P":[
+        {"s":S,"ps":"LONG","pa":"0.75","up":"0","ep":"100"}]}}))
+        .unwrap();
+    responder(&b, BREVE, red("0.75", "999"));
+    assert_eq!(
+        b.cuenta(false).await.unwrap().posiciones.get(S),
+        Some(&0.75)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn un_saldo_posterior_no_cubre_un_llenado_atrasado() {
+    let b = plaza();
+    responder(&b, CUENTA, red("0", "1000"));
+    b.cuenta(false).await.unwrap();
+    b.actualizar(&json!({"T":T+2,"E":T+2,"a":{"B":[{"a":"USDT","wb":"999"}]}}))
+        .unwrap();
+    b.actualizar(&json!({"T":T+1,"E":T+1,"a":{"B":[],"P":[
+        {"s":S,"ps":"LONG","pa":"0.75","up":"0","ep":"100"}]}}))
+        .unwrap();
+    responder(&b, BREVE, red("0.75", "999"));
+    assert_eq!(
+        b.cuenta(false).await.unwrap().posiciones.get(S),
+        Some(&0.75)
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn solo_cambian_las_filas_del_aviso_y_a_los_treinta_segundos_manda_la_red() {
     let b = plaza();
+    b.origen_utc.store(T, std::sync::atomic::Ordering::Relaxed);
     responder(&b, CUENTA, red("0", "1000"));
     b.cuenta(false).await.unwrap();
     let mut v = json!({"e":"ACCOUNT_UPDATE","E":T+1,"T":T,"a":{"m":"ORDER",
@@ -727,6 +764,27 @@ fn la_sesion_solo_lleva_la_cabecera_sensible_a_la_bolsa_de_pruebas() {
         assert!(r.headers()["X-MBX-APIKEY"].is_sensitive());
         assert_eq!(p.coste.peso, 1);
     }
+}
+
+#[tokio::test]
+async fn cancelar_la_lectura_no_deja_peso_eterno() {
+    let oyente = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut b = plaza();
+    b.local = Some(oyente.local_addr().unwrap());
+    b.respuestas = None;
+    {
+        let envio = b.enviar(Peticion::publica(Dato::Indices));
+        tokio::pin!(envio);
+        tokio::select! {
+            _ = oyente.accept() => {}
+            _ = &mut envio => panic!("terminó sin respuesta"),
+        }
+    }
+    let luego = b.transcurrido() + 120_000;
+    assert_eq!(
+        b.presupuesto(MERCADO).unwrap().puerta.uso_efectivo(luego)[0],
+        0
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -1071,6 +1129,26 @@ fn un_acuse_anterior_no_retira_el_cupo_del_envio_actual() {
 }
 
 // Cada uno usa su propio diario. Los identificadores pueden coincidir.
+#[test]
+fn cien_repartidos_entre_motores_y_relectura() {
+    let (mut a, mut b) = dos_motores(Some(14.));
+    armar(&mut a, S);
+    armar(&mut b, "X");
+    oido::abre(&a.comun).oscuras = Some(2.);
+    let c = cuenta(0., 50.);
+    let primero = decidir_en(&mut a, T, &c, &[(S, 0.6)]).remove(0);
+    let segundo = decidir_en(&mut b, T, &c, &[("X", 0.8)]).remove(0);
+    assert_eq!(primero.esperado, Some((Lado::Compra, 0.6)));
+    assert_eq!(segundo.esperado, Some((Lado::Compra, 0.4)));
+    assert!(segundo.consulta.contains("quantity=0.400&"));
+    let mut comun = oido::abre(&a.comun);
+    assert!(comun.respalda(&segundo, T));
+    comun.fotos[0].patrimonio = 49.;
+    assert!(!comun.respalda(&segundo, T));
+    let cierre = Pedido::cierre(S, 1., 99, Some(reglas_prueba())).unwrap();
+    assert!(comun.respalda(&cierre, T));
+}
+
 fn dos_motores(tope: Option<f64>) -> (Motor, Motor) {
     let (mut a, mut b) = (motor(), motor());
     b.indice = 1;
@@ -1087,14 +1165,41 @@ fn dos_motores(tope: Option<f64>) -> (Motor, Motor) {
     (a, b)
 }
 
-fn decidir_en(m: &mut Motor, t: u64, c: &Cuenta, metas: &[(&str, f64)]) -> Vec<Pedido> {
+#[test]
+fn la_mejor_meta_gana_aunque_llegue_segunda() {
+    let (mut a, _) = dos_motores(Some(14.));
+    armar(&mut a, "A");
+    armar(&mut a, "Z");
+    oido::abre(&a.comun).oscuras = Some(2.);
+    let pedidos = decidir_con_pesos(&mut a, T, &cuenta(0., 50.), &[("A", 1.), ("Z", 1.)], |s| {
+        if s == "Z" {
+            0.8
+        } else {
+            0.1
+        }
+    });
+    assert_eq!(pedidos.len(), 1);
+    assert_eq!(pedidos[0].simbolo, "Z");
+}
+
+pub(super) fn decidir_en(m: &mut Motor, t: u64, c: &Cuenta, metas: &[(&str, f64)]) -> Vec<Pedido> {
+    decidir_con_pesos(m, t, c, metas, |_| 0.1)
+}
+
+fn decidir_con_pesos(
+    m: &mut Motor,
+    t: u64,
+    c: &Cuenta,
+    metas: &[(&str, f64)],
+    peso: impl Fn(&str) -> f64,
+) -> Vec<Pedido> {
     let nombres = || metas.iter().map(|&(s, _)| s.to_owned());
     let reglas = nombres().map(|s| (s, reglas_prueba())).collect();
     let libros = nombres().map(|s| (s, libro(t)[S])).collect();
     let mut o = objetivo();
     o.bolsa = m.indice == 1;
     o.ultima = corte_cada(periodo(o.bolsa), t);
-    o.pesos = nombres().map(|s| (s, (0.1, 100.0))).collect();
+    o.pesos = nombres().map(|s| (s.clone(), (peso(&s), 100.0))).collect();
     {
         let mut comun = oido::abre(&m.comun);
         comun.marcas.extend(nombres().map(|s| (s, (t, 100.0))));
@@ -1133,7 +1238,11 @@ fn solo_empresas_no_presta_un_turno_a_monedas_ni_a_otro_subyacente() {
                 .map(|s| (s, false))
                 .collect(),
         );
+        comun.revision.calendario =
+            Some(json!({"C00USDT":{"unidad":unidad_empresa(&info["symbols"][0])}}));
         comun.confirmar_empresas(&info).unwrap();
+        // Ya se sabe cuáles valen. Los festivos de cada plaza se miran en otra prueba
+        comun.revision.calendario = None;
         assert!(!comun.permitida("AUSDT"));
     }
     let metas = [
@@ -1716,7 +1825,7 @@ fn al_pedir_una_entrada_vuelve_a_mirar_las_setenta_y_dos_horas() {
         let s = "C00USDT";
         let reglas = Mapa::from([(s.into(), regla)]);
         let o = de_bolsa(Mapa::from([(s.into(), (0.2, 100.))]));
-        for (lleva, meta, sale) in [(0., 0.1, abre), (0.1, 0., true)] {
+        for (lleva, meta, sale) in [(0., 0.1, abre), (0.1, 0., true), (0.1, 0.1, !abre)] {
             let (_, mut m) = dos_motores(Some(14.));
             let mut c = cuenta(0., 50.);
             c.posiciones.insert(s.into(), lleva);
@@ -1728,7 +1837,7 @@ fn al_pedir_una_entrada_vuelve_a_mirar_las_setenta_y_dos_horas() {
                 .gestionar(T, &Mapa::from([(s.into(), libro(T)[S])]), false, None)
                 .unwrap();
             assert_eq!(v.len(), usize::from(sale));
-            if lleva > 0. {
+            if sale && lleva > 0. {
                 assert!(v[0].no_abre());
             }
         }
@@ -1970,7 +2079,7 @@ async fn la_nuestra_que_sigue_puesta_sin_cambiar_no_se_toma_por_ajena() {
         advance(Duration::from_secs(31)).await;
         let marca = json!([{"symbol":S,"markPrice":"100","time":T}]);
         responder(&b, INDICES, Ok(marca.to_string()));
-        let puesta = json!([{"symbol": S, "clientOrderId": id}]);
+        let puesta = json!([{"symbol": S, "clientOrderId": id, "orderId":12}]);
         responder(&b, ABIERTAS, Ok(puesta.to_string()));
         responder(&b, CONDICIONALES, Ok("[]".into()));
         b.revisar_marcas().await;
@@ -1992,7 +2101,7 @@ async fn la_nuestra_sigue_siendo_nuestra_tras_un_corte_de_las_listas() {
         .revision
         .recordar(&bolsa.registro, 1);
     let id = format!("{}{}", oido::PREFIJO_BOLSA, p.id);
-    let puesta = json!([{"symbol": S, "clientOrderId": id}]).to_string();
+    let puesta = json!([{"symbol": S, "clientOrderId": id, "orderId":12}]).to_string();
     let mira = async |ordenes: Resultado<String>| {
         advance(Duration::from_secs(31)).await;
         let marca = json!([{"symbol":S,"markPrice":"100","time":T}]);
@@ -2055,26 +2164,78 @@ fn con_empresas_no_se_adopta_una_orden_de_otro_diario() {
     assert!(decidir_en(&mut m, T, &cuenta(0., 50.), &[(S, 0.1)]).is_empty());
 }
 
-// Sin las dos guardas de revisar_marcas se consume la respuesta del motor de monedas.
 #[tokio::test(start_paused = true)]
-async fn solo_el_motor_de_monedas_con_tope_actualiza_marcas() {
-    let mut b = plaza();
-    responder(
-        &b,
-        INDICES,
-        Ok(json!([{"symbol":S,"markPrice":"101","time":T}]).to_string()),
-    );
-    b.papel = Papel::Monedas;
-    b.revisar_marcas().await;
-    assert!(oido::abre(&b.estado_api).marcas.is_empty());
-    b.papel = Papel::Bolsa;
-    oido::abre(&b.estado_api).tope = Some(2.);
-    b.revisar_marcas().await;
-    assert!(oido::abre(&b.estado_api).marcas.is_empty());
-    b.papel = Papel::Monedas;
-    b.revisar_marcas().await;
-    assert_eq!(oido::abre(&b.estado_api).marca(S, T), Some(101.));
-    assert!(oido::abre(b.respuestas.as_ref().unwrap()).is_empty());
+async fn el_saldo_tardio_rompe_el_contraste_reutilizado() {
+    let b = plaza();
+    let mut foto: Value = serde_json::from_str(&red("1", "100").unwrap()).unwrap();
+    for fila in foto["positions"].as_array_mut().unwrap() {
+        fila["entryPrice"] = json!("100");
+    }
+    responder(&b, CUENTA, Ok(foto.to_string()));
+    let c = b.cuenta(false).await.unwrap();
+    let estado = b.comun();
+    let t = b.ahora();
+    let mut previa = {
+        let mut comun = oido::abre(&estado);
+        comun.revision.precios_diarios.insert(S.into(), (t, 89.));
+        comun
+            .revision
+            .precios_diarios
+            .insert("FIJAUSDT".into(), (t, 106.));
+        assert_eq!(comun.contraste_diario(&c, t, 80.), Some(t));
+        Some((Instant::now(), EvidenciaDiaria::nueva(&c, &comun, 80.)))
+    };
+    let (igual, aviso) = cuenta_con_marcas(&b, &estado, false, Some(80.), &mut previa).await;
+    assert!(igual.is_ok() && aviso.is_none());
+    b.actualizar(&json!({"T":t+1,"E":t+1,"a":{"B":[{"a":"USDT","wb":"99"}]}}))
+        .unwrap();
+    responder(&b, CUENTA, Err("debe contrastar".into()));
+    let (otra, aviso) = cuenta_con_marcas(&b, &estado, false, Some(80.), &mut previa).await;
+    assert_eq!(aviso, Some(t));
+    assert_eq!(otra.unwrap_err(), "debe contrastar");
+    assert!(previa.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn dos_caidas_desde_la_primera_foto() {
+    for (tope, otro) in [
+        (Some(2.), "FIJAUSDT"),
+        (None, "FIJAUSDT"),
+        (None, "ETHUSDT"),
+    ] {
+        let (monedas, bolsa) = dos_plazas(json!({"symbols":[{"symbol":S},{"symbol":otro}]}));
+        oido::abre(&bolsa.estado_api).tope = tope;
+        let mut foto: Value = serde_json::from_str(&red("1", "100").unwrap()).unwrap();
+        foto["positions"][1]["symbol"] = json!(otro);
+        for fila in foto["positions"].as_array_mut().unwrap() {
+            fila["entryPrice"] = json!("100");
+        }
+        responder(&bolsa, CUENTA, Ok(foto.to_string()));
+        let inicial = bolsa.cuenta(false).await.unwrap();
+        assert_eq!(
+            inicial.posiciones.len(),
+            if otro == "ETHUSDT" { 1 } else { 2 }
+        );
+        advance(Duration::from_secs(1)).await;
+        let t = bolsa.ahora();
+        responder(
+            &monedas,
+            INDICES,
+            Ok(json!([
+                {"symbol":S,"markPrice":"89","time":t},{"symbol":otro,"markPrice":"106","time":t}
+            ])
+            .to_string()),
+        );
+        bolsa.revisar_marcas().await;
+        monedas.revisar_marcas().await;
+        // La respuesta centinela prueba la petición incluso si falla la red.
+        responder(&bolsa, CUENTA, Err("contraste solicitado".into()));
+        let (respuesta, aviso) =
+            cuenta_con_marcas(&bolsa, &bolsa.comun(), false, Some(80.), &mut None).await;
+        assert_eq!(aviso, Some(t), "faltó contraste con {otro} y TOPE {tope:?}");
+        assert_eq!(respuesta.unwrap_err(), "contraste solicitado");
+        assert!(oido::abre(bolsa.respuestas.as_ref().unwrap()).is_empty());
+    }
 }
 
 // Rojo quitando el paso libre de lo que cierra sin precio de marca.
@@ -2221,4 +2382,286 @@ fn salto_una_vez_por_hora_suma_los_dos_motores_y_descuenta_mantenimiento() {
     comun.fotos[1].tramos = Arc::default();
     let siguiente = comun.salto(T + HORA_MS).unwrap();
     assert!(siguiente.contains("sin modelo") && siguiente.contains("sin tramos"));
+}
+
+#[test]
+fn dos_marcas_piden_la_foto_sin_esperar_treinta_segundos() {
+    let (_, bolsa) = dos_motores(Some(14.));
+    let mut comun = oido::abre(&bolsa.comun);
+    let mut c = cuenta(0., 50.);
+    c.posiciones = [("A".into(), 1.), ("B".into(), -1.)].into();
+    c.marcas = [("A".into(), 100.), ("B".into(), 100.)].into();
+    comun.marcas.insert("A".into(), (T, 1.));
+    comun.marcas.insert("B".into(), (T, 100.));
+    assert!(!comun.alerta_diaria(&c, T, 40.));
+    comun.marcas.insert("A".into(), (T, 95.));
+    comun.marcas.insert("B".into(), (T, 105.));
+    assert!(!comun.alerta_diaria(&c, T, 40.));
+    comun.marcas.insert("B".into(), (T, 106.));
+    assert!(comun.alerta_diaria(&c, T, 40.));
+    drop(comun);
+    // La consulta se adelanta, pero sólo el saldo confirmado mueve la mesa.
+    for (saldo, cantidad) in [(50., 0), (39., 1)] {
+        let mut m = motor();
+        m.freno = Some(0.20);
+        m.registro.diario.dia = Some(dia_utc(T));
+        m.registro.diario.inicio = Some(50.);
+        let pedidos = paso(&mut m, T, &cuenta(0.2, saldo), None);
+        assert_eq!(m.registro.diario.frenada, saldo < 40.);
+        if saldo < 40. {
+            assert_eq!(pedidos.len(), cantidad);
+            assert!(pedidos[0].no_abre() && pedidos[0].precio.is_none());
+            assert!(m.registro.diario.frenada);
+        }
+    }
+}
+
+#[test]
+fn flex_se_retira_antes_del_29_y_no_reabre_tras_division() {
+    let baja = 1_798_556_400_000_u64; // 29 de diciembre de 2026, 15 UTC
+    let mut info = cerrada::pruebas::info();
+    let mut comun = Comun::default();
+    comun.empresas = Some(Mapa::from([("FLEXUSDT".into(), true)]));
+    info["symbols"][0]["symbol"] = json!("FLEXUSDT");
+    info["symbols"][0]["deliveryDate"] = json!(baja);
+    let aprobada = unidad_empresa(&info["symbols"][0]);
+    comun.revision.calendario = Some(json!({"FLEXUSDT":{"unidad":aprobada}}));
+    comun.confirmar_empresas(&info).unwrap();
+    assert!(!comun.retirar_empresa("FLEXUSDT", baja - RETIRADA_MS));
+    assert!(comun.retirar_empresa("FLEXUSDT", baja - RETIRADA_MS + 1));
+    for evento in ["division_ms", "suspension_ms", "baja_ms"] {
+        let mut a = json!({"FLEXUSDT":{"unidad":aprobada}});
+        a["FLEXUSDT"][evento] = json!(baja - 2 * MS_POR_DIA_UTC);
+        comun.revision.calendario = Some(a);
+        comun.confirmar_empresas(&info).unwrap();
+        assert!(comun.retirar_empresa("FLEXUSDT", baja - 4 * MS_POR_DIA_UTC));
+    }
+    comun.revision.calendario = Some(json!({"FLEXUSDT":{"unidad":aprobada}}));
+    info["symbols"][0]["status"] = json!("HALT");
+    comun.confirmar_empresas(&info).unwrap();
+    assert!(comun.retirar_empresa("FLEXUSDT", baja - 4 * MS_POR_DIA_UTC));
+    info["symbols"][0]["status"] = json!("TRADING");
+    info["symbols"][0]["contractSize"] = json!("2");
+    comun.confirmar_empresas(&info).unwrap();
+    assert!(comun.retirar_empresa("FLEXUSDT", baja - 4 * MS_POR_DIA_UTC));
+}
+
+#[test]
+fn una_ida_y_vuelta_entre_dos_listas_deja_aviso() {
+    let mut c = Comun::default();
+    c.empresas = Some(Mapa::new());
+    c.revision
+        .propias
+        .insert("propia".into(), (S.into(), Instant::now()));
+    c.revision.en_diario[1].insert("propia".into());
+    c.observar_orden(&json!({"c":"propia","s":S,"i":12,"q":"1","X":"NEW","z":"0"}));
+    assert!(!c.revision.bloquea());
+    c.observar_orden(&json!({"c":"otra","s":S,"X":"FILLED"}));
+    assert!(c.revision.bloquea());
+    c.revision.ultima = Some(Instant::now());
+    assert!(c.revision.bloquea());
+    // La nuestra, pero en otro contrato, tampoco es nuestra.
+    let mut c = Comun::default();
+    c.empresas = Some(Mapa::new());
+    c.revision
+        .propias
+        .insert("propia".into(), (S.into(), Instant::now()));
+    c.observar_orden(&json!({"c":"propia","s":"OTRAUSDT"}));
+    assert!(c.revision.bloquea());
+    // Y con nuestro nombre y otro número de orden, tampoco.
+    let mut c = Comun::default();
+    c.empresas = Some(Mapa::new());
+    c.revision
+        .propias
+        .insert("propia".into(), (S.into(), Instant::now()));
+    c.revision.en_diario[1].insert("propia".into());
+    for (numero, ajena) in [(12, false), (12, false), (13, true)] {
+        c.observar_orden(&json!({"c":"propia","s":S,"i":numero,"q":"1","X":"NEW","z":"0"}));
+        assert_eq!(c.revision.bloquea(), ajena, "{numero}");
+    }
+}
+
+/// Los casos que deben fallar: que una orden nuestra que acaba en la respuesta, o cuyo primer aviso llega el último, se tome
+/// por ajena y no se vuelva a abrir nada.
+#[tokio::test(start_paused = true)]
+async fn la_nuestra_que_acaba_antes_que_sus_avisos_no_se_toma_por_ajena() {
+    for (numero, ajena) in [(12, false), (13, true)] {
+        let mut b = plaza();
+        b.papel = Papel::Bolsa;
+        let (_, mut bolsa) = dos_motores(Some(14.));
+        b.estado_api = bolsa.comun.clone();
+        oido::abre(&bolsa.comun).empresas = Some(Mapa::from([(S.into(), true)]));
+        let p = decidir_en(&mut bolsa, T, &cuenta(0., 50.), &[(S, 0.1)]).remove(0);
+        let recuerda = |m: &Motor| oido::abre(&m.comun).revision.recordar(&m.registro, 1);
+        recuerda(&bolsa);
+        let id = format!("{}{}", oido::PREFIJO_BOLSA, p.id);
+        let (lado, q) = p.esperado.unwrap();
+        let fila = json!({"symbol":S,"clientOrderId":id,"orderId":12,"side":lado_api(lado),"origQty":q.to_string(),
+            "executedQty":q.to_string(),"status":"FILLED"});
+        let cola = b.respuestas.as_ref().unwrap();
+        cola.lock()
+            .unwrap()
+            .push_back((Metodo::Post, ORDEN, Ok(fila.to_string())));
+        let r = b.orden(&p).await;
+        assert!(
+            matches!(r, Ok(Respuesta::Parte { sigue: false, .. })),
+            "{r:?}"
+        );
+        bolsa.registro.pendientes.clear();
+        recuerda(&bolsa);
+        for (estado, z) in [
+            ("FILLED", q),
+            ("NEW", 0.),
+            ("PARTIALLY_FILLED", q / 2.),
+            ("FILLED", q),
+        ] {
+            oido::abre(&bolsa.comun).observar_orden(
+                &json!({"c":id,"s":S,"i":numero,"q":q.to_string(),"X":estado,
+                "z":z.to_string()}),
+            );
+            assert_eq!(
+                oido::abre(&bolsa.comun).revision.ajena,
+                ajena,
+                "{numero} {estado}"
+            );
+        }
+        // Acabada, otro final distinto sí es de otro.
+        oido::abre(&bolsa.comun)
+            .observar_orden(&json!({"c":id,"s":S,"i":12,"q":q.to_string(),"X":"CANCELED","z":"0"}));
+        assert!(oido::abre(&bolsa.comun).revision.ajena);
+    }
+}
+
+pub(super) fn armar(m: &mut Motor, s: &str) {
+    m.registro
+        .diario
+        .seguros
+        .entry(s.into())
+        .or_default()
+        .vence_reloj = Some(Instant::now() + Duration::from_secs(60));
+}
+
+#[test]
+pub(super) fn sin_reloj_solo_cierre() {
+    let (mut m, _) = dos_motores(Some(14.));
+    oido::abre(&m.comun).oscuras = Some(2.);
+    let c = cuenta(0., 50.);
+    assert!(decidir_en(&mut m, T, &c, &[(S, 0.6)]).is_empty());
+    armar(&mut m, S);
+    assert_eq!(decidir_en(&mut m, T + 1000, &c, &[(S, 0.6)]).len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+pub(super) async fn alto_no_espera_la_consulta_ajena() {
+    let mut m = motor();
+    let p = primero(&mut m);
+    m.respuesta(&p, acuse(&p, "NEW", 100., 0.75, 0.), 10);
+    let mut c = cuenta(0.15, INICIO);
+    c.posiciones.insert("B".into(), 1.);
+    oido::abre(&m.comun).oscuras = Some(2.);
+    assert_eq!(m.por_conciliar(&c).len(), 1);
+    let inicio = Instant::now();
+    for _ in m.consultas_previas(&c, true) {
+        tokio::time::sleep(Duration::from_secs(25)).await;
+    }
+    let mut pedidos = Vec::new();
+    m.liquidar(
+        T,
+        &c,
+        &Mapa::from([("B".into(), reglas_prueba())]),
+        &mut pedidos,
+    )
+    .unwrap();
+    assert_eq!(pedidos[0].simbolo, "B");
+    assert_eq!(inicio.elapsed(), Duration::ZERO);
+}
+
+#[tokio::test]
+async fn unidad_tras_dos_procesos() {
+    let mut info = cerrada::pruebas::info();
+    info["rateLimits"] = json!([]);
+    info["symbols"][0]["symbol"] = json!(S);
+    info["symbols"][0]["baseAsset"] = json!("BTC");
+    info["symbols"][0]["quantityPrecision"] = json!(2);
+    info["symbols"][0]["contractSize"] = json!("1");
+    if let Ok(tamano) = std::env::var("PRUEBA_TAMANO_103") {
+        info["symbols"][0]["contractSize"] = json!(tamano);
+        let b = plaza();
+        {
+            let mut c = oido::abre(&b.estado_api);
+            c.empresas = Some(Mapa::from([(S.into(), false)]));
+            c.revision.calendario = Some(comprobacion::calendario_firmado().unwrap_or(Value::Null));
+        }
+        responder(&b, INFO, Ok(info.to_string()));
+        b.contratos().await.unwrap();
+        let esperado = tamano == "1" && std::env::var_os("TG_CARTERA_CALENDARIO").is_some();
+        assert_eq!(
+            oido::abre(&b.estado_api).permitida(S),
+            esperado,
+            "unidad sin aprobar tras reinicio"
+        );
+        return;
+    }
+    let ruta = std::env::temp_dir().join(format!(
+        "prueba-unidad-{}-{:?}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let datos = json!({(S):{"unidad":unidad_empresa(&info["symbols"][0])}}).to_string();
+    std::io::Write::write_all(
+        &mut std::fs::File::create_new(&ruta).unwrap(),
+        datos.as_bytes(),
+    )
+    .unwrap();
+    for (tamano, firmado) in [("1", false), ("1", true), ("2", true)] {
+        let mut hijo = std::process::Command::new(std::env::current_exe().unwrap());
+        hijo.args(["unidad_tras_dos_procesos", "--test-threads=1"])
+            .env("PRUEBA_TAMANO_103", tamano)
+            .env_remove("TG_CARTERA_CALENDARIO")
+            .env_remove("TG_CARTERA_CALENDARIO_SHA256");
+        if firmado {
+            hijo.env("TG_CARTERA_CALENDARIO", &ruta).env(
+                "TG_CARTERA_CALENDARIO_SHA256",
+                crate::model_manifest::sha256_hex(datos.as_bytes()),
+            );
+        }
+        assert!(
+            hijo.status().unwrap().success(),
+            "falló el proceso con tamaño {tamano}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn la_lista_real_contradice_una_confirmacion_previa() {
+    let b = plaza();
+    {
+        let mut comun = oido::abre(&b.estado_api);
+        comun.oscuras = Some(2.);
+        comun
+            .coberturas
+            .insert(S.into(), Mapa::from([("id".into(), (95., 10))]));
+        assert!(comun.cubierta(S, 1., 11));
+    }
+    responder(&b, CONDICIONALES, Ok("[]".into()));
+    b.privada(CONDICIONALES).await.unwrap();
+    assert!(!oido::abre(&b.estado_api).cubierta(S, 1., 12));
+}
+
+#[tokio::test(start_paused = true)]
+async fn cero_usdt_por_canal_impide_abrir_con_usdc() {
+    let b = plaza_con_catalogo(json!({"symbols":[{"symbol":"ETHUSDT"},{"symbol":"ETHUSDC"}]}));
+    let mut foto: Value = serde_json::from_str(&red("0.3", "1").unwrap()).unwrap();
+    foto["assets"].as_array_mut().unwrap().push(json!({
+        "asset":"USDC","walletBalance":"50","unrealizedProfit":"0"}));
+    responder(&b, CUENTA, Ok(foto.to_string()));
+    assert!(!b.cuenta(false).await.unwrap().solo_cierre);
+    b.actualizar(&json!({"E":T+1,"T":T,"a":{"B":[{"a":"USDT","wb":"0"}]}}))
+        .unwrap();
+    let c = b.cuenta(false).await.unwrap();
+    assert_eq!(c.patrimonio, 50.);
+    assert!(c.solo_cierre);
 }

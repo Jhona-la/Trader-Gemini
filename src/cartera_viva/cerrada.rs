@@ -269,8 +269,10 @@ impl Ajustes {
             gana: manda.gana,
             por_nota: manda.por_nota,
             a_medias: manda.completa,
-            // Con más de media hora, los que abren en su propia bolsa siguen entrando: a los demás los para `por_abrir`
+            // En la última media hora no entra nadie, o en menos si la regla pide menos. Antes de eso, a los que no abren en su propia
+            // bolsa los para `por_abrir`
             antes: manda.antes.min(30),
+            con_ella: manda.con_ella,
             inclina: manda.inclina,
             familias: Vec::new(),
         })
@@ -366,9 +368,33 @@ pub(super) struct Vivo {
 }
 
 impl Vivo {
+    fn veto_nuevo(&self, s: &str, ahora: u64) -> Option<bool> {
+        let r = self.ajustes.resultados.as_ref()?;
+        if !self.abierta() && !(self.asia.is_some() && self.abre_su_bolsa(s, ahora)) {
+            return None;
+        }
+        r.calla(s, ahora)
+            .filter(|&v| r.calla(s, self.mirado) != Some(v))
+    }
+
+    pub(super) fn aplicar_vetos(&self, ronda: &mut Ronda, ahora: u64) {
+        for (i, s) in ronda.nombres.iter().enumerate() {
+            match self.veto_nuevo(s, ahora) {
+                Some(false) => ronda.mesa.retirar_contrato(i),
+                Some(true) => ronda.mesa.no_abre(i),
+                None => {}
+            }
+        }
+    }
+
     /// ¿Toca volver a mirar los precios?
     pub(super) fn toca(&self, ahora: u64) -> bool {
         self.mirado / self.cada() != ahora / self.cada()
+            || self.ajustes.resultados.is_some()
+                && self
+                    .nombres
+                    .iter()
+                    .any(|s| self.veto_nuevo(s, ahora).is_some())
     }
 
     /// Cada cuánto se decide, en milisegundos.
@@ -525,9 +551,11 @@ impl Vivo {
         x.abs() > self.manda.nota && ahora.saturating_sub(v.1) >= self.manda.senal * MINUTO_MS
     }
 
-    /// Entre semana, ¿está Nueva York abierta o a punto de abrir? Entonces no se abre nada.
+    /// Entre semana, ¿está Nueva York abierta o a punto de abrir? Entonces no se abre nada, menos a las horas en que la regla deja
+    /// entrar a lo que más promete: a los demás los para [`bolsa_abierta::Dia::pesos_por_riesgo`].
     pub(super) fn por_abrir(&self, ahora: u64) -> bool {
-        self.abierta() && bolsa_abierta::por_abrir(ahora, self.manda.antes)
+        let deja = self.manda.con_ella.is_some() && bolsa_abierta::con_ella(ahora);
+        self.abierta() && !deja && bolsa_abierta::por_abrir(ahora, self.manda.antes)
     }
 
     /// Si en ese contrato manda ahora lo que se espera al abrir su bolsa, y no su nota de siempre.
@@ -577,12 +605,23 @@ impl Vivo {
         let mut mantenimiento = 0.0;
         // Con la bolsa abierta, lo más que va a cada lado, y lo que ya va: también lo que se lleva de los que esta hora no tienen
         // velas, que no están en la lista
+        let mut fuera = 0.0;
         let mut lados = Lados::default();
         if let (Regla::Abierta(dia, _), Some(x)) = (&self.regla, self.manda.lado) {
             (lados.juntos, lados.tope) = (dia.con_todos(), Some(x / veces));
         }
         for (s, q) in &cuenta.posiciones {
             let i = self.nombres.iter().position(|x| x == s);
+            if i.is_none() && *q != 0.0 {
+                // Sin precio ni marca, lo que dice Binance que ocupa; y si tampoco, todo
+                let precio = valen.get(s).or_else(|| cuenta.marcas.get(s));
+                let ocupa = cuenta.iniciales.get(s).copied().unwrap_or_default();
+                let vale = match precio.filter(|p| p.is_finite() && **p > 0.0) {
+                    Some(p) => q.abs() * p,
+                    None => ocupa * cuenta.palanca(s, 0.0),
+                };
+                fuera += if vale > 0.0 { vale } else { total * 1.05 };
+            }
             let i = i.unwrap_or(self.nombres.len());
             let Some(precio) = valen.get(s) else {
                 // Sin precio este minuto, lo que dice Binance que ocupa
@@ -864,7 +903,7 @@ impl Vivo {
         }
         // Redondear al lote más cercano puede pasar del total: un poco, y no más. Con la bolsa abierta ocupa su sitio lo que
         // se lleva, y con ella cerrada, lo que se va a quedar
-        let mut bruto = 1.05 * total;
+        let mut bruto = 1.05 * total - fuera;
         for (hay, p) in lleva.iter().zip(&pesos) {
             let queda = match self.abierta() {
                 true => hay.abs(),
@@ -1706,6 +1745,21 @@ pub(super) mod pruebas {
         assert_eq!(c.palanca(s, 21.0), 10.0);
         assert_eq!(c.palanca("C18USDT", 19.0), 20.0);
         assert_eq!(c.palanca("SINTRAMOS", 10.0), 5.0);
+    }
+
+    #[test]
+    fn sin_velas_tambien_ocupa_bruto() {
+        let (v, mut mirada, reglas) = escenario(0.28);
+        let mut c = con_palanca(20, 1000.0);
+        c.posiciones.insert("ANTERIOR".into(), 7.4);
+        c.palancas.insert("ANTERIOR".into(), 20);
+        Arc::make_mut(&mut c.tramos)
+            .extend(tramos_simulados(["ANTERIOR".into()], 20, 1000.0).unwrap());
+        mirada.precios.insert("ANTERIOR".into(), 100.0);
+        let q = v
+            .pesos(&mirada, v.mirado, &c, &reglas, &mut Memoria::default())
+            .unwrap();
+        assert!(q.pesos.values().all(|p| p.0 == 0.0));
     }
 
     #[test]

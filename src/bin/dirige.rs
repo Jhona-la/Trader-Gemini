@@ -141,17 +141,18 @@ fn preparar(lista: &mut [Escalon], noche: bool, quita: &[String]) -> Resultado<(
     let suben = lista.windows(2).all(|p| p[0].desde < p[1].desde);
     let cero = lista.first().is_some_and(|e| e.desde == 0.0);
     exige(suben && cero, "escalones inválidos")?;
+    let mut nombres = std::collections::BTreeSet::new();
     for e in lista {
         let escala = 3.0 * e.dispersion;
         let valida = !e.reglas.is_empty() && escala > 0.0 && escala.is_finite();
         exige(valida, "lista o dispersión inválida")?;
-        for (i, r) in e.reglas.iter().enumerate() {
+        for r in &e.reglas {
             let texto = r.texto.get();
             let id = &r.id;
             let bien = admite(texto, e.desde, noche, quita)
                 && !id.trim().is_empty()
                 && !id.contains([';', '\n', '\r', '|'])
-                && e.reglas[..i].iter().all(|otra| otra.id != *id)
+                && nombres.insert(id.clone())
                 && texto.starts_with('{')
                 && serde_json::from_str::<Texto>(texto)?.desde == e.desde
                 && (0.0..1.0).contains(&r.suerte)
@@ -685,6 +686,21 @@ mod pruebas {
         let mut c = Caso::nuevo();
         c.args[4] = "689".into();
         c.rechaza("saldo ≤ pico");
+    }
+
+    #[test]
+    fn un_nombre_no_identifica_dos_escalones() {
+        let mut l: Libro = serde_json::from_str(LIBRO).unwrap();
+        assert!(
+            preparar(&mut l.noche, true, &l.quita).is_ok(),
+            "se rechazaron nombres distintos"
+        );
+        let id = l.noche[0].reglas[0].id.clone();
+        l.noche[1].reglas[0].id = id;
+        assert!(
+            preparar(&mut l.noche, true, &l.quita).is_err(),
+            "nombre ambiguo entre escalones"
+        );
     }
 
     #[test]

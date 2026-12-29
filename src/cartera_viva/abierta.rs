@@ -1822,6 +1822,20 @@ mod pruebas {
         }
     }
 
+    #[tokio::test]
+    async fn el_veto_empieza_aunque_falte_la_foto_siguiente() {
+        let de = T + 30 * MINUTO_MS + 5_000;
+        let datos = json!({"C04USDT": [[de, de + HORA_MS]]});
+        let ajustes = Ajustes {
+            resultados: Resultados::lee(datos.to_string().as_bytes()).map(Arc::new),
+            cada_semana: MINUTO_MS,
+            ..con_semana()
+        };
+        let (o, ..) = al_minuto(&ajustes).await;
+        assert!(!o.toca(T + 4_999));
+        assert!(o.toca(T + 5_000));
+    }
+
     /// El caso que debe fallar: con la nota más alta del día, y su empresa a punto de dar resultados, se compra igual. Cuando
     /// lo que pasa es que abre su bolsa, tampoco se compra, pero lo que ya se lleva se queda.
     #[tokio::test]
@@ -3385,6 +3399,17 @@ mod pruebas {
         ));
     }
 
+    #[tokio::test]
+    async fn no_se_repone_con_el_capital_anterior_a_la_caducidad() {
+        let mut ajustes = con_regla(json!({}));
+        let datos = json!({"caduca": T + 5_000, "reglas": [{}]});
+        ajustes.repartidor = Repartidor::lee(datos.to_string().as_bytes()).map(Arc::new);
+        let (o, ..) = al_minuto(&ajustes).await;
+        assert!(o.abre(T + 4_999));
+        assert!(!o.abre(T + 5_000));
+        assert!(!o.abre(T + 5_001));
+    }
+
     /// El lunes a las 02:00 UTC faltan once horas y media para que abra Nueva York. El caso que debe fallar: que se siga entrando
     /// cuando ya está cerca, o que con cero minutos la última media hora siga cerrada.
     #[tokio::test]
@@ -3405,8 +3430,22 @@ mod pruebas {
                 "{antes} {minuto}"
             );
             let reparto = v.reparto(1_000.0, Some(&v.manda)).unwrap();
-            assert_eq!(reparto.antes, antes.min(30));
+            assert_eq!((reparto.antes, reparto.con_ella), (antes.min(30), None));
         }
+        // Y con ella abierta, de once a tres, si la regla lo pide
+        let (o, ..) = al_minuto(&con_regla(json!({ "con_ella": 20 }))).await;
+        let v = o.vivo.as_ref().unwrap();
+        for (minuto, entra) in [
+            (690, false),
+            (779, false),
+            (780, true),
+            (1_019, true),
+            (1_020, false),
+        ] {
+            assert_eq!(!v.por_abrir(T + minuto * MINUTO_MS), entra, "{minuto}");
+        }
+        let reparto = v.reparto(1_000.0, Some(&v.manda)).unwrap();
+        assert_eq!(reparto.con_ella, Some(20.0));
     }
 
     /// Con sitio para un contrato y uno que se lleva. El caso que debe fallar: que el que se aguanta sin orden puesta le quite el

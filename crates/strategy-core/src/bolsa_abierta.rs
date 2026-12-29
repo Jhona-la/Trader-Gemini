@@ -15,8 +15,8 @@
 //! [`Dia::pesos`] le suma los minutos de los dos últimos días, y se puede llamar tantas veces como se quiera.
 
 use crate::bolsa_cerrada::{
-    cambios, con_todos, con_tope, cuentas, en_nueva_york, reparto, Contado, Dentro, Reparto, Serie,
-    ANTES, DIA_MS, HORAS, MINUTO_MS, ORDEN, SALTO,
+    cambios, con_todos, con_tope, cuentas, en_nueva_york, media_sesion, reparto, Contado, Dentro,
+    Reparto, Serie, ANTES, DIA_MS, HORAS, MINUTO_MS, ORDEN, SALTO,
 };
 use crate::bosque::{Bosque, Lector};
 
@@ -38,6 +38,11 @@ pub fn negocia(ms: u64) -> bool {
 pub fn por_abrir(ms: u64, antes: u64) -> bool {
     const ABRE: u64 = 9 * 60 + 30;
     (ABRE - antes.min(ABRE)..NEGOCIA.end).contains(&en_nueva_york(ms))
+}
+/// ¿Está abierta Nueva York desde hace hora y media, y falta más de una hora para que cierre? De once a tres. Al abrir y al cerrar
+/// los precios van a donde manda otra gente. Los días que cierra a la una, a ninguna hora.
+pub fn con_ella(ms: u64) -> bool {
+    (11 * 60..15 * 60).contains(&en_nueva_york(ms)) && !media_sesion(ms)
 }
 /// Cuando una acción se parte, o junta varias en una, Binance cambia el contrato de unidad: el precio salta, y durante un rato el
 /// suyo y el del índice no hablan de lo mismo. A los tantos minutos se suelta lo que hubiera. Antes no se toca, y no se vuelve a
@@ -792,7 +797,8 @@ impl Dia {
     /// si eso no se aprendió, para el de más nota por lo que se mueve (PREREGISTRO_A_QUIEN_DARLE_EL_SITIO.md): hasta su tope,
     /// después para el siguiente, y así hasta llenar el total. Al que no ganaría nada no se le abre ni se le completa. No
     /// entra el que inclinaría la cartera más de la cuenta si sólo se llenaran las entradas de su lado, ni el que acaba de tener
-    /// una noticia. No es un tope de lo inclinada que puede quedar: si además salen a la vez los del otro lado, se inclina más.
+    /// una noticia. Con Nueva York abierta no entra ninguno, y si se pide ([`Reparto::con_ella`]), a unas horas sólo los que más
+    /// prometen: PREREGISTRO_LOS_LUNES_Y_LOS_VIERNES_ANEXO_2.md. No es un tope de lo inclinada que puede quedar: si además salen a la vez los del otro lado, se inclina más.
     /// Contarlos se probó y no pasó: PREREGISTRO_EL_FRENO_CONTANDO_LAS_SALIDAS.md. `viejos`, los que se llevan desde hace una hora. `llega`, si su tope da para su orden más
     /// pequeña. Devuelve también los que entran o se completan, del que más promete al que menos. Reglas y exámenes:
     /// PREREGISTRO_CADA_CONTRATO_LO_SUYO_ENTRE_SEMANA.md y PREREGISTRO_HASTA_DONDE_ARRIESGAR_ENTRE_SEMANA.md (26 dic 2026).
@@ -811,7 +817,10 @@ impl Dia {
             return None;
         }
         let abre = !por_abrir(ahora_ms, reparto.antes);
-        let entra = |c: &Contado| abre && llega[c.i] && c.mueve < GRANDE;
+        let tarde = reparto.con_ella.filter(|_| con_ella(ahora_ms));
+        let vale =
+            |c: &Contado| matches!(notas[c.i], Nota::Sitio(_, v) if tarde.is_some_and(|x| v > x));
+        let entra = |c: &Contado| (abre || vale(c)) && llega[c.i] && c.mueve < GRANDE;
         // A quién primero, y con cero o menos no entra
         let primero = |c: &Contado| match notas[c.i] {
             Nota::Sitio(_, vale) => vale,
@@ -1157,6 +1166,7 @@ mod pruebas {
         por_nota: GANA[0],
         a_medias: A_MEDIAS,
         antes: 30,
+        con_ella: None,
         inclina: DE_GOLPE,
         familias: Vec::new(),
     };
@@ -1188,6 +1198,58 @@ mod pruebas {
                 let t = dia + minuto * MINUTO_MS;
                 assert_eq!(por_abrir(t, 30), negocia(t), "{dia} {minuto}");
             }
+        }
+    }
+
+    /// De once a tres en Nueva York, y sólo el que promete más de veinte. El caso que debe fallar: que entre cualquiera, que entre
+    /// alguno cerca de la campana o del cierre, o que sin pedirlo entre el que más promete.
+    #[test]
+    fn con_nueva_york_abierta_entra_lo_que_mas_promete_si_se_pide() {
+        let mut d = sueltos();
+        d.contratos[3].mueve = GRANDE;
+        let mut notas = puntos(&[0.0; N]);
+        notas[0] = Nota::Sitio(30.0, 20.1);
+        notas[1] = Nota::Sitio(30.0, 20.0);
+        notas[2] = Nota::Puntos(90.0);
+        notas[3] = Nota::Sitio(30.0, 90.0);
+        // 14 de septiembre y 14 de diciembre de 2026: las doce de la noche en Nueva York
+        for noche in [1_789_358_400_000, 1_797_224_400_000] {
+            for (hora, entran) in [
+                (8 * 60 + 59, vec![0, 1, 2]),
+                (9 * 60, vec![]),
+                (11 * 60 - 1, vec![]),
+                (11 * 60, vec![0]),
+                (15 * 60 - 1, vec![0]),
+                (15 * 60, vec![]),
+                (16 * 60 - 1, vec![]),
+                (16 * 60, vec![0, 1, 2]),
+            ] {
+                for pide in [None, Some(20.0)] {
+                    let r = Reparto {
+                        con_ella: pide,
+                        ..REPARTO
+                    };
+                    let ahora = noche + hora * MINUTO_MS;
+                    let (p, _) = d
+                        .pesos_por_riesgo(&notas, ahora, &[0.0; N], &[true; N], &[false; N], &r)
+                        .unwrap();
+                    let hay: Vec<_> = (0..N).filter(|i| p[*i].peso > 0.0).collect();
+                    let negocia = (9 * 60..16 * 60).contains(&hora);
+                    let espera = if pide.is_none() && negocia {
+                        &[][..]
+                    } else {
+                        &entran
+                    };
+                    assert_eq!(hay, espera, "{noche} {hora} {pide:?}");
+                }
+            }
+        }
+        // El 27 de noviembre de 2026 se cierra a la una, y a las doce ya falta menos de una hora
+        for minuto in 0..24 * 60 {
+            assert!(
+                !con_ella(1_795_755_600_000 + minuto * MINUTO_MS),
+                "{minuto}"
+            );
         }
     }
 

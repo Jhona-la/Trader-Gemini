@@ -24,12 +24,13 @@ const ENTRE_UNO_Y_OTRO: Duration = Duration::from_millis(250);
 
 /// El precio de un contrato, el de su acción, los dos de su libro y el número del último trato. Cero, si no se sabe.
 #[derive(Default)]
-struct Ficha([AtomicU64; 5], [AtomicU64; 4], Mutex<()>);
+struct Ficha([AtomicU64; 6], [AtomicU64; 4], Mutex<()>);
 const PRECIO: usize = 0;
 const INDICE: usize = 1;
 const COMPRA: usize = 2;
 const VENTA: usize = 3;
 const TRATO: usize = 4;
+const SECUENCIA_LIBRO: usize = 5;
 /// Lo que llega por cada ruta.
 const TRAE: [[usize; 2]; 2] = [[PRECIO, INDICE], [COMPRA, VENTA]];
 
@@ -59,6 +60,7 @@ struct Oido {
     /// Mensajes y letras que han llegado por cada ruta, y la hora que puso Binance en el último índice.
     llegan: [[AtomicU64; 2]; 2],
     con_datos: [AtomicBool; 2],
+    eventos_indice: Mapa<AtomicU64>,
     del_indice: AtomicU64,
 }
 
@@ -75,6 +77,10 @@ impl Oido {
             completo: AtomicBool::new(false),
             llegan: Default::default(),
             con_datos: Default::default(),
+            eventos_indice: nombres
+                .iter()
+                .map(|s| ((*s).to_owned(), AtomicU64::new(0)))
+                .collect(),
             del_indice: AtomicU64::new(0),
         }
     }
@@ -105,6 +111,17 @@ impl Oido {
             let _turno = abre(&f.2);
             TRAE[ruta].iter().for_each(|c| f.1[*c].store(0, Relaxed));
             TRAE[ruta].iter().for_each(|c| f.0[*c].store(0, Relaxed));
+            if ruta == 0 {
+                f.0[TRATO].store(0, Relaxed);
+            }
+            if ruta == 1 {
+                f.0[SECUENCIA_LIBRO].store(0, Relaxed);
+            }
+        }
+        // Lo que venga ahora vale aunque Binance haya vuelto a empezar la cuenta
+        if ruta == 0 {
+            let e = self.eventos_indice.values();
+            e.for_each(|x| x.store(0, Relaxed));
         }
         self.hablan[ruta].store(self.hora(), Relaxed);
     }
@@ -148,7 +165,7 @@ impl Oido {
         let mut cambia = false;
         let mut pon = |cual: usize, clave: &str| {
             if let Ok(x) = numero(&v[clave]) {
-                if x.is_finite() && x >= 0.0 {
+                if x.is_finite() && (x > 0.0 || x == 0.0 && TRAE[1].contains(&cual)) {
                     ficha.1[cual].store(self.hora(), Relaxed);
                 }
                 ficha.pon(cual, x);
@@ -168,10 +185,24 @@ impl Oido {
                 }
             }
             Some("markPriceUpdate") => {
+                // Un índice inválido no puede consumir la hora del válido.
+                if !numero(&v["i"]).is_ok_and(|x| x.is_finite() && x > 0.) {
+                    return true;
+                }
+                if let Some(t) = v["E"].as_u64() {
+                    if self.eventos_indice[s].fetch_max(t, Relaxed) >= t {
+                        return true;
+                    }
+                }
                 pon(INDICE, "i");
                 self.del_indice.store(v["E"].as_u64().unwrap_or(0), Relaxed);
             }
             Some("bookTicker") => {
+                if let Some(u) = v["u"].as_u64() {
+                    if ficha.0[SECUENCIA_LIBRO].fetch_max(u, Relaxed) > u {
+                        return true;
+                    }
+                }
                 pon(COMPRA, "b");
                 pon(VENTA, "a");
             }
@@ -181,8 +212,10 @@ impl Oido {
         if cambia && self.vale() {
             let mut cambios = abre(&self.cambios);
             if let Some(tx) = cambios.as_ref() {
-                let [p, i, c, v] =
-                    [PRECIO, INDICE, COMPRA, VENTA].map(|k| ficha.lee(k).unwrap_or(f64::NAN));
+                let [p, i, c, v] = [PRECIO, INDICE, COMPRA, VENTA].map(|k| {
+                    let x = ficha.lee(k).filter(|_| k != INDICE || self.al_dia(ficha));
+                    x.unwrap_or(f64::NAN)
+                });
                 // Si no da tiempo a mirarlos no se deja de escuchar: se corta la serie, y se rehace con la foto entera.
                 if tx.try_send((llego, s.clone(), p, i, (c, v))).is_err() {
                     *cambios = None;
@@ -217,6 +250,12 @@ impl Oido {
 
     fn vale(&self) -> bool {
         self.completo.load(Relaxed) && self.hablan_las_dos()
+    }
+
+    /// ¿Es de hace dos segundos como mucho el índice de ese contrato?
+    fn al_dia(&self, f: &Ficha) -> bool {
+        let t = f.1[INDICE].load(Relaxed);
+        t != 0 && self.hora().saturating_sub(t) <= 2_000
     }
 
     fn mirada(&self) -> Option<Mirada> {
@@ -398,7 +437,10 @@ impl Canal {
     pub(super) fn sigue_precios(&self, anterior: Option<Cambios>) -> Option<(Mirada, Cambios)> {
         let o = self.oido()?;
         let mut salida = abre(&o.cambios);
-        let m = o.mirada()?;
+        let mut m = o.mirada()?;
+        // El índice llega cada segundo: con más de dos no vale tampoco aquí.
+        m.indices
+            .retain(|s, _| (o.fichas.get(s)).is_some_and(|f| o.al_dia(f)));
         if let Some(rx) = anterior.filter(|rx| !rx.is_closed()) {
             return Some((m, rx));
         }
@@ -565,6 +607,9 @@ pub(super) struct Privada {
     voz: Option<Instant>,
     foto: Option<(Instant, Cuenta)>,
     importes: Mapa<f64>,
+    inicio_rest: u64,
+    /// Cuándo se pidió la foto que se tiene. La siguiente puede estar pedida y no llegar nunca.
+    desde: u64,
     marca: (u64, u64),
     leyendo: bool,
     adelantar: bool,
@@ -596,6 +641,7 @@ impl Privada {
                 return Some(c.clone());
             }
         }
+        self.inicio_rest = inicio;
         (self.leyendo, self.marca) = (true, self.marca.max((inicio, 0)));
         None
     }
@@ -624,6 +670,7 @@ impl Privada {
             }
         }
         (self.importes, self.foto) = (bases, Some((Instant::now(), c.clone())));
+        self.desde = self.inicio_rest;
         Ok(())
     }
 }
@@ -667,12 +714,15 @@ impl Testnet {
                         let mut v: Value = serde_json::from_str(&texto).ok()?;
                         match v["e"].as_str()? {
                             "ORDER_TRADE_UPDATE" => {
+                                // Antes de filtrar por motor, incluso si ya se ejecutó entera.
+                                abre(&self.estado_api).observar_orden(&v["o"]);
                                 if self.papel == Papel::Monedas {
                                     let s = self.en_usdc().ok()?.interno(v["o"]["s"].as_str()?)?;
                                     v["o"]["s"] = s.into();
                                 }
                                 tx.send(v).await.ok()?;
                             }
+                            "ALGO_UPDATE" => { abre(&self.estado_api).aviso_parada(&v["o"]); continue; },
                             "ACCOUNT_UPDATE" => self.actualizar(&v).ok()?,
                             "listenKeyExpired" => return None,
                             _ => continue,
@@ -693,6 +743,13 @@ impl Testnet {
         let t = marca(v).ok_or("sin hora")?;
         // Dos avisos distintos pueden traer la misma hora: van en orden, y lo que dicen es lo que hay, no lo que cambia
         if t < e.marca {
+            // Un aviso parcial de otro contrato no cubre el cambio atrasado.
+            if t.0 >= e.desde {
+                e.foto = None;
+            }
+            if t.0 >= e.inicio_rest {
+                e.leyendo = false;
+            }
             return Ok(());
         }
         (e.marca, e.leyendo) = (t, false);
@@ -706,6 +763,7 @@ impl Testnet {
                 if saldo < 0.0 {
                     return Err("saldo negativo".into());
                 }
+                c.solo_cierre |= f["a"] == "USDT" && saldo == 0.0;
                 c.patrimonio += saldo - std::mem::replace(x, saldo);
             }
         }
@@ -713,6 +771,7 @@ impl Testnet {
             let s = f["s"].as_str().ok_or("sin símbolo")?;
             if s.ends_with("USDT") || (s.ends_with("USDC") && e.importes.contains_key("USDC")) {
                 let clave = format!("{}{}", f["s"], f["ps"]);
+                c.actualizar_riesgo(s, &f["ps"], &f["pa"], &f["ep"], &f["up"], &Value::Null);
                 let up = numero(&f["up"])?;
                 c.patrimonio += up - e.importes.insert(clave, up).unwrap_or_default();
             }
@@ -800,6 +859,65 @@ impl Motor {
 mod pruebas_privadas {
     use super::*;
     use tokio_tungstenite::tungstenite::protocol::Role;
+
+    #[tokio::test(start_paused = true)]
+    async fn repetida_por_el_canal_privado() {
+        let (a, b) = tokio::io::duplex(8192);
+        let cliente = WebSocketStream::from_raw_socket(a, Role::Client, None).await;
+        let mut servidor = WebSocketStream::from_raw_socket(b, Role::Server, None).await;
+        let mut bolsa = Testnet::nueva("simulada", "simulado").unwrap();
+        bolsa.canal = Some(Canal::default());
+        let mut registro = Registro {
+            cuenta: "simulada".into(),
+            diario: Diario::default(),
+            siguiente: 8,
+            pendientes: Abiertas::from([(7, "BTCUSDT".into())]),
+        };
+        {
+            let mut c = abre(&bolsa.estado_api);
+            c.empresas = Some(Mapa::new());
+            c.revision.recordar(&registro, 1);
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let prueba = async {
+            let mut aviso = serde_json::json!({"e":"ORDER_TRADE_UPDATE","E":102,"T":101,
+                "o":{"s":"BTCUSDT","c":"bolsa-v1-7","i":12,"X":"FILLED","S":"BUY","z":"0.1","q":"0.1"}});
+            for paso in 0..3 {
+                if paso == 1 {
+                    registro.pendientes.clear();
+                    abre(&bolsa.estado_api).revision.recordar(&registro, 1);
+                    for _ in 0..10 {
+                        tokio::time::advance(Duration::from_secs(1)).await;
+                        assert!(matches!(servidor.next().await, Some(Ok(Message::Ping(_)))));
+                        servidor.flush().await.unwrap();
+                    }
+                }
+                if paso == 2 {
+                    aviso["o"]["i"] = 13.into();
+                    aviso["o"]["q"] = "2".into();
+                    aviso["o"]["z"] = "2".into();
+                    aviso["T"] = 10101.into();
+                    aviso["E"] = 10102.into();
+                }
+                servidor
+                    .send(Message::Text(aviso.to_string()))
+                    .await
+                    .unwrap();
+                rx.recv().await.unwrap();
+                assert_eq!(
+                    abre(&bolsa.estado_api).revision.bloquea(),
+                    paso == 2,
+                    "identidad incorrecta en aviso {paso}"
+                );
+            }
+            servidor
+                .send(Message::Text(r#"{"e":"listenKeyExpired"}"#.into()))
+                .await
+                .unwrap();
+        };
+        let mut espera = EsperaReconexion::usuario();
+        tokio::join!(bolsa.recibir(cliente, &tx, &mut espera), prueba);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn la_conexion_quieta_se_sondea_y_la_caducada_se_cierra() {
@@ -987,6 +1105,29 @@ mod pruebas {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn quien_sigue_los_precios_tampoco_usa_un_indice_viejo() {
+        let c = Canal::falso(&mirada(7., 8., (9., 10.)));
+        tokio::time::advance(Duration::from_millis(2_000)).await;
+        let (m, mut cola) = c.sigue_precios(None).unwrap();
+        assert_eq!(m.indices[T], 8.);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        c.inyecta(json!({"e":"aggTrade","s":T,"a":10,"p":"9"}));
+        assert!(cola.try_recv().unwrap().3.is_nan());
+        let (m, _) = c.sigue_precios(None).unwrap();
+        assert!(m.indices.is_empty() && m.precios[T] == 9.);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn un_cero_no_renueva_un_indice_caducado() {
+        let mut m = mirada(7., 8., (9., 10.));
+        m.precios.remove("QUIETOUSDT");
+        let c = Canal::falso(&m);
+        tokio::time::advance(Duration::from_millis(2001)).await;
+        c.inyecta(json!({"e":"markPriceUpdate","s":T,"i":"0"}));
+        assert!(!c.reciente().unwrap().0.indices.contains_key(T));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn el_indice_caduca_a_los_dos_segundos_y_lo_que_solo_llega_al_cambiar_no() {
         let mut inicial = mirada(7., 8., (9., 10.));
         inicial.precios.remove("QUIETOUSDT");
@@ -1089,6 +1230,58 @@ mod pruebas {
         assert_eq!(o.mirada().unwrap().indices[T], 400.25);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn el_trato_reinicia_solo_con_su_ruta() {
+        let o = abierto();
+        o.rellena(&mirada(7., 8., (9., 10.)));
+        assert!(o.recibe(0, TRATO));
+        let otro = TRATO
+            .replace("5933014", "5")
+            .replace("401.10", "405.10")
+            .replace("123456785", "123456795")
+            .replace("123456789", "123456799");
+        o.abre(1);
+        o.rellena(&mirada(7., 8., (9., 10.)));
+        assert!(o.recibe(0, &otro));
+        assert_eq!(o.mirada().unwrap().precios[T], 401.10);
+        o.abre(0);
+        o.rellena(&mirada(7., 8., (9., 10.)));
+        assert!(o.recibe(0, &otro));
+        assert_eq!(o.mirada().unwrap().precios[T], 405.10);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cero_no_consume_el_sello_del_indice_valido() {
+        let o = abierto();
+        o.rellena(&mirada(7., 8., (9., 10.)));
+        assert!(o.recibe(0, &INDICE_DE.replace("400.25", "0")));
+        assert!(o.recibe(0, INDICE_DE));
+        assert_eq!(o.mirada().unwrap().indices[T], 400.25);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn un_libro_atrasado_no_estrecha_el_hueco() {
+        let o = abierto();
+        o.rellena(&mirada(7., 8., (9., 10.)));
+        let nuevo = LIBRO
+            .replace("400900217", "400900218")
+            .replace("401.20", "405.20");
+        assert!(o.recibe(1, &nuevo) && o.recibe(1, LIBRO));
+        assert_eq!(o.mirada().unwrap().libros[T], (401., 405.20));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tras_un_corte_el_libro_puede_volver_a_empezar_su_cuenta() {
+        let o = abierto();
+        o.rellena(&mirada(7., 8., (9., 10.)));
+        assert!(o.recibe(1, LIBRO));
+        o.abre(1);
+        o.rellena(&mirada(7., 8., (9., 10.)));
+        let otro = LIBRO.replace("400900217", "5").replace("401.20", "405.20");
+        assert!(o.recibe(1, &otro));
+        assert_eq!(o.mirada().unwrap().libros[T], (401., 405.20));
+    }
+
     /// El caso que debe fallar: que un lado que llega vacío deje el precio de antes. Lo vio el revisor de GitHub.
     #[tokio::test(start_paused = true)]
     async fn un_lado_del_libro_que_llega_vacio_se_olvida() {
@@ -1103,6 +1296,17 @@ mod pruebas {
         assert!(compra.is_nan() && venta == 401.20, "{compra} {venta}");
         assert!(o.recibe(1, LIBRO));
         assert_eq!(o.mirada().unwrap().libros[T], (401.00, 401.20));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn el_indice_atrasado_no_reemplaza_al_nuevo() {
+        let o = abierto();
+        o.rellena(&mirada(7., 8., (9., 10.)));
+        let nuevo = INDICE_DE
+            .replace("5380000", "5381000")
+            .replace("400.25", "405.25");
+        assert!(o.recibe(0, &nuevo) && o.recibe(0, INDICE_DE));
+        assert_eq!(o.mirada().unwrap().indices[T], 405.25);
     }
 
     #[tokio::test(start_paused = true)]

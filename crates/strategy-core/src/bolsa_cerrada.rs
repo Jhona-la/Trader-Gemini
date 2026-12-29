@@ -148,6 +148,14 @@ fn fiesta(dia: u64, de_todos: bool) -> bool {
     siempre || de_la_bolsa && !de_todos
 }
 
+/// ¿Cierra Nueva York ese día a la una? El viernes de Acción de Gracias, y las vísperas de Navidad y del 4 de julio, si se trabaja.
+pub(crate) fn media_sesion(ms: u64) -> bool {
+    let dia = dia_de_bolsa(ms);
+    let (_, mes, d) = fecha(dia);
+    let gracias = mes == 11 && (dia + 3) % 7 == 4 && (23..=29).contains(&d);
+    !cerrada(ms) && (gracias || matches!((mes, d), (7, 3) | (12, 24)))
+}
+
 /// ¿Está cerrada la bolsa de Nueva York a esa hora?
 pub fn cerrada(ms: u64) -> bool {
     let dia = dia_de_bolsa(ms);
@@ -354,6 +362,9 @@ pub struct Reparto {
     pub a_medias: f64,
     /// Con la bolsa abierta, los minutos antes de que abra Nueva York en que ya no entra ninguno. Lo normal, 30.
     pub antes: u64,
+    /// Con Nueva York abierta y lejos de la campana, los puntos básicos que tiene que prometer uno para entrar. Lo normal, nada: no
+    /// entra ninguno.
+    pub con_ella: Option<f64>,
     /// Lo más que se inclina hacia un lado, en partes del total. Lo normal, [`DE_GOLPE`].
     pub inclina: f64,
     /// Grupos con los índices de esta foto.
@@ -951,6 +962,23 @@ pub(crate) mod pruebas {
         assert_eq!(hay, son);
     }
 
+    /// Las que publica la bolsa: en 2027 el 3 de julio es sábado y el 24 de diciembre se guarda la Navidad.
+    #[test]
+    fn las_medias_sesiones_de_tres_anos() {
+        let hay: Vec<_> = (dia(2026, 1, 1)..=dia(2028, 12, 31))
+            .filter(|d| media_sesion(d * DIA_MS + 15 * HORA_MS))
+            .map(fecha)
+            .collect();
+        let son = [
+            (2026, 11, 27),
+            (2026, 12, 24),
+            (2027, 11, 26),
+            (2028, 7, 3),
+            (2028, 11, 24),
+        ];
+        assert_eq!(hay, son);
+    }
+
     #[test]
     fn de_viernes_a_domingo_en_invierno_y_en_verano() {
         for (primera, horas) in [
@@ -1498,6 +1526,7 @@ pub(crate) mod pruebas {
         gana: 10.0,
         por_nota: 2.0,
         a_medias: 0.25,
+        con_ella: None,
         antes: 30,
         inclina: DE_GOLPE,
         familias: Vec::new(),

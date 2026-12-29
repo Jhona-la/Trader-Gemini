@@ -13,6 +13,15 @@ struct Doble(Value);
 struct Apunta(Doble, Vec<(&'static str, Instant)>);
 
 impl Fuente for Apunta {
+    fn calendario(&self) -> Option<Value> {
+        self.0.calendario()
+    }
+    fn salto(&self) -> f64 {
+        self.0.salto()
+    }
+    fn cesta(&self) -> Value {
+        self.0.cesta()
+    }
     async fn get(&mut self, ruta: &'static str, firma: Option<&str>) -> Lectura {
         self.1.push((ruta, Instant::now()));
         self.0.get(ruta, firma).await
@@ -24,6 +33,15 @@ impl Fuente for Apunta {
 }
 
 impl Fuente for Doble {
+    fn calendario(&self) -> Option<Value> {
+        Some(self.0["calendario"].clone())
+    }
+    fn salto(&self) -> f64 {
+        self.0["salto"].as_f64().unwrap_or(0.03)
+    }
+    fn cesta(&self) -> Value {
+        self.0["cesta"].clone()
+    }
     async fn get(&mut self, ruta: &'static str, firma: Option<&str>) -> Lectura {
         let v = if ruta == COMISION {
             let s = firma.unwrap().strip_prefix("symbol=").unwrap();
@@ -67,6 +85,7 @@ fn con(contratos: usize) -> Value {
     let mut libros = vec![];
     for i in 0..contratos {
         let s = format!("C{i:02}USDT");
+        d["calendario"][s.as_str()] = semana("XNYS", "America/New_York");
         fichas.push(json!({
             "symbol":s,"status":"TRADING","contractType":"TRADIFI_PERPETUAL",
             "quoteAsset":"USDT","marginAsset":"USDT","underlyingType":"EQUITY",
@@ -351,7 +370,7 @@ async fn no_convierte_fallo_de_transporte_en_cero() {
 }
 
 #[tokio::test]
-async fn con_cincuenta_y_sin_otras_garantias_lista_no_significa_que_resista() {
+async fn con_cincuenta_el_salto_del_diez_impide_lista() {
     let mut d = buena();
     let c = &mut d[CUENTA];
     for campo in [
@@ -365,10 +384,11 @@ async fn con_cincuenta_y_sin_otras_garantias_lista_no_significa_que_resista() {
         a["walletBalance"] = json!("0");
         a["marginBalance"] = json!("0");
     }
+    d["salto"] = json!(0.10);
     let h = hoja(d).await;
-    assert!(h.lista, "{}", h.markdown());
-    assert_eq!(h.cuenta["resiste_salto_10"], false);
-    assert!(h.markdown().contains("liquida con un movimiento del 10 %"));
+    assert!(!h.lista, "{}", h.markdown());
+    assert_eq!(h.cuenta["resiste_salto"], false);
+    assert!(h.markdown().contains("salto del 10.00 %"));
     let x = h.escenarios.last().unwrap()["variacion"].as_f64().unwrap();
     assert!((x - 43.0 / 707.0).abs() < 1e-10);
 }
@@ -500,4 +520,183 @@ async fn lo_apartado_por_orden_no_cuenta() {
     let mut f = Doble(d);
     let h = comprobar(&mut f, "aabbcc", true, Some(ALTA), "C00USDT").await;
     assert!(!h.lista && h.markdown().contains("margen cruzado · C00USDT"));
+}
+
+#[tokio::test]
+async fn un_salto_que_solo_falla_por_costes_impide_lista() {
+    let mut d = buena();
+    // Con 700 cortos el mantenimiento aumenta al subir la marca.
+    // Al 6,05 % sobran 0,2265 antes de costes y la salida ya cuesta más.
+    d["salto"] = json!(0.0605);
+    d["cesta"] = json!((0..14)
+        .map(|i| (format!("C{i:02}USDT"), -50., 1.))
+        .collect::<Vec<_>>());
+    let h = hoja(d).await;
+    assert_eq!(h.cuenta["resiste_salto"], false);
+    assert!(!h.lista);
+}
+
+/// Lo justo para quedarse sin nada no es aguantar.
+#[tokio::test]
+async fn quedarse_a_cero_tras_el_salto_no_es_aguantar() {
+    let con_saldo = |saldo: String, invertir: bool| async move {
+        let mut d = buena();
+        let c = &mut d[CUENTA];
+        for campo in [
+            "totalWalletBalance",
+            "totalMarginBalance",
+            "availableBalance",
+        ] {
+            c[campo] = json!(saldo);
+        }
+        for (i, a) in c["assets"].as_array_mut().unwrap().iter_mut().enumerate() {
+            let suyo = if i == 0 { saldo.as_str() } else { "0" };
+            a["walletBalance"] = json!(suyo);
+            a["marginBalance"] = json!(suyo);
+        }
+        d["salto"] = json!(0.05);
+        d["cesta"] = json!((0..14)
+            .map(|i| (format!("C{i:02}USDT"), -49. - (i % 3) as f64, 1.))
+            .collect::<Vec<_>>());
+        if invertir {
+            d["cesta"].as_array_mut().unwrap().reverse();
+        }
+        hoja(d).await
+    };
+    let h = con_saldo("100".into(), false).await;
+    let texto = h.markdown();
+    let sobra = texto.split("un pago adverso · ").nth(1).unwrap();
+    let sobra: f64 = sobra.split(" USDT").next().unwrap().parse().unwrap();
+    assert!(sobra > 1. && h.cuenta["resiste_salto"] == true, "{texto}");
+    for (queda, aguanta) in [(0., false), (0.005, false), (0.02, true)] {
+        for invertir in [false, true] {
+            let h = con_saldo(format!("{:.4}", 100. - sobra + queda), invertir).await;
+            assert_eq!(h.cuenta["resiste_salto"], aguanta, "{queda} {invertir}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn nueve_empresas_se_evaluan_por_nominal_y_por_sensibilidad() {
+    let mut d = con(9);
+    d["salto"] = json!(0.10);
+    for t in d[TRAMOS].as_array_mut().unwrap() {
+        t["brackets"][0]["notionalCap"] = json!(58);
+        t["brackets"].as_array_mut().unwrap().push(json!({
+            "notionalFloor":58,"notionalCap":1000,"initialLeverage":25,
+            "maintMarginRatio":0.02,"cum":0.58
+        }));
+    }
+    d["cesta"] = json!((0..9)
+        .map(|i| {
+            let (n, beta) = if i == 8 {
+                (8., 1.)
+            } else if i % 2 == 0 {
+                (86.5, 196. / 173.)
+            } else {
+                (-86.5, 200. / 173.)
+            };
+            (format!("C{i:02}USDT"), n, beta)
+        })
+        .collect::<Vec<_>>());
+    let ponderada = hoja(d.clone()).await;
+    assert_eq!(ponderada.cuenta["resiste_salto_10"], false);
+    for fila in d["cesta"].as_array_mut().unwrap() {
+        fila[2] = json!(1.);
+    }
+    let h = hoja(d.clone()).await;
+    assert!(h.lista, "{}", h.markdown());
+    assert_eq!(h.cuenta["resiste_salto_10"], true);
+    // Con siete de los nueve del mismo lado ya no: ni comprados ni vendidos.
+    for signo in [1., -1.] {
+        let mut x = d.clone();
+        for (i, f) in x["cesta"].as_array_mut().unwrap().iter_mut().enumerate() {
+            f[1] = json!(if i < 7 { 70. * signo } else { -70. * signo });
+            f[2] = json!(1.);
+        }
+        let h = hoja(x).await;
+        assert!(!h.lista && h.cuenta["resiste_salto_10"] == false);
+        let lado = h.cuenta["lado_prudente"].as_f64().unwrap();
+        assert!(lado > 6. && lado < 9.5, "{lado}");
+    }
+    d[TRAMOS] = json!([]);
+    assert!(!hoja(d).await.lista);
+}
+
+fn semana(plaza: &str, huso: &str) -> Value {
+    let mut dias = json!({});
+    for i in 0..=13 {
+        let dia = fecha(T - DIA + i * DIA).unwrap();
+        let fecha_local = &dia[..10];
+        let cerrado = matches!(
+            fecha_local,
+            "2026-12-26" | "2026-12-27" | "2027-01-02" | "2027-01-03"
+        );
+        let fiesta = fecha_local == "2027-01-01"
+            || fecha_local == "2026-12-31" && matches!(plaza, "XKRX" | "XTKS");
+        dias[fecha_local] = json!(if cerrado {
+            "fin"
+        } else if fiesta {
+            "festivo"
+        } else {
+            "sesion"
+        });
+    }
+    json!({"plaza":plaza,"huso":huso,"hasta":T+12*DIA,"dias":dias})
+}
+
+#[test]
+fn cuatro_plazas_del_28_al_4() {
+    for (plaza, huso) in [
+        ("XNYS", "America/New_York"),
+        ("XHKG", "Asia/Hong_Kong"),
+        ("XKRX", "Asia/Seoul"),
+        ("XTKS", "Asia/Tokyo"),
+    ] {
+        let mut a = semana(plaza, huso);
+        a["hasta"] = json!(T + 11 * DIA);
+        assert!(validar_plaza(&a, T + DIA + 1).is_err());
+        assert!(validar_plaza(&a, T + DIA).is_ok());
+        assert!(validar_plaza(&a, T + 2 * DIA + 1).is_err());
+        a["dias"]["2027-01-01"] = json!("sesion");
+        assert!(validar_plaza(&a, T + DIA).is_err());
+        a = semana(plaza, huso);
+        a["huso"] = json!("UTC");
+        assert!(validar_plaza(&a, T + DIA).is_err());
+        // Si se retira, se divide o se suspende en menos de tres días, no vale.
+        for campo in ["division_ms", "suspension_ms", "baja_ms"] {
+            let mut a = semana(plaza, huso);
+            a[campo] = json!(T + 4 * DIA);
+            assert!(validar_plaza(&a, T + DIA).is_ok());
+            a[campo] = json!(T + 4 * DIA - 1);
+            assert!(validar_plaza(&a, T + DIA).is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn calendario_sin_empresa_la_excluye() {
+    let mut d = buena();
+    d["calendario"]["C00USDT"] = Value::Null;
+    let h = hoja(d).await;
+    assert!(!h.lista && h.markdown().contains("C00USDT · falta plaza"));
+    let mut comun = Comun::default();
+    comun.revision.calendario = Some(json!({}));
+    assert!(!comun.plaza_vigente("C00USDT", T));
+    assert!(comun.respalda(&Pedido::cierre("C00USDT", 0.1, 7, None).unwrap(), T));
+}
+
+#[tokio::test]
+async fn el_corto_inverso_cae_con_el_largo() {
+    let mut d = con(14);
+    d["salto"] = json!(0.10);
+    d["cesta"] = json!((0..14)
+        .map(|i| {
+            let signo = if i < 7 { 1. } else { -1. };
+            (format!("C{i:02}USDT"), 50. * signo, signo)
+        })
+        .collect::<Vec<_>>());
+    let h = hoja(d).await;
+    assert_eq!(h.cuenta["resiste_salto"], false);
+    assert!(!h.lista);
 }
