@@ -1679,10 +1679,15 @@ fn al_agotarse_el_calendario_solo_pasa_la_salida() {
     bolsa.cambiar_ajustes(&mut actuales, &siguientes);
     assert!(oido::abre(&bolsa.comun).respalda(&p, T + 1));
     bolsa.cambiar_ajustes(&mut actuales, &originales);
-    let comun = oido::abre(&bolsa.comun);
+    let mut comun = oido::abre(&bolsa.comun);
     assert!(!comun.respalda(&p, T + 1));
     let cierre = Pedido::cierre(s, 0.1, 17, Some(reglas_prueba())).unwrap();
     assert!(comun.respalda(&cierre, T + 1));
+    // El otro motor vio el suelo: lo que ya iba a salir no sale, y cerrar se puede
+    comun.aperturas = None;
+    assert!(comun.respalda(&p, T));
+    comun.agotada = true;
+    assert!(!comun.respalda(&p, T) && comun.respalda(&cierre, T));
 }
 
 // Sin revisar el saldo al salir, el otro motor ya pudo invalidar su foto mientras se guardaba.

@@ -4287,6 +4287,10 @@ impl Comun {
         if self.tope.is_none() || p.no_abre() {
             return true;
         }
+        // El otro motor pudo ver el suelo entre dos lecturas de éste
+        if self.agotada {
+            return false;
+        }
         let s = &p.simbolo;
         if self.sentidos.contains_key(s) && self.cabe_el_lado(s, t).is_none() {
             return false;
