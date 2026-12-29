@@ -103,7 +103,14 @@ struct TramoApagon {
 #[path = "captura_cuenta/comprueba.rs"]
 mod comprueba;
 
+#[path = "captura_cuenta/dia.rs"]
+mod dia;
+
 enum Comando {
+    Dia {
+        desde: u64,
+        hasta: u64,
+    },
     Comprueba,
     Apagon {
         cuenta: String,
@@ -130,7 +137,7 @@ const CONSULTAS_TODO: &[Consulta] = &[
 ];
 const STREAM_INDICE: &str = "!assetIndex@arr";
 const NOMBRE_STREAM: &str = "stream-indice";
-const USO: &str = "Uso: captura_cuenta <comprueba|apagon HUELLA|tratos HUELLA DESDE_MS HASTA_MS SIMBOLOS_SEPARADOS_POR_COMA|cuenta|posiciones|ordenes|indice|stream-indice SEGUNDOS|todo|maniobra SIMBOLO NOCIONAL_USDT --autorizacion ARCHIVO|reconexion --autorizacion ARCHIVO> --salida CARPETA";
+const USO: &str = "Uso: captura_cuenta --dia DESDE_MS HASTA_MS CARPETA | captura_cuenta <comprueba|apagon HUELLA|tratos HUELLA DESDE_MS HASTA_MS SIMBOLOS_SEPARADOS_POR_COMA|cuenta|posiciones|ordenes|indice|stream-indice SEGUNDOS|todo|maniobra SIMBOLO NOCIONAL_USDT --autorizacion ARCHIVO|reconexion --autorizacion ARCHIVO> --salida CARPETA";
 
 fn argumentos() -> Resultado<(Comando, PathBuf)> {
     argumentos_de(env::args_os().skip(1))
@@ -140,6 +147,22 @@ fn argumentos_de(
     mut args: impl Iterator<Item = std::ffi::OsString>,
 ) -> Resultado<(Comando, PathBuf)> {
     let comando = match args.next().as_deref().and_then(OsStr::to_str) {
+        Some("--dia") => {
+            let mut hora = || {
+                args.next()
+                    .and_then(|s| s.into_string().ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .ok_or(USO)
+            };
+            let desde = hora()?;
+            let hasta = hora()?;
+            let salida = args.next().filter(|s| !s.is_empty()).ok_or(USO)?;
+            if desde == 0 || hasta <= desde || hasta - desde > dia::MAXIMO || args.next().is_some()
+            {
+                return Err(USO);
+            }
+            return Ok((Comando::Dia { desde, hasta }, salida.into()));
+        }
         Some("comprueba") => Comando::Comprueba,
         Some("cuenta") => Comando::Rest(Consulta::Cuenta),
         Some("posiciones") => Comando::Rest(Consulta::Posiciones),
@@ -2270,6 +2293,12 @@ async fn ejecutar() -> Resultado<()> {
     fs::create_dir_all(&salida).map_err(|_| "No se pudo crear la carpeta de salida.")?;
 
     match comando {
+        Comando::Dia { desde, hasta } => {
+            let par = credenciales
+                .as_ref()
+                .ok_or("Faltan credenciales Testnet.")?;
+            dia::capturar(&salida, desde, hasta, par).await
+        }
         Comando::Comprueba => {
             let par = credenciales.ok_or("Faltan credenciales Testnet.")?;
             comprueba::ejecutar(&salida, &entorno, cliente, par).await
