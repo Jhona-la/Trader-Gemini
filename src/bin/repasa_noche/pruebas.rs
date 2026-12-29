@@ -432,6 +432,7 @@ fn una_simulacion_ajena_con_el_mismo_dinero_y_modelo_no_se_empareja() {
         desde: 1_789_344_000_000,
         hasta: 1_789_392_600_000,
         dinero: "1000".into(),
+        inicial: BTreeMap::new(),
         base: "1000".into(),
         aprendido: "a".into(),
         regla: "b".into(),
@@ -447,6 +448,10 @@ fn una_simulacion_ajena_con_el_mismo_dinero_y_modelo_no_se_empareja() {
         decisiones: 123,
     };
     assert!(s.coteja(&id).is_ok());
+    assert!(serde_json::to_value(&id).unwrap().get("inicial").is_none());
+    s.identidad.inicial.insert("X".into(), (1., 90., 100.));
+    assert!(s.coteja(&id).is_err());
+    s.identidad.inicial.clear();
     s.identidad.noche = "2026-09-15".into();
     assert!(s
         .coteja(&id)
@@ -986,6 +991,47 @@ fn origen_hasta_el_director() -> Resultado<()> {
 
 /// En invierno la bolsa cierra una hora más tarde y la noche empieza a la una UTC. El caso que debe fallar: que la hora de las cero,
 /// que nadie ha publicado todavía, se invente plana y sin volumen.
+/// La cartera no se apaga: este día empieza con una comprada a 90 que ya vale 107. Los diecisiete dólares son de antes.
+#[test]
+fn un_dia_que_empieza_con_una_puesta() -> Resultado<()> {
+    let raiz = temporal()?;
+    let noche = escenario(&raiz, Caso::Completa)?;
+    let (desde, _) = corrida::ventana(noche)?;
+    let salidas = raiz.join("salidas");
+    let ruta = salidas.join("salida_20260913_190000.txt");
+    let t = fs::read_to_string(&ruta)?;
+    fs::write(&ruta, t.replacen("posiciones=0", "posiciones=1", 1))?;
+    let ruta = salidas.join(format!("llenados-{desde}.json"));
+    let mut x: Value = lee_json(&ruta)?;
+    x["inicial"] = json!({"X07USDT": [1., 90., 107.]});
+    x["ordenes"] = json!([["X07USDT", "a", -1., 0.]]);
+    x["ejecuciones"] = json!([[desde + 1, "X07USDT", "a", "1", -1., 108., 0.]]);
+    guarda_json(&ruta, &x)?;
+    repasar(&raiz, noche)?;
+    let par = diario(&raiz.join("repaso"))?
+        .remove(0)
+        .par
+        .ok_or("sin par")?;
+    assert!((par.lectura.final_real - 1001.).abs() < 1e-9);
+    // La repetición la hereda: gana o pierde lo que se mueva ese día, y no lo de antes
+    let gana = par.simulacion.patrimonio - 1000.;
+    assert!(gana != 0. && gana.abs() < 3., "{gana}");
+    Ok(())
+}
+
+/// Un trato a las 04:59:59 sale en la primera foto de las 05:00, y es de la hora de las 04.
+#[test]
+fn el_ultimo_segundo_cierra_su_hora_y_no_la_siguiente() -> Resultado<()> {
+    let dir = temporal()?;
+    let velas = mercado::dos_horas(&dir, |segundo| match segundo {
+        3600 => [90., 80., 120.],
+        s if s > 3600 => [95.; 3],
+        _ => [100.; 3],
+    })?;
+    assert_eq!(velas, [[90., 120., 80.], [95.; 3]]);
+    Ok(())
+}
+
 #[test]
 fn en_invierno_la_hora_de_las_cero_sale_de_la_cinta() -> Resultado<()> {
     let raiz = temporal()?;
@@ -1161,7 +1207,7 @@ fn lo_que_gana_el_otro_motor_no_es_de_la_noche() -> Resultado<()> {
     let ruta = salidas.join("salida_20260913_190000.txt");
     fs::write(
         &ruta,
-        fs::read_to_string(&ruta)?.replace("1010.0000", "870.0000"),
+        fs::read_to_string(&ruta)?.replace("1010.0000", "990.0000"),
     )?;
     let (inicio, fin) = corrida::ventana(noche)?;
     let archivo = salidas.join(format!("llenados-{inicio}.json"));
@@ -1174,6 +1220,61 @@ fn lo_que_gana_el_otro_motor_no_es_de_la_noche() -> Resultado<()> {
         Ok(corrida::lectura(&salidas, &o, inicio, fin)?.final_real)
     };
     assert_eq!(lee(&|_| ())?, 1010.);
+    let dice = |r: Resultado<f64>, que: &str| {
+        let e = r.unwrap_err().to_string();
+        assert!(e.contains(que), "{e}");
+    };
+    // El freno mira la cuenta entera: con lo del otro motor pudo saltar de más, o de menos. A catorce veces y sin decir nada se
+    // aguanta un 10 %, y el suelo manda si está más alto
+    let salida = fs::read_to_string(&ruta)?;
+    let configuracion = salidas.join("configuracion.json");
+    let config: Value = lee_json(&configuracion)?;
+    for (opcion, casos) in [
+        (
+            None,
+            [
+                ("900.0100", 60., true),
+                ("900.0000", 60., false),
+                ("1010.0000", 0.01, true),
+            ],
+        ),
+        (
+            Some(("TG_CARTERA_FRENO", "0.05")),
+            [
+                ("950.0100", 60., true),
+                ("950.0000", 60., false),
+                ("1010.0000", 0.01, false),
+            ],
+        ),
+        (
+            Some(("TG_CARTERA_SUELO", "960")),
+            [
+                ("960.0100", 60., true),
+                ("960.0000", 60., false),
+                ("1000.0000", 49., true),
+            ],
+        ),
+    ] {
+        let mut c = config.clone();
+        if let Some((k, v)) = opcion {
+            c["entorno"][k] = json!(v);
+        }
+        guarda_json(&configuracion, &c)?;
+        let o = corrida::Opciones::lee(&configuracion, &salidas)?;
+        for (cuenta, venta, vale) in casos {
+            fs::write(&ruta, salida.replace("990.0000", cuenta))?;
+            let mut x = original.clone();
+            x["ejecuciones"][1][5] = json!(venta);
+            guarda_json(&archivo, &x)?;
+            let r = corrida::lectura(&salidas, &o, inicio, fin).map(|l| l.final_real);
+            match vale {
+                true => assert_eq!(r?, 950. + venta),
+                false => dice(r, "freno del día"),
+            }
+        }
+    }
+    guarda_json(&configuracion, &config)?;
+    fs::write(&ruta, salida)?;
     // Compra dos a 50, cuesta diez centavos, paga un 1 % a las ocho, vende una a 60 y acaba con otra, que está a 58
     let ocho = inicio / DIA * DIA + 8 * HORA + 3;
     let con = |tipo: f64, cobros: Value, marca: f64| {
@@ -1193,10 +1294,6 @@ fn lo_que_gana_el_otro_motor_no_es_de_la_noche() -> Resultado<()> {
     };
     let bien = json!([[ocho, "OTRO", -1.]]);
     // Falta decir que acaba con una puesta: la salida dice cero
-    let dice = |r: Resultado<f64>, que: &str| {
-        let e = r.unwrap_err().to_string();
-        assert!(e.contains(que), "{e}");
-    };
     dice(lee(&con(0.01, bien.clone(), 58.)), "inventario");
     let t = fs::read_to_string(&ruta)?;
     let i = t.rfind("posiciones=0").unwrap();
@@ -1252,13 +1349,19 @@ fn revalidar_retira_ambas_vistas() -> Resultado<()> {
         )?;
         let repetir = || pasada(&raiz, noche, Some(&libro));
         repetir()?;
-        if cinta {
+        let quita = |quita: bool| -> Resultado<()> {
             for clase in ["libros", "indice", "tratos"] {
                 for minuto in ["00", "30"] {
                     let p = raiz.join(format!("grabacion/{clase}_20260914_04{minuto}.csv.gz"));
-                    fs::rename(&p, p.with_extension("ausente"))?;
+                    let fuera = p.with_extension("ausente");
+                    let (de, a) = if quita { (p, fuera) } else { (fuera, p) };
+                    fs::rename(de, a)?;
                 }
             }
+            Ok(())
+        };
+        if cinta {
+            quita(true)?;
         } else {
             let desde = corrida::ventana(noche)?.0;
             let p = raiz.join(format!("salidas/llenados-{desde}.json"));
@@ -1276,6 +1379,21 @@ fn revalidar_retira_ambas_vistas() -> Resultado<()> {
                     1
                 );
             }
+        }
+        // Vuelve a estar bien y se estropea por lo mismo: el diario también dice que se retiró
+        if cinta {
+            let estado = || -> Resultado<String> {
+                let a = diario(&raiz.join("repaso"))?;
+                let a = a.into_iter().find(|a| a.par.is_some());
+                Ok(a.ok_or("sin noche")?.estado)
+            };
+            assert_eq!(estado()?, "retirada");
+            quita(false)?;
+            repetir()?;
+            assert_eq!(estado()?, "aceptada");
+            quita(true)?;
+            assert!(repetir().is_err());
+            assert_eq!(estado()?, "retirada");
         }
     }
     Ok(())

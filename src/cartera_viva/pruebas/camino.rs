@@ -812,6 +812,31 @@ async fn el_disco_no_prolonga_el_libro_ni_el_permiso_de_abrir() {
     }
 }
 
+// Con la cuenta muda sólo sale lo que cierra: una compra que ya estaba decidida no llega a la red.
+#[tokio::test(start_paused = true)]
+async fn sin_cuenta_una_compra_no_sale() {
+    for sin_cuenta in [true, false] {
+        let (b, mut red) = servidor().await;
+        let b = Arc::new(b);
+        let estado = ruta("cuenta-muda");
+        let mut m = motor();
+        let mut c = camino(&b, &m, &estado);
+        let alta = primero(&mut m);
+        c.mandar_lote(&mut m, vec![alta], b.ahora(), sin_cuenta)
+            .await;
+        tokio::select! {
+            r = c.envios.join_next() => {
+                assert!(sin_cuenta);
+                assert_eq!(r.unwrap().unwrap().1, Ok(Respuesta::SinTurno));
+            }
+            a = red.recv() => {
+                assert!(!sin_cuenta);
+                assert!(a.unwrap().linea.starts_with("POST /fapi/v1/order"));
+            }
+        }
+    }
+}
+
 // Sin separar notional de las cantidades, se pierde la posición que se quería cerrar.
 #[test]
 fn sin_marca_en_v3_se_conserva_la_cantidad_de_salida() {

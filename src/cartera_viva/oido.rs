@@ -668,6 +668,34 @@ impl Privada {
         self.voz.is_some_and(|t| t.elapsed() < SILENCIO)
             && self.foto.as_ref().is_some_and(|(_, c)| !c.dobles)
     }
+    pub(super) fn invalidar_salida(&mut self) {
+        self.foto = None;
+    }
+
+    pub(super) fn para_salir(&self) -> Option<&Cuenta> {
+        let (hora, c) = self.foto.as_ref()?;
+        // Mismo horizonte que el relevo sin lista. Un aviso no rejuvenece la base.
+        (self.vigente() && hora.elapsed() < Duration::from_secs(120)).then_some(c)
+    }
+
+    pub(super) fn admite_salida(&self, p: &Pedido) -> bool {
+        if p.metodo != Metodo::Post || p.precio.is_some() || !cierra(&p.consulta) {
+            return false;
+        }
+        let Some((lado, cantidad)) = p.esperado else {
+            return false;
+        };
+        let Some(q) = self.para_salir().and_then(|c| c.posiciones.get(&p.simbolo)) else {
+            return false;
+        };
+        cantidad > 0.0
+            && cantidad <= q.abs()
+            && matches!(
+                (lado, *q > 0.0),
+                (Lado::Venta, true) | (Lado::Compra, false)
+            )
+    }
+
     pub(super) fn preparar_minuto(&mut self) {
         // Si el contraste periódico vence durante el corte se adelanta, nunca se aplaza.
         self.adelantar = self

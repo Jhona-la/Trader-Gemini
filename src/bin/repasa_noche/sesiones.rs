@@ -105,6 +105,14 @@ impl Plan {
         s: &Simulacion,
         mut una: impl FnMut(&Arc<Repartidor>) -> Resultado<(f64, u64)>,
     ) -> Resultado<Sesion> {
+        // El inventario heredado no escala con la parte elegida hoy.
+        if !c.inicial.is_empty()
+            && self.origen == Origen::Cuenta
+            && self.parte > 0.
+            && (self.parte != 1. || !self.original.es_unica())
+        {
+            return Err("inventario heredado: use cinta o compare sin libro".into());
+        }
         let mut filas = Vec::new();
         let mut de_verdad = None;
         let mut operada = None;

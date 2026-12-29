@@ -306,6 +306,8 @@ impl Series {
         let minuto = ((h * HORA - self.t0) / MINUTO) as usize;
         for (i, u) in resumen.iter().enumerate() {
             let u = u.map(f64::from_bits);
+            let nueva = self.ultima_publica.is_some_and(|u| h > u);
+            let vela = i * self.horas + (h - self.h0) as usize;
             let (mut cierre, mut alto, mut bajo) = (f32::NAN, f32::NAN, f32::NAN);
             for segundo in 0..3600 {
                 let j = segundo * n + i;
@@ -313,12 +315,22 @@ impl Series {
                 if f(&libro, j * 5).is_finite() {
                     self.presentes[i] += 1;
                 }
-                if marca.is_finite() {
-                    cierre = marca;
-                }
                 let (min, max) = (f(&libro, j * 5 + 3), f(&libro, j * 5 + 4));
-                bajo = bajo.min(if min.is_finite() { min } else { marca });
-                alto = alto.max(if max.is_finite() { max } else { marca });
+                if segundo == 0 && h > self.grabada {
+                    // Trae lo del último segundo de la hora anterior, que se acaba de cerrar sin él
+                    if nueva && marca.is_finite() {
+                        let v = &mut self.velas[vela - 1];
+                        v[0] = marca as f64;
+                        v[1] = v[1].max(if max.is_finite() { max } else { marca } as f64);
+                        v[2] = v[2].min(if min.is_finite() { min } else { marca } as f64);
+                    }
+                } else {
+                    if marca.is_finite() {
+                        cierre = marca;
+                    }
+                    bajo = bajo.min(if min.is_finite() { min } else { marca });
+                    alto = alto.max(if max.is_finite() { max } else { marca });
+                }
                 // La foto de 00:00 del archivo siguiente cierra 59:59 del anterior.
                 if segundo % 60 == 0 && (segundo != 0 || h > self.grabada) {
                     let k = i * self.minutos + minuto + segundo / 60 - 1;
@@ -329,8 +341,8 @@ impl Series {
                     }
                 }
             }
-            if self.ultima_publica.is_some_and(|u| h > u) {
-                self.velas[i * self.horas + (h - self.h0) as usize] = [
+            if nueva {
+                self.velas[vela] = [
                     cierre as f64,
                     alto as f64,
                     bajo as f64,
@@ -514,6 +526,9 @@ pub(super) async fn prepara(
     if let Some(s) = c.volumen.keys().find(|s| !series.nombres.contains(s)) {
         return Err(format!("contrato ejecutado sin cobertura: {s}").into());
     }
+    if let Some(s) = c.inicial.keys().find(|s| !series.nombres.contains(s)) {
+        return Err(format!("posición inicial sin cobertura: {s}").into());
+    }
     series.paga(c)?;
     let huella = series.guarda(&elegido, c.desde, c.hasta, &huellas)?;
     Ok(Mercado {
@@ -526,4 +541,42 @@ pub(super) async fn prepara(
         ultima_publica: series.ultima_publica,
         catalogo: firma(&info)?,
     })
+}
+
+/// Un contrato y dos horas de fotos: último trato, mínimo y máximo de cada segundo. Lo que queda de cierre, máximo y mínimo.
+#[cfg(test)]
+pub(super) fn dos_horas(dir: &Path, foto: impl Fn(usize) -> [f32; 3]) -> Resultado<Vec<[f64; 3]>> {
+    let h0 = 48;
+    let mut s = Series {
+        h0,
+        grabada: h0,
+        horas: 2,
+        t0: h0 * HORA,
+        minutos: 120,
+        nombres: vec!["X".into()],
+        velas: vec![[f64::NAN; 8]; 2],
+        precios: vec![[f32::NAN; 2]; 120],
+        reglas: Value::Null,
+        presentes: vec![0],
+        ultima_publica: Some(h0 - 1),
+    };
+    for nombre in ["libro", "indice"] {
+        fs::create_dir_all(dir.join(nombre))?;
+    }
+    for k in 0..2 {
+        let h = h0 + k as u64;
+        let libro = (0..3600).flat_map(|t| {
+            let [ultimo, min, max] = foto(k * 3600 + t);
+            [99., 101., ultimo, min, max]
+        });
+        let libro: Vec<u8> = libro.flat_map(f32::to_le_bytes).collect();
+        fs::write(dir.join(format!("libro/{h}.bin")), libro)?;
+        let indice = [100_f32; 3600].iter().flat_map(|x| x.to_le_bytes());
+        fs::write(
+            dir.join(format!("indice/{h}.bin")),
+            indice.collect::<Vec<_>>(),
+        )?;
+        s.completa(dir, h, &[[0; 3]])?;
+    }
+    Ok(s.velas.iter().map(|v| [v[0], v[1], v[2]]).collect())
 }

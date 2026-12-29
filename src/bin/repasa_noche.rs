@@ -75,6 +75,8 @@ struct Identidad {
     desde: u64,
     hasta: u64,
     dinero: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    inicial: BTreeMap<String, (f64, f64, f64)>,
     base: String,
     aprendido: String,
     regla: String,
@@ -92,6 +94,7 @@ impl Identidad {
             desde: c.desde,
             hasta: c.hasta,
             dinero: c.dinero.to_string(),
+            inicial: c.inicial.clone(),
             base: c.base.to_string(),
             aprendido: o.modelo.clone(),
             regla: o.regla.clone(),
@@ -153,6 +156,7 @@ fn empareja(
 ) -> Resultado<Par> {
     s.coteja(id)?;
     if (c.desde, c.hasta, c.dinero.to_string()) != (id.desde, id.hasta, id.dinero.clone())
+        || c.inicial != id.inicial
         || m.huella != id.mercado
     {
         return Err("no son la misma noche: cuenta o grabación ajenas".into());
@@ -212,6 +216,7 @@ fn diario(raiz: &Path) -> Resultado<Vec<Apunte>> {
                 return Err("volumen incoherente".into());
             }
             if !matches!(a.estado.as_str(), "aceptada" | "retirada")
+                || c.inicial != id.inicial
                 || c.dinero.to_string() != id.dinero
                 || par.mercado.huella != id.mercado
                 || id.estrategia != ESTRATEGIA
@@ -271,15 +276,19 @@ fn publica(raiz: &Path, apuntes: &[Apunte]) -> Resultado<()> {
 }
 
 fn apunta(raiz: &Path, a: Apunte, anteriores: &mut Vec<Apunte>) -> Resultado<()> {
+    let mut retira = false;
     if a.par.is_none() {
         for previo in anteriores
             .iter_mut()
             .filter(|u| u.noche == a.noche && u.par.is_some())
         {
+            retira |= previo.estado != "retirada";
             previo.estado = "retirada".into();
         }
     }
+    // La misma exclusión no se apunta dos veces, salvo que retire una noche que estaba aceptada
     if a.par.is_none()
+        && !retira
         && anteriores
             .last()
             .is_some_and(|u| u.noche == a.noche && u.motivo == a.motivo && u.par.is_none())
