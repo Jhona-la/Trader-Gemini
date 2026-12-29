@@ -275,7 +275,13 @@ impl Lector {
         }
         let mut p = self.cargar(Arc::new(Hecho { numero, entorno }), desde)?;
         p.solo_hora = solo_hora.then(|| vigente.as_ref().map_or(0, |v| v.hecho.numero));
-        plazo(anterior, p.hasta, t.max(desde))?;
+        if let Err(error) = plazo(anterior, p.hasta, t.max(desde)) {
+            // Sólo volver a leer si el rechazo depende de la muestra del reloj.
+            if plazo(anterior, p.hasta, desde).is_ok() {
+                self.visto = None;
+            }
+            return Err(error);
+        }
         let mut c = oido::abre(&self.cambios.cola);
         if c.vigente.as_ref().map(|v| v.hecho.numero) != vigente.as_ref().map(|v| v.hecho.numero) {
             self.visto = None; // Rehacer sobre la versión que acaba de entrar.

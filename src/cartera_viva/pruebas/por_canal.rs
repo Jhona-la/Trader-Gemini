@@ -529,6 +529,25 @@ fn un_cambio_sin_turno_no_inicia_calma_y_un_put_confirmado_si() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn intento_fallido_no_certifica_la_foto_anterior() {
+    let b = plaza();
+    b.origen_utc.store(T, std::sync::atomic::Ordering::Relaxed);
+    responder(&b, CUENTA, red("0", "1000"));
+    b.cuenta(false).await.unwrap();
+    advance(Duration::from_millis(10)).await;
+    responder(&b, CUENTA, Err("sin respuesta".into()));
+    assert!(b.cuenta(true).await.is_err());
+    b.actualizar(&json!({"T":T+5,"E":T+5,"a":{"B":[],"P":[
+        {"s":S,"ps":"LONG","pa":"0.75","up":"0","ep":"100"}]}}))
+        .unwrap();
+    responder(&b, BREVE, red("0.75", "999"));
+    assert_eq!(
+        b.cuenta(false).await.unwrap().posiciones.get(S),
+        Some(&0.75)
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn un_saldo_posterior_no_cubre_un_llenado_atrasado() {
     let b = plaza();
     responder(&b, CUENTA, red("0", "1000"));
@@ -2143,6 +2162,38 @@ fn con_empresas_no_se_adopta_una_orden_de_otro_diario() {
     m.confirmar(&Abiertas::from([(91, S.into())]), T).unwrap();
     assert!(!m.registro.pendientes.contains_key(&91));
     assert!(decidir_en(&mut m, T, &cuenta(0., 50.), &[(S, 0.1)]).is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn el_saldo_tardio_rompe_el_contraste_reutilizado() {
+    let b = plaza();
+    let mut foto: Value = serde_json::from_str(&red("1", "100").unwrap()).unwrap();
+    for fila in foto["positions"].as_array_mut().unwrap() {
+        fila["entryPrice"] = json!("100");
+    }
+    responder(&b, CUENTA, Ok(foto.to_string()));
+    let c = b.cuenta(false).await.unwrap();
+    let estado = b.comun();
+    let t = b.ahora();
+    let mut previa = {
+        let mut comun = oido::abre(&estado);
+        comun.revision.precios_diarios.insert(S.into(), (t, 89.));
+        comun
+            .revision
+            .precios_diarios
+            .insert("FIJAUSDT".into(), (t, 106.));
+        assert_eq!(comun.contraste_diario(&c, t, 80.), Some(t));
+        Some((Instant::now(), EvidenciaDiaria::nueva(&c, &comun, 80.)))
+    };
+    let (igual, aviso) = cuenta_con_marcas(&b, &estado, false, Some(80.), &mut previa).await;
+    assert!(igual.is_ok() && aviso.is_none());
+    b.actualizar(&json!({"T":t+1,"E":t+1,"a":{"B":[{"a":"USDT","wb":"99"}]}}))
+        .unwrap();
+    responder(&b, CUENTA, Err("debe contrastar".into()));
+    let (otra, aviso) = cuenta_con_marcas(&b, &estado, false, Some(80.), &mut previa).await;
+    assert_eq!(aviso, Some(t));
+    assert_eq!(otra.unwrap_err(), "debe contrastar");
+    assert!(previa.is_none());
 }
 
 #[tokio::test(start_paused = true)]

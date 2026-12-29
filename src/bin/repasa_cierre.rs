@@ -892,6 +892,12 @@ fn main() {
 mod pruebas {
     use super::*;
 
+    #[test]
+    fn la_marcha_reduce_en_el_instante_exacto() {
+        let m = Marcha::lee("BOLSA PONE abierta=1 cerrada=1 caduca=1000\nBOLSA CUENTA 999 patrimonio=50\nBOLSA CUENTA 1000 patrimonio=50");
+        assert_eq!(m.pone, vec![(999, 1.), (1000, 0.5)]);
+    }
+
     const CIERRA: u64 = 1_797_642_000_000;
 
     /// Un cierre en el que no se negoció nada, del 19 al 20 de diciembre de 2026.

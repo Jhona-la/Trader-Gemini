@@ -111,6 +111,9 @@ impl Oido {
             let _turno = abre(&f.2);
             TRAE[ruta].iter().for_each(|c| f.1[*c].store(0, Relaxed));
             TRAE[ruta].iter().for_each(|c| f.0[*c].store(0, Relaxed));
+            if ruta == 0 {
+                f.0[TRATO].store(0, Relaxed);
+            }
             if ruta == 1 {
                 f.0[SECUENCIA_LIBRO].store(0, Relaxed);
             }
@@ -182,6 +185,10 @@ impl Oido {
                 }
             }
             Some("markPriceUpdate") => {
+                // Un índice inválido no puede consumir la hora del válido.
+                if !numero(&v["i"]).is_ok_and(|x| x.is_finite() && x > 0.) {
+                    return true;
+                }
                 if let Some(t) = v["E"].as_u64() {
                     if self.eventos_indice[s].fetch_max(t, Relaxed) >= t {
                         return true;
@@ -422,7 +429,12 @@ impl Canal {
     pub(super) fn sigue_precios(&self, anterior: Option<Cambios>) -> Option<(Mirada, Cambios)> {
         let o = self.oido()?;
         let mut salida = abre(&o.cambios);
-        let m = o.mirada()?;
+        let mut m = o.mirada()?;
+        // El índice llega cada segundo: con más de dos no vale tampoco aquí.
+        let ahora = o.hora();
+        let nuevo = |t: u64| t != 0 && ahora.saturating_sub(t) <= 2_000;
+        m.indices
+            .retain(|s, _| (o.fichas.get(s)).is_some_and(|f| nuevo(f.1[INDICE].load(Relaxed))));
         if let Some(rx) = anterior.filter(|rx| !rx.is_closed()) {
             return Some((m, rx));
         }
@@ -590,6 +602,8 @@ pub(super) struct Privada {
     foto: Option<(Instant, Cuenta)>,
     importes: Mapa<f64>,
     inicio_rest: u64,
+    /// Cuándo se pidió la foto que se tiene. La siguiente puede estar pedida y no llegar nunca.
+    desde: u64,
     marca: (u64, u64),
     leyendo: bool,
     adelantar: bool,
@@ -650,6 +664,7 @@ impl Privada {
             }
         }
         (self.importes, self.foto) = (bases, Some((Instant::now(), c.clone())));
+        self.desde = self.inicio_rest;
         Ok(())
     }
 }
@@ -723,8 +738,10 @@ impl Testnet {
         // Dos avisos distintos pueden traer la misma hora: van en orden, y lo que dicen es lo que hay, no lo que cambia
         if t < e.marca {
             // Un aviso parcial de otro contrato no cubre el cambio atrasado.
-            if t.0 >= e.inicio_rest {
+            if t.0 >= e.desde {
                 e.foto = None;
+            }
+            if t.0 >= e.inicio_rest {
                 e.leyendo = false;
             }
             return Ok(());
@@ -1082,6 +1099,16 @@ mod pruebas {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn quien_sigue_los_precios_tampoco_usa_un_indice_viejo() {
+        let c = Canal::falso(&mirada(7., 8., (9., 10.)));
+        tokio::time::advance(Duration::from_millis(2_000)).await;
+        assert_eq!(c.sigue_precios(None).unwrap().0.indices[T], 8.);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let (m, _) = c.sigue_precios(None).unwrap();
+        assert!(m.indices.is_empty() && m.precios[T] == 7.);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn un_cero_no_renueva_un_indice_caducado() {
         let mut m = mirada(7., 8., (9., 10.));
         m.precios.remove("QUIETOUSDT");
@@ -1191,6 +1218,35 @@ mod pruebas {
         assert!(o.recibe(0, &TRATO.replace("TSLA", "OTRA")));
         assert!(!o.recibe(0, "{\"stream\":\"!mark"));
         assert!(!o.recibe(0, r#"{"id":1,"error":{"code":2,"msg":"Invalid request"}}"#));
+        assert_eq!(o.mirada().unwrap().indices[T], 400.25);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn el_trato_reinicia_solo_con_su_ruta() {
+        let o = abierto();
+        o.rellena(&mirada(7., 8., (9., 10.)));
+        assert!(o.recibe(0, TRATO));
+        let otro = TRATO
+            .replace("5933014", "5")
+            .replace("401.10", "405.10")
+            .replace("123456785", "123456795")
+            .replace("123456789", "123456799");
+        o.abre(1);
+        o.rellena(&mirada(7., 8., (9., 10.)));
+        assert!(o.recibe(0, &otro));
+        assert_eq!(o.mirada().unwrap().precios[T], 401.10);
+        o.abre(0);
+        o.rellena(&mirada(7., 8., (9., 10.)));
+        assert!(o.recibe(0, &otro));
+        assert_eq!(o.mirada().unwrap().precios[T], 405.10);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cero_no_consume_el_sello_del_indice_valido() {
+        let o = abierto();
+        o.rellena(&mirada(7., 8., (9., 10.)));
+        assert!(o.recibe(0, &INDICE_DE.replace("400.25", "0")));
+        assert!(o.recibe(0, INDICE_DE));
         assert_eq!(o.mirada().unwrap().indices[T], 400.25);
     }
 

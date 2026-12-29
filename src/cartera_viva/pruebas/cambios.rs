@@ -191,6 +191,16 @@ async fn el_sondeo_usa_la_hora_de_la_cartera() {
 }
 
 #[test]
+fn el_mismo_archivo_se_recupera_al_corregir_la_hora() {
+    let c = Cambios::nuevo(ruta());
+    let mut l = c.lector(&base(), Mapa::new(), None).unwrap();
+    escribir(1, T, json!({"TG_CARTERA_HASTA":(T+60_000).to_string()}));
+    assert!(l.revisar(T + 60_000).is_err());
+    l.revisar(T).unwrap();
+    assert_eq!(c.tomar(T, 0).unwrap().hasta, Some(T + 60_000));
+}
+
+#[test]
 fn ultima_hora_se_comprueba_tambien_al_aplicar() {
     let c = Cambios::nuevo(ruta());
     let cfg = Configuracion {
