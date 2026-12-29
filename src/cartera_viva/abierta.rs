@@ -3515,7 +3515,8 @@ mod pruebas {
             let coge: BTreeSet<_> = o.coge.keys().cloned().collect();
             assert_eq!(coge, if cogen { entran } else { BTreeSet::new() });
             // Se negocian veinticuatro millones al día
-            assert!(o.coge.values().all(|x| *x == 300.0), "{:?}", o.coge);
+            let bien = |x: &(f64, f64)| x.0 == 300.0 && x.1 >= 0.0;
+            assert!(o.coge.values().all(bien), "{:?}", o.coge);
             // El tres ya lleva todo lo suyo
             let lleno = con_uno(6_550.0, "C03USDT", 400.0, &mirada);
             o.al_minuto(&mirada, ahora, &lleno, &reglas, &mut memoria);

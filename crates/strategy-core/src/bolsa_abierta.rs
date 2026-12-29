@@ -762,12 +762,16 @@ impl Dia {
 
     /// A los que ganarían esos `puntos` básicos o más si su orden se llena, lo que se les coge ahora mismo del otro lado del
     /// libro: hasta esos `dolares`, el doble si negocian al día diez millones o más, y nunca más de lo que negocian en un
-    /// minuto corriente. PREREGISTRO_CRUZAR_LO_MEJOR.md (28 dic 2026).
-    pub fn coge(&self, notas: &[Nota], puntos: f64, dolares: f64) -> Vec<(usize, f64)> {
+    /// minuto corriente. Y al lado, en tanto por uno, lo que se puede pagar por encima del precio al que esperarían: lo que
+    /// prometen de más. PREREGISTRO_CRUZAR_LO_MEJOR.md (28 dic 2026).
+    pub fn coge(&self, notas: &[Nota], puntos: f64, dolares: f64) -> Vec<(usize, f64, f64)> {
         let mucho = |mueve: f64| if mueve < 1e7 { dolares } else { 2.0 * dolares };
+        let sobra = |i: usize| match notas.get(i) {
+            Some(Nota::Sitio(_, vale)) if *vale >= puntos => Some((vale - puntos) * 1e-4),
+            _ => None,
+        };
         (self.contratos.iter())
-            .filter(|c| matches!(notas.get(c.i), Some(Nota::Sitio(_, vale)) if *vale >= puntos))
-            .map(|c| (c.i, mucho(c.mueve).min(c.mueve / 1_440.0)))
+            .filter_map(|c| Some((c.i, mucho(c.mueve).min(c.mueve / 1_440.0), sobra(c.i)?)))
             .collect()
     }
 
@@ -966,9 +970,15 @@ mod pruebas {
             Nota::Fuera,
         );
         let v = d.coge(&notas, 45.0, 150.0);
-        assert_eq!(v, [(0, 150.0), (1, 150.0), (2, 300.0), (3, 50.0)]);
+        let cuanto: Vec<_> = v.iter().map(|x| (x.0, x.1)).collect();
+        assert_eq!(cuanto, [(0, 150.0), (1, 150.0), (2, 300.0), (3, 50.0)]);
+        assert!(v.iter().all(|x| x.2 == 0.0));
         assert!(d.coge(&notas, 45.1, 150.0).is_empty());
-        assert_eq!(d.coge(&notas, 20.0, 150.0).len(), N - 4);
+        // Lo que prometen de más es lo que se puede pagar de más
+        let v = d.coge(&notas, 20.0, 150.0);
+        assert_eq!(v.len(), N - 4);
+        let mas = |i| v.iter().find(|x| x.0 == i).map(|x| x.2).unwrap();
+        assert!((mas(0) - 25.0e-4).abs() < 1e-12 && (mas(N - 1) - 24.9e-4).abs() < 1e-12);
     }
 
     fn medidas(d: &Dia, m: &[Minutos], ahora: u64) -> Option<Vec<Result<[f64; MEDIDAS], Nota>>> {

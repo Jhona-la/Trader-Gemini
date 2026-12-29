@@ -40,6 +40,9 @@ fn a_trozos(peso: f64, hay: f64, trozo: Option<f64>) -> f64 {
     }
 }
 
+/// Lo que cobra Binance por no esperar, en puntos básicos. Prometer menos que eso no paga ni la comisión.
+const LO_QUE_COBRA: f64 = 4.0;
+
 /// Lo que manda desde cierto dinero. Lo que no se dice va como siempre.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
@@ -82,8 +85,9 @@ pub(super) struct Manda {
     /// Lo más que se lleva hacia un mismo lado, en veces la cuenta y contando lo que se mueve cada uno cuando se mueven todos. Si
     /// todo salta a la vez, lo del otro lado se vende enseguida a su precio y ya no tapa: lo que salva la cuenta es esto.
     pub(super) lado: Option<f64>,
-    /// La entrada que promete estos puntos básicos o más, una vez llena, no espera en el libro: coge en cada decisión lo que haya
-    /// al mejor precio del otro lado, hasta estos dólares. [`strategy_core::bolsa_abierta::Dia::coge`].
+    /// La entrada que promete más que estos puntos básicos, una vez llena y descontado lo que cuesta de más no esperar, coge en cada
+    /// decisión lo que haya del otro lado del libro, hasta estos dólares y hasta el precio en que deja de prometerlos.
+    /// [`strategy_core::bolsa_abierta::Dia::coge`].
     pub(super) cruza: Option<[f64; 2]>,
 }
 
@@ -142,7 +146,7 @@ impl Manda {
             && (0.05..=0.5).contains(&self.inclina)
             && self.lado.is_none_or(|x| (1.0..=14.0).contains(&x))
             && (self.cruza).is_none_or(|[puntos, dolares]| {
-                (15.0..=200.0).contains(&puntos) && (10.0..=1_000.0).contains(&dolares)
+                (LO_QUE_COBRA..=200.0).contains(&puntos) && (10.0..=1_000.0).contains(&dolares)
             })
     }
 
@@ -466,9 +470,9 @@ mod pruebas {
             ),
             (
                 "cruza",
-                vec![json!([15, 10]), json!([200, 1000])],
+                vec![json!([4, 10]), json!([200, 1000])],
                 vec![
-                    json!([14, 150]),
+                    json!([3.9, 150]),
                     json!([45, 9]),
                     json!([45, 1001]),
                     json!(45),

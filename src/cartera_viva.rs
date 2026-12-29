@@ -974,8 +974,9 @@ struct Objetivo {
     saltos: Mapa<f64>,
     /// A qué distancia del precio medio se vende con ganancia lo que se lleva de cada uno.
     gana: Mapa<f64>,
-    /// Los dólares que se cogen ya del otro lado del libro, de los que entran y prometen tanto que no esperan.
-    coge: Mapa<f64>,
+    /// Los dólares que se cogen ya del otro lado del libro, de los que entran y prometen tanto que no esperan, y lo que se puede
+    /// pagar de más que esperando.
+    coge: Mapa<(f64, f64)>,
     /// Las órdenes se ponen un escalón por delante del mejor precio, si hay sitio.
     delante: bool,
     /// La corrida se acaba: no se quiere nada, y lo que hay sale esperando en el libro.
@@ -1991,10 +1992,10 @@ impl Ronda {
         }
     }
 
-    fn coge(&mut self, coge: &Mapa<f64>) {
+    fn coge(&mut self, coge: &Mapa<(f64, f64)>) {
         for (i, s) in self.nombres.iter().enumerate() {
-            if let Some(dolares) = coge.get(s) {
-                self.mesa.coge(i, *dolares);
+            if let Some(&(dolares, mas)) = coge.get(s) {
+                self.mesa.coge(i, dolares, mas);
             }
         }
     }
@@ -7533,7 +7534,10 @@ mod pruebas {
             let mut o = de_bolsa(Mapa::from([(S.into(), (peso, 100.0))]));
             // Los dólares dan para cuatro décimas
             let dolares = 0.4 * contra.parse::<f64>().unwrap();
-            o.coge = Mapa::from([(S.into(), dolares), ("OTROUSDT".into(), 40.0)]);
+            o.coge = Mapa::from([
+                (S.into(), (dolares, 0.02)),
+                ("OTROUSDT".into(), (40.0, 0.02)),
+            ]);
             let quieta = de_bolsa(Mapa::from([(S.into(), (0.0, 100.0))]));
             let mut m = motor();
             assert!(paso(&mut m, T, &cuenta(0.0, INICIO), Some(&quieta)).is_empty());
@@ -7591,7 +7595,7 @@ mod pruebas {
     #[test]
     fn la_ronda_que_se_hace_coge_una_vez_en_cada_decision() {
         let mut o = de_bolsa(Mapa::from([(S.into(), (0.1, 100.0))]));
-        o.coge = Mapa::from([(S.into(), 40.4)]);
+        o.coge = Mapa::from([(S.into(), (40.4, 0.03))]);
         let mut m = motor();
         for (mirado, como) in [
             (T, "timeInForce=IOC"),
