@@ -261,6 +261,13 @@ fn fecha(t: u64) -> Option<String> {
     )
 }
 
+fn capital_ensayo(respaldo: f64, patrimonio: f64, sobra: &Resultado<Option<f64>>) -> Option<f64> {
+    if matches!(sobra, Ok(None)) && patrimonio < ensayo::DOLARES {
+        return None;
+    }
+    ensayo::capital(respaldo.min(patrimonio), sobra)
+}
+
 async fn revisar(
     l: &mut Lector<'_, impl Fuente>,
     h: &mut Hoja,
@@ -362,16 +369,26 @@ async fn revisar(
     }
     let joven = antiguedad(h, alta, ahora);
     let mut capital = garantia(h, &foto, &activos, ahora);
+    let (mut cuenta, sin_cruce) = posiciones(h, &foto, &riesgo);
     if let Some(ruta) = ensayo::ruta() {
         let sobra = ensayo::sobra(&ruta, huella);
         h.anotar(
             sobra.is_ok(),
             format!("Ensayo de {} dólares · {sobra:?}", ensayo::DOLARES),
         );
-        capital = capital.and_then(|x| ensayo::capital(x, &sobra));
+        // Misma base que cuenta() en el arranque dedicado, antes de retirar la reserva.
+        let contratos = contrato::EnUsdc::del_catalogo(&info, true)
+            .map_err(|_| "catálogo de ensayo inválido")?;
+        let patrimonio = cuenta.patrimonio
+            + contratos
+                .dinero(&foto)
+                .map_err(|_| "saldo USDC de ensayo incompleto")?;
+        if matches!(&sobra, Ok(None)) && patrimonio < ensayo::DOLARES {
+            h.anotar(false, "El estreno del ensayo necesita al menos 50 dólares");
+        }
+        capital = capital.and_then(|x| capital_ensayo(x, patrimonio, &sobra));
     }
     h.cuenta["respaldo_usdt"] = json!(capital);
-    let (mut cuenta, sin_cruce) = posiciones(h, &foto, &riesgo);
     if !apartados.is_empty() {
         let antes = lista.len();
         lista.retain(|s, _| !apartados.contains(s));
