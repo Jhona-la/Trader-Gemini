@@ -369,6 +369,18 @@ impl Motor {
             self.contrastar_cuenta = true;
             return Ok(false);
         }
+        // Durante las consultas de abiertas y cuenta pudo caducar la cobertura.
+        if oscuras && self.indice == 1 {
+            let comun = oido::abre(&self.comun);
+            let ahora = b.ahora();
+            if actual
+                .posiciones
+                .iter()
+                .any(|(s, q)| !comun.cubierta(s, *q, ahora))
+            {
+                return Ok(false);
+            }
+        }
         self.renovar(b, b.ahora(), true);
         let seguros = &self.registro.diario.seguros;
         Ok(self.auxiliares.is_empty()

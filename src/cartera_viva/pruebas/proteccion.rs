@@ -639,6 +639,7 @@ fn relevo_un_error_de_decision_espera_dos_minutos_antes_de_liquidar() {
 
 #[derive(Default)]
 struct Plaza {
+    caducar_al_consultar: Option<Arc<Mutex<Comun>>>,
     sin_condicionales: bool,
     cierre: Option<String>,
     ahora: u64,
@@ -804,6 +805,12 @@ impl Bolsa for Simulada {
     async fn abiertas(&self) -> Resultado<Abiertas> {
         let mut p = self.plaza.lock().unwrap();
         p.consultas += 1;
+        if let Some(comun) = p.caducar_al_consultar.take() {
+            let orden = p.algos.values_mut().next().unwrap();
+            orden["algoStatus"] = "EXPIRED".into();
+            let aviso = json!({"caid": orden["clientAlgoId"], "X": "EXPIRED"});
+            oido::abre(&comun).aviso_parada(&aviso);
+        }
         if p.sin_red || p.sin_lista {
             return Err("consulta sin red".into());
         }
@@ -845,6 +852,22 @@ impl Bolsa for Simulada {
             sigue: false,
         })
     }
+}
+
+#[tokio::test]
+async fn caducidad_durante_abiertas_impide_firmar_relevo() {
+    let (b, mut m) = iniciar();
+    m.indice = 1;
+    oido::abre(&m.comun).oscuras = Some(2.);
+    pulso(&b, &mut m, 0, 100., false).await;
+    pulso(&b, &mut m, 30_000, 100., false).await;
+    let c = b.cuenta(true).await.unwrap();
+    assert!(oido::abre(&m.comun).cubierta(A, 1., b.ahora()));
+    b.plaza.lock().unwrap().caducar_al_consultar = Some(m.comun.clone());
+    let reglas = Mapa::from([(A.into(), reglas_prueba())]);
+    let firma = m.entregar(&b, &c, &reglas, T, &mut vec![]).await.unwrap();
+    assert!(!oido::abre(&m.comun).cubierta(A, 1., b.ahora()));
+    assert!(!firma);
 }
 
 fn iniciar() -> (Arc<Simulada>, Motor) {

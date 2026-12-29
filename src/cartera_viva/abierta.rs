@@ -475,8 +475,11 @@ impl Mirada {
             return Ok(m);
         }
         canal.inspect(|c| c.pregunta());
-        let m = Self::por_red(b, [true, abierta, abierta]).await?;
+        let mut m = Self::por_red(b, [true, abierta, abierta]).await?;
         canal.inspect(|c| c.rellena(&m));
+        if let Some(actual) = canal.and_then(Canal::mirada) {
+            m.libros = actual.libros;
+        }
         Ok(m)
     }
 
@@ -2789,6 +2792,51 @@ mod pruebas {
             assert!(bien, "{cero:?} {salen:?}");
             assert!(pronto(salen[1], 150), "{cero:?} {salen:?}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn la_red_repone_el_par_solo_si_el_cero_es_anterior() {
+        let feria = Feria::nueva(T);
+        let foto = Mirada::pide(&feria, true).await.unwrap();
+        let c = Canal::falso(&foto);
+        let mut b = EnMarcha::nueva(Some(c), feria, 0..0);
+        b.red_ms = 230;
+        let canal = b.canal().unwrap();
+        let s = nombre(3);
+        let vaciar = || canal.inyecta(json!({"e":"bookTicker","s":s,"b":0,"a":777.}));
+        vaciar();
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let llega = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            vaciar();
+        };
+        let falta = [false, false, true];
+        let (fin, ()) = tokio::join!(canal.completar(&b, falta), llega);
+        fin.unwrap();
+        assert!(!canal.reciente().unwrap().0.libros.contains_key(&s));
+        tokio::time::advance(Duration::from_millis(1)).await;
+        canal.completar(&b, falta).await.unwrap();
+        assert_eq!(
+            canal.reciente().unwrap().0.libros[&s],
+            Mirada::pide(&b.feria, true).await.unwrap().libros[&s]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn la_primera_lectura_no_trae_una_compra_ya_retirada() {
+        let feria = Feria::nueva(T);
+        let foto = Mirada::pide(&feria, true).await.unwrap();
+        let s = nombre(3);
+        assert!(foto.libros.contains_key(&s));
+        let c = Canal::falso(&foto);
+        c.corta();
+        c.inyecta(json!({"e":"bookTicker","s":s,"b":0,"a":777.}));
+        assert!(c.mirada().is_none());
+        let b = EnMarcha::nueva(Some(c), feria, 0..0);
+        let m = Mirada::pide(&b, true).await.unwrap();
+        assert!(!m.libros.contains_key(&s));
+        assert_eq!(m.libros.len(), foto.libros.len() - 1);
+        assert_eq!(m.precios.len(), foto.precios.len());
     }
 
     #[tokio::test(start_paused = true)]

@@ -61,6 +61,17 @@ class Pagos(unittest.TestCase):
         self.assertEqual(datos["B"], [[20, -0.0002, None]])
         self.assertFalse(self.aviso)
 
+    def test_horario_no_admite_ocho_horas_ni_cola_larga(self):
+        hora = 3_600_000
+        with tempfile.TemporaryDirectory() as d:
+            ruta = Path(d) / "cierre.tratos"
+            ruta.write_bytes(struct.pack("<8sQII32s5392xII", b"TRATOS1\0", 0, 10, 1, b"A", 2, 0))
+            serie = [[h * hora, 0., None] for h in (1, 2, 3)]
+            pagos.comprueba(ruta, {"A": serie}, 4 * hora + 1000)
+            for filas, fin in [(serie + [[11 * hora, 0., None]], 11 * hora), (serie, 4 * hora + 1001)]:
+                with self.assertRaisesRegex(ValueError, "A"):
+                    pagos.comprueba(ruta, {"A": filas}, fin)
+
     def test_no_pasa_de_cien_peticiones_cada_cinco_minutos(self):
         # Es lo que deja Binance con más de doscientos por página
         self.assertGreaterEqual(100 * pagos.ESPERA, 300)
@@ -85,6 +96,25 @@ class Pagos(unittest.TestCase):
             with self.subTest(pagina=pagina):
                 self.assertEqual(self.baja([pagina]), [None])
                 self.assertIn("0.pagos", self.aviso)
+
+    def test_mil_en_un_instante_no_ocultan_otro_contrato(self):
+        llena = [fila(str(i), 120) for i in range(1000)]
+        def abre(url, timeout):
+            consulta = parse_qs(urlsplit(url).query)
+            simbolo = consulta.get("symbol")
+            pagina = llena if not simbolo else [fila(simbolo[0], 120), fila(simbolo[0], 200)]
+            return io.BytesIO(json.dumps(pagina).encode())
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(pagos.time, "sleep"):
+            ruta = Path(d) / "cierre.pagos"
+            ruta.with_suffix(".tratos").write_bytes(struct.pack("<8sQII", b"TRATOS1\0", 0, 1, 2) +
+                b"".join(struct.pack("<32s5392xII", s, 2, 0) for s in (b"0", b"1000")))
+            pagos.completa([(ruta, 100, 200)], abre, lambda r, escribe: escribe(r))
+            self.assertTrue(ruta.exists(), "no se resolvió el instante saturado")
+            datos = json.loads(ruta.read_text())
+            self.assertEqual(set(datos), {"0", "1000"})
+            for serie in datos.values():
+                self.assertEqual([p[0] for p in serie], [20, 100])
 
     def test_corte_sin_avance_o_a_mitad_no_publica(self):
         llena = [fila(str(i), 120) for i in range(1000)]
@@ -111,6 +141,17 @@ class Pagos(unittest.TestCase):
             self.assertFalse(self.sigue)
             self.assertEqual(len(self.pedidas), 1)
             self.assertIn(str(codigo), self.aviso)
+
+    def test_cambia_de_ocho_a_cuatro(self):
+        hora = 3_600_000
+        with tempfile.TemporaryDirectory() as d:
+            ruta = Path(d) / "cierre.tratos"
+            ruta.write_bytes(struct.pack("<8sQII32s5392xII", b"TRATOS1\0", 0, 32, 1, b"A", 2, 0))
+            serie = [[h * hora, 0., None] for h in (8, 16, 20, 24, 28, 32)]
+            pagos.comprueba(ruta, {"A": serie}, 33 * hora)
+            del serie[3]
+            with self.assertRaisesRegex(ValueError, "A"):
+                pagos.comprueba(ruta, {"A": serie}, 33 * hora)
 
     def test_un_contrato_ausente_o_con_un_hueco_no_es_un_cero(self):
         hora = 3_600_000

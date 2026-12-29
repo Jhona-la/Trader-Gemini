@@ -1665,8 +1665,29 @@ fn al_agotarse_el_calendario_solo_pasa_la_salida() {
     ));
     assert!(comun.respalda(&p, T));
     assert!(!comun.respalda(&p, T + 1));
+    let vencida = comun.aperturas.clone();
+    drop(comun);
+    let mut actuales = ajustes(&Configuracion::default()).unwrap();
+    actuales.aperturas = vencida;
+    let mut siguientes = actuales.clone();
+    let datos = json!({"C19USDT":{"propio":0.2,"antes":35,
+        "sesiones":[[T-18*HORA_MS,T]]}});
+    siguientes.aperturas = Some(Arc::new(
+        Aperturas::lee(datos.to_string().as_bytes()).unwrap(),
+    ));
+    let originales = actuales.clone();
+    bolsa.cambiar_ajustes(&mut actuales, &siguientes);
+    assert!(oido::abre(&bolsa.comun).respalda(&p, T + 1));
+    bolsa.cambiar_ajustes(&mut actuales, &originales);
+    let mut comun = oido::abre(&bolsa.comun);
+    assert!(!comun.respalda(&p, T + 1));
     let cierre = Pedido::cierre(s, 0.1, 17, Some(reglas_prueba())).unwrap();
     assert!(comun.respalda(&cierre, T + 1));
+    // El otro motor vio el suelo: lo que ya iba a salir no sale, y cerrar se puede
+    comun.aperturas = None;
+    assert!(comun.respalda(&p, T));
+    comun.agotada = true;
+    assert!(!comun.respalda(&p, T) && comun.respalda(&cierre, T));
 }
 
 // Sin revisar el saldo al salir, el otro motor ya pudo invalidar su foto mientras se guardaba.

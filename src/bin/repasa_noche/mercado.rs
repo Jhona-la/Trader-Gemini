@@ -14,6 +14,9 @@ pub(super) struct Publicos {
     pub(super) pedidos: usize,
     #[cfg(test)]
     pub(super) inventados: bool,
+    /// Primer día que aún no se ha publicado.
+    #[cfg(test)]
+    pub(super) falta: u64,
 }
 
 impl Publicos {
@@ -25,6 +28,8 @@ impl Publicos {
             pedidos: 0,
             #[cfg(test)]
             inventados: false,
+            #[cfg(test)]
+            falta: u64::MAX,
         }
     }
 
@@ -70,6 +75,10 @@ impl Publicos {
                 .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
         {
             return Err("contrato inválido en el catálogo".into());
+        }
+        #[cfg(test)]
+        if self.inventados && dia >= self.falta {
+            return Ok(Vec::new());
         }
         #[cfg(test)]
         if self.inventados {

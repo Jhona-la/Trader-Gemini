@@ -237,6 +237,10 @@ impl Oido {
                 libro.map(|l| l.1),
             ];
             for (cual, x) in trae.into_iter().enumerate() {
+                // Un cero explícito también es información recibida.
+                if TRAE[1].contains(&cual) && f.1[cual].load(Relaxed) != 0 {
+                    continue;
+                }
                 if let (None, Some(x)) = (f.lee(cual), x) {
                     f.1[cual].store(self.hora(), Relaxed);
                     f.pon(cual, x);
@@ -393,6 +397,26 @@ impl Canal {
         self.filas_locales(red, false).map(|(v, _)| v)
     }
 
+    pub(super) fn actualiza_respuesta(&self, datos: &mut Value, pedido: Instant) {
+        let _ = self.libros(Some((datos, pedido)));
+        let locales = abre(&self.locales);
+        let Some((o, _)) = locales.as_ref() else {
+            return;
+        };
+        let Some(m) = &o.locales else { return };
+        let m = abre(m);
+        for fila in datos.as_array_mut().into_iter().flatten() {
+            let Some(s) = fila["symbol"].as_str() else {
+                continue;
+            };
+            if let Some((_, t, aviso)) = m.get(s) {
+                if *t > pedido {
+                    *fila = aviso.clone();
+                }
+            }
+        }
+    }
+
     pub(super) fn filas_locales(
         &self,
         red: Option<(&Value, Instant)>,
@@ -403,7 +427,7 @@ impl Canal {
         let mut m = abre(o.locales.as_ref()?);
         let hora = o.hablan[1].load(Relaxed);
         if hora == 0 || o.hora().saturating_sub(hora) >= COTIZACION_VIEJA_MS {
-            m.clear();
+            // Caduca el precio, pero la secuencia sólo se reinicia al reconectar.
             return None;
         }
         if let Some((datos, inicio)) = red {
@@ -544,10 +568,17 @@ impl Canal {
                 libro.map(|l| &l.0),
                 libro.map(|l| &l.1),
             ];
+            let falta_lado = TRAE[1].iter().any(|&k| f.lee(k).is_none());
+            let reponer = falta_lado && TRAE[1].iter().all(|&k| f.1[k].load(Relaxed) < inicio);
             for (k, x) in datos.into_iter().enumerate() {
                 let t = f.1[k].load(Relaxed);
                 let viejo = k == INDICE && inicio.saturating_sub(t) > 2000;
-                if let Some(&x) = x.filter(|_| t == 0 || viejo) {
+                let admite = if TRAE[1].contains(&k) {
+                    reponer
+                } else {
+                    t == 0 || viejo
+                };
+                if let Some(&x) = x.filter(|_| admite) {
                     f.pon(k, x);
                     f.1[k].store(inicio, Relaxed);
                 }
@@ -1157,6 +1188,51 @@ mod pruebas {
         assert_eq!((falta, foto.indices[T]), ([false; 3], 12.));
         c.corta();
         assert!(c.reciente().is_none());
+    }
+
+    fn mesa_de_prueba() -> (Canal, Arc<Oido>) {
+        let c = Canal::default();
+        let mut o = Oido::nuevo(&[T]);
+        o.locales = Some(Mutex::default());
+        let o = Arc::new(o);
+        *abre(&c.locales) = Some((o.clone(), JoinSet::new()));
+        o.abre(1);
+        (c, o)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn caducar_no_autoriza_un_libro_anterior() {
+        let (c, o) = mesa_de_prueba();
+        assert!(o.recibe(1, LIBRO));
+        tokio::time::advance(Duration::from_millis(COTIZACION_VIEJA_MS)).await;
+        assert!(c.libros(None).is_none());
+        assert!(o.recibe(1, &LIBRO.replace("400900217", "400900216")));
+        assert!(c.libros(None).is_none());
+        o.abre(1);
+        assert!(o.recibe(1, &LIBRO.replace("400900217", "400900216")));
+        assert!(c.libros(None).is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn el_aviso_prevalece_en_la_respuesta_en_curso() {
+        let (c, o) = mesa_de_prueba();
+        let pedido = Instant::now();
+        tokio::time::advance(Duration::from_millis(10)).await;
+        assert!(o.recibe(1, &LIBRO.replace("401.00", "0.00")));
+        let mut datos = json!([{"symbol":T,"bidPrice":"401","askPrice":"401.20"},
+                               {"symbol":"OTRAUSDT","bidPrice":"1","askPrice":"2"}]);
+        c.actualiza_respuesta(&mut datos, pedido);
+        let libros = leer_libros(&datos, 100).unwrap();
+        assert!(!libros.contains_key(T));
+        assert_eq!(libros["OTRAUSDT"].compra, 1.);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn la_foto_inicial_no_resucita_la_compra() {
+        let o = abierto();
+        assert!(o.recibe(1, &LIBRO.replace("401.00", "0.00")));
+        o.rellena(&mirada(401.1, 401., (401., 401.2)));
+        assert!(!o.mirada().unwrap().libros.contains_key(T));
     }
 
     fn abierto() -> Oido {

@@ -3723,7 +3723,9 @@ impl Bolsa for Testnet {
             }
             self.en_usdc()?.catalogo(&mut v)?;
         } else if matches!(dato, Dato::Libros) {
-            let _ = canal.and_then(|c| c.libros(Some((&v, pedido))));
+            if let Some(c) = canal {
+                c.actualiza_respuesta(&mut v, pedido);
+            }
             self.en_usdc()?.traducir(&mut v, |_| Ok(false))?;
         }
         Ok(v)
@@ -4285,6 +4287,10 @@ impl Comun {
         if self.tope.is_none() || p.no_abre() {
             return true;
         }
+        // El otro motor pudo ver el suelo entre dos lecturas de éste
+        if self.agotada {
+            return false;
+        }
         let s = &p.simbolo;
         if self.sentidos.contains_key(s) && self.cabe_el_lado(s, t).is_none() {
             return false;
@@ -4485,14 +4491,18 @@ struct LimiteLados {
 
 impl LimiteLados {
     fn de(v: &cerrada::Vivo, c: &Cuenta) -> Option<Self> {
-        let cerrada::Regla::Abierta(dia, _) = &v.regla else {
-            return None;
+        let (maximo, juntos) = v.limite_lados()?;
+        // En cierres la inclinación neta ya se decide en la foto.
+        let inclina = if v.abierta() {
+            v.manda.inclina * v.manda.veces(v.ajustes.veces)
+        } else {
+            f64::INFINITY
         };
         Some(Self {
-            maximo: v.manda.lado?,
-            inclina: v.manda.inclina * v.manda.veces(v.ajustes.veces),
+            maximo,
+            inclina,
             parte: v.dinero(c) / c.patrimonio,
-            beta: v.nombres.iter().cloned().zip(dia.con_todos()).collect(),
+            beta: v.nombres.iter().cloned().zip(juntos).collect(),
         })
     }
 }
@@ -4558,6 +4568,13 @@ struct Motor {
 }
 
 impl Motor {
+    // La decisión y el último control de envío deben mirar las mismas sesiones.
+    fn cambiar_ajustes(&self, actuales: &mut cerrada::Ajustes, nuevos: &cerrada::Ajustes) {
+        let mut comun = oido::abre(&self.comun);
+        actuales.clone_from(nuevos);
+        comun.aperturas = actuales.aperturas.clone();
+    }
+
     fn nuevo(registro: Registro, ahora: u64) -> Self {
         let seguimiento = registro
             .pendientes
@@ -5063,8 +5080,18 @@ impl Motor {
     fn programar(
         &mut self,
         ahora: u64,
+        altas: Vec<(usize, Pedido, f64)>,
+        mas: bool,
+    ) -> Vec<Pedido> {
+        self.programar_lote(ahora, altas, mas, false)
+    }
+
+    fn programar_lote(
+        &mut self,
+        ahora: u64,
         mut altas: Vec<(usize, Pedido, f64)>,
         mas: bool,
+        solo_bajas: bool,
     ) -> Vec<Pedido> {
         let retirar = {
             let c = oido::abre(&self.comun);
@@ -5094,6 +5121,7 @@ impl Motor {
             .iter_mut()
             .filter(|(_, v)| {
                 mas && !v.en_vuelo
+                    && (!solo_bajas || v.quitar && v.paso == Paso::Esperar)
                     && v.toca(ahora)
                     && v.paso != Paso::Contrastar
                     // Tras un GET temprano sigue pendiente el cambio, pero ya se puede quitar.
@@ -5515,6 +5543,8 @@ impl Motor {
         if salida.is_empty() {
             self.gestionar(ahora, libros, parada, None)
         } else {
+            // Los cierres ya ocupan turno. Aprovechar los libres para retirar órdenes vivas.
+            salida.extend(self.programar_lote(ahora, Vec::new(), true, true));
             Ok(salida)
         }
     }
@@ -6476,7 +6506,7 @@ async fn vigilar<B: Bolsa>(
             vuelta = None;
             if let Receta::Bolsa(a) = &mut receta {
                 let mas = !a.quita.is_subset(&p.ajustes.quita);
-                *a = p.ajustes.clone();
+                motor.cambiar_ajustes(a, &p.ajustes);
                 por_precio = b
                     .canal()
                     .filter(|_| config.cada_precio && a.semana.is_some() && a.en_uno.is_some());
@@ -9458,6 +9488,31 @@ mod pruebas {
             m.respuesta(&p[0], Err("respuesta perdida".into()), T);
             let v = paso(&mut m, T + 1000, &c, Some(&objetivo()));
             assert_eq!((v.len(), v[0].metodo, v[0].id), (1, Metodo::Get, p[0].id));
+        }
+    }
+
+    #[test]
+    fn freno_retira_la_entrada_en_la_misma_tanda_que_otro_cierre() {
+        for n in [1, 16] {
+            let mut m = motor();
+            let alta = primero(&mut m);
+            m.respuesta(
+                &alta,
+                Ok(Respuesta::Parte {
+                    llenado: 0.,
+                    sigue: true,
+                }),
+                100,
+            );
+            let mut c = cuenta(0., 940.);
+            for i in 0..n {
+                c.posiciones.insert(format!("X{i:02}USDT"), 0.1);
+            }
+            let lote = paso(&mut m, T + 1000, &c, None);
+            assert_eq!(lote.iter().filter(|p| p.metodo == Metodo::Post).count(), n);
+            assert_eq!(lote.len(), (n + 1).min(MAX_ENVIOS));
+            let baja = |p: &Pedido| p.id == alta.id && p.metodo == Metodo::Delete;
+            assert_eq!(lote.iter().any(baja), n == 1);
         }
     }
 

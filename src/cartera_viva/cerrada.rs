@@ -318,7 +318,7 @@ pub(super) struct Quieren {
     pub(super) coge: Mapa<(f64, f64)>,
 }
 
-/// Lo que va a cada lado entre semana, en partes del total, y lo más que puede ir. Cada contrato cuenta lo que se mueve cuando se
+/// Lo que va a cada lado, en partes del total, y lo más que puede ir. Cada contrato cuenta lo que se mueve cuando se
 /// mueven todos: el que va al revés que los demás, en el otro lado, y el que no se sabe, como uno corriente.
 #[derive(Default)]
 struct Lados {
@@ -523,6 +523,14 @@ impl Vivo {
         minima(self.veces() * cuenta, corriente)
     }
 
+    /// La misma foto y el mismo escalón para repartir y para respaldar las órdenes en libro.
+    pub(super) fn limite_lados(&self) -> Option<(f64, Vec<f64>)> {
+        Some(match &self.regla {
+            Regla::Abierta(dia, _) => (self.manda.lado?, dia.con_todos()),
+            Regla::Cerrada(foto) => (self.cierra.lado?, foto.con_todos()),
+        })
+    }
+
     /// Lo que se pone ahora entre todos, en veces la cuenta.
     fn veces(&self) -> f64 {
         match self.abierta() {
@@ -617,12 +625,12 @@ impl Vivo {
         // initialMargin incluye el resto en libro. Reservar toma el máximo, sin volver a sumar la parte llena.
         let mut margen = cuenta.clone();
         let mut mantenimiento = 0.0;
-        // Con la bolsa abierta, lo más que va a cada lado, y lo que ya va: también lo que se lleva de los que esta hora no tienen
+        // Lo más que va a cada lado, y lo que ya va: también lo que se lleva de los que esta hora no tienen
         // velas, que no están en la lista
         let mut fuera = 0.0;
         let mut lados = Lados::default();
-        if let (Regla::Abierta(dia, _), Some(x)) = (&self.regla, self.manda.lado) {
-            (lados.juntos, lados.tope) = (dia.con_todos(), Some(x / veces));
+        if let Some((x, juntos)) = self.limite_lados() {
+            (lados.juntos, lados.tope) = (juntos, Some(x / veces));
         }
         for (s, q) in &cuenta.posiciones {
             let i = self.nombres.iter().position(|x| x == s);
@@ -1375,6 +1383,119 @@ pub(super) mod pruebas {
         assert_eq!(l.cabe(0, 1.0), f64::INFINITY);
     }
 
+    // Cae si se netean los lados, se pierde el suelo o el último se adelanta al penúltimo.
+    #[test]
+    fn lado_tres_compras_dos_ventas_y_un_exceso() {
+        let mut l = Lados {
+            juntos: vec![1., 2., 0.01, -1., -0.5, 1.],
+            tope: Some(4.),
+            ..Default::default()
+        };
+        l.suma(5, -5., 5.);
+        for (i, pide, sale) in [
+            (0, 1., 1.),
+            (1, 0.5, 0.5),
+            (2, 5., 5.),
+            (3, -0.5, -0.5),
+            (4, -2., -1.),
+            (5, -1., 0.),
+        ] {
+            let cabe = l.cabe(i, pide);
+            let agrega = pide.signum() * cabe.min(pide.abs());
+            assert_eq!(agrega, sale);
+            l.suma(i, pide, agrega.abs());
+        }
+        assert_eq!(l.van, [4., 5.]);
+    }
+
+    // Cae si se omite el descuento entre contratos, se invierte la prioridad o se hereda el lado del día.
+    #[test]
+    fn lado_del_cierre_respeta_el_orden_y_la_ausencia() {
+        let (mut v, mirada, reglas) = escenario(0.35);
+        let c = con_palanca(20, 1e9);
+        let pesos = |v: &Vivo| {
+            v.pesos(&mirada, v.mirado, &c, &reglas, &mut Memoria::default())
+                .unwrap()
+                .pesos
+        };
+        let antes = pesos(&v);
+        v.manda.lado = Some(1.);
+        v.cierra = Cierra::lee("{}").unwrap();
+        assert_eq!(pesos(&v), antes);
+        v.cierra = Cierra::lee(r#"{"lado":1}"#).unwrap();
+        let ahora = pesos(&v);
+        for signo in [-1.0_f64, 1.] {
+            let suma = |p: &Mapa<(f64, f64)>| {
+                p.values()
+                    .map(|(x, _)| (signo * *x).max(0.) * 7.)
+                    .sum::<f64>()
+            };
+            assert!(suma(&antes) > 1. && suma(&ahora) <= 1. + 1e-9);
+        }
+        for s in ["C19USDT", "C18USDT"] {
+            assert_ne!(antes[s].0, 0.);
+            assert_eq!(ahora[s], antes[s]);
+        }
+    }
+
+    // Cae si se presta el resto pendiente, se duplica el parcial o se permiten catorce veces.
+    #[test]
+    fn lado_cuatro_reserva_en_el_mismo_segundo_y_rechaza_catorce() {
+        let (mut v, _, _) = escenario(0.35);
+        v.cierra = Cierra::lee(r#"{"lado":4}"#).unwrap();
+        let c = con_palanca(20, 1e9);
+        let mut comun = Comun::default();
+        comun.tope = Some(14.);
+        comun.lados = LimiteLados::de(&v, &c);
+        comun.fotos = vec![c; 2];
+        for s in ["A", "B"] {
+            comun.marcas.insert(s.into(), (T, 100.));
+            comun.sentidos.insert(s.into(), 1.);
+        }
+        comun.reservas.insert("A".into(), (0., 3.));
+        assert!(comun.cabe_el_lado("A", T).is_some());
+        for (cantidad, cabe) in [(1., true), (1.01, false), (11., false)] {
+            comun.fotos[1].posiciones.clear();
+            comun.reservas.insert("B".into(), (0., cantidad));
+            assert_eq!(comun.cabe_el_lado("B", T).is_some(), cabe);
+            comun.fotos[1].posiciones.insert("A".into(), 1.5);
+            assert_eq!(comun.cabe_el_lado("B", T).is_some(), cabe);
+        }
+        comun.reservas.remove("A");
+        comun.reservas.insert("B".into(), (0., 2.5));
+        assert!(comun.cabe_el_lado("B", T).is_some());
+    }
+
+    // Cae si al agotar el lado se bloquea cerrar o se fuerza liquidar en vez de reducir un trozo.
+    #[test]
+    fn lado_agotado_deja_cerrar_y_reducir() {
+        let (mut v, mirada, reglas) = escenario(0.35);
+        let mut c = con_palanca(20, 1e9);
+        let s = "C18USDT";
+        c.posiciones.insert(s.into(), -1.2);
+        let queda = |v: &Vivo| {
+            let q = v
+                .pesos(&mirada, v.mirado, &c, &reglas, &mut Memoria::default())
+                .unwrap();
+            q.pesos[s].0 * 700.
+        };
+        v.cierra = Cierra::lee(r#"{"sale":[0.1,10,10]}"#).unwrap();
+        let antes = queda(&v);
+        v.cierra.lado = Some(1.);
+        assert!((antes + 110.).abs() < 1e-8);
+        assert_eq!(queda(&v), antes);
+        let mut comun = Comun::default();
+        comun.tope = Some(14.);
+        comun.lados = LimiteLados::de(&v, &c);
+        comun.fotos = vec![c; 2];
+        comun.sentidos.insert(s.into(), -1.);
+        comun.marcas.insert(s.into(), (T, 100.));
+        assert!(comun.cabe_el_lado(s, T).is_none());
+        for cantidad in [-1.2, -0.1] {
+            assert!(comun.respalda(&Pedido::cierre(s, cantidad, 9, None).unwrap(), T));
+        }
+    }
+
     /// Con la bolsa cerrada y mucho dinero se entra y se sale por partes, y cada uno lleva lo que diga la regla de ese dinero. El
     /// caso que debe fallar: que se pida de una vez todo lo que le toca, que se suelte entero, o que con poco dinero cambie algo.
     #[test]
@@ -1382,7 +1503,7 @@ pub(super) mod pruebas {
         let con_parte = |pone: f64, en_uno: f64, veces: f64, pierde: f64, cierres: Value| {
             let (mut v, mirada, reglas) = escenario(en_uno);
             (v.ajustes.veces, v.ajustes.pierde) = (veces, pierde);
-            // El tope de cada lado es de entre semana: aquí no quita nada
+            // El lado de reglas no debe heredarse en cierres.
             let archivo = json!({"pone": [1, pone], "reglas": [{"lado": 1}], "cierres": cierres});
             let archivo = archivo.to_string();
             v.ajustes.repartidor = Some(Arc::new(Repartidor::lee(archivo.as_bytes()).unwrap()));

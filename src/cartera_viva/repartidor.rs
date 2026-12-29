@@ -214,6 +214,9 @@ pub struct Cierra {
     suyo: Option<f64>,
     /// Lo más que se inclina hacia un lado lo que se lleva, en partes de lo que se pone entre todos.
     inclina: Option<f64>,
+    /// Máximo por sentido del riesgo, en veces el capital de cierre.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) lado: Option<f64>,
     /// Lo más que se añade a un contrato en cada decisión, y lo más que se suelta de lo que ya no se quiere. Sin decirlo, todo de
     /// una vez: con mucho dinero, eso sólo se llena entero cuando quien lo llena sabe algo.
     entra: Option<Parte>,
@@ -234,6 +237,7 @@ impl Cierra {
             && entre(self.pierde, 0.01, 0.2)
             && entre(self.suyo, 0.0005, 0.05)
             && entre(self.inclina, 0.05, 0.6)
+            && entre(self.lado, 1.0, 14.0)
             && self.entra.is_none_or(vale_parte)
             && self.sale.is_none_or(vale_parte)
     }
@@ -446,6 +450,26 @@ mod pruebas {
 
     fn lee(v: Value) -> Option<Repartidor> {
         Repartidor::lee(v.to_string().as_bytes())
+    }
+
+    // Cae si se comparte el escalón, se exige lado o se relaja cualquiera de los dos rangos.
+    #[test]
+    fn lado_es_independiente_en_cada_escalon() {
+        for x in [0, 1, 14, 20] {
+            let bien = x == 1 || x == 14;
+            assert_eq!(lee(json!({"reglas":[{"lado":x}]})).is_some(), bien);
+            assert_eq!(
+                lee(json!({"reglas":[{}],"cierres":[{"lado":x}]})).is_some(),
+                bien
+            );
+        }
+        let r = lee(json!({"reglas":[{},{"desde":40000,"lado":4}],
+                           "cierres":[{},{"desde":40000,"lado":3}]}))
+        .unwrap();
+        for (capital, dia, noche) in [(6415., None, None), (40000., Some(4.), Some(3.))] {
+            assert_eq!(r.manda(capital, None).1.lado, dia);
+            assert_eq!(r.cierra(capital, None).unwrap().1.lado, noche);
+        }
     }
 
     /// El caso que debe fallar: un archivo con una cifra que no vale, un nombre mal escrito o sin regla para el poco dinero
