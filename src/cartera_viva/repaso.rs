@@ -282,6 +282,24 @@ struct Orden {
 }
 
 impl Orden {
+    /// La que se manda para pasar de lo que se tiene a lo que se quiere, si la dejan salir. Si no cambia de precio, sigue en su sitio
+    /// de la cola.
+    fn pide(quiere: f64, tiene: f64, p: &Paso, f: Filtro, previa: Option<Self>) -> Option<Self> {
+        let falta = quiere - tiene;
+        let lado = usize::from(falta < 0.0);
+        let precio = p.libro[lado];
+        let hay = precio.is_finite() && !p.rechaza[lado];
+        let sigue = previa.filter(|o| (o.lado, o.precio) == (lado, precio));
+        (falta.abs() > 0.5 * f.step_size && hay)
+            .then(|| Self {
+                lado,
+                precio,
+                falta: falta.abs(),
+                le_toca: sigue.as_ref().map_or(0.0, |o| o.le_toca),
+            })
+            .filter(|o| o.admisible(f, tiene, sigue.as_ref()))
+    }
+
     fn admisible(&self, f: Filtro, posicion: f64, previa: Option<&Orden>) -> bool {
         // El resto intacto ya estaba en el libro. Cambiar precio o cantidad exige otra validación.
         if previa.is_some_and(|o| {
@@ -825,22 +843,8 @@ impl<'a> Visto<'a> {
                 }
             }
             for (j, i, filtro) in &suyos {
-                let falta: f64 = quiere[*i] - tiene[*i];
-                let lado = usize::from(falta < 0.0);
-                let Paso { libro, rechaza, .. } = self.paso(k)[*j];
-                let precio = libro[lado];
-                let hay = precio.is_finite() && !rechaza[lado];
-                let vale = falta.abs() > 0.5 * filtro.step_size && hay;
-                // Si no cambia de precio, sigue en su sitio de la cola
-                let sigue = (ordenes[*i].take()).filter(|o| (o.lado, o.precio) == (lado, precio));
-                ordenes[*i] = vale
-                    .then(|| Orden {
-                        lado,
-                        precio,
-                        falta: falta.abs(),
-                        le_toca: sigue.as_ref().map_or(0.0, |o| o.le_toca),
-                    })
-                    .filter(|o| o.admisible(*filtro, tiene[*i], sigue.as_ref()));
+                let p = &self.paso(k)[*j];
+                ordenes[*i] = Orden::pide(quiere[*i], tiene[*i], p, *filtro, ordenes[*i].take());
             }
         }
         for (j, i, _) in suyos.iter().filter(|(_, i, _)| tiene[*i] != 0.0) {
@@ -909,14 +913,20 @@ mod pruebas {
         p.toca[0] = 60.;
         let [vista, extra] = o.llena(&p, 1., false);
         assert_eq!([vista, extra], [0., 6.]);
-        let nueva = Orden {
-            falta: 8. - extra,
+        // Se quieren 8 y entraron 6 en viaje: las 2 que faltan no llegan al mínimo de 5 y no salen
+        let pide = |quiere, tiene, previa: Option<&Orden>| {
+            Orden::pide(quiere, tiene, &p, f, previa.cloned()).map(|o| (o.lado, o.falta))
+        };
+        assert_eq!(pide(8., extra, Some(&o)), None);
+        assert_eq!(pide(11., extra, None), Some((0, 5.)));
+        // Si ya esperaba en el libro y no cambia, sigue; y para soltar no hay mínimo de dólares
+        let resto = Orden {
+            falta: 2.,
             ..o.clone()
         };
-        assert!(!nueva.admisible(f, extra, Some(&o)));
-        assert!(nueva.admisible(f, extra, Some(&nueva)));
-        assert!(nueva.admisible(f, -extra, None));
-        assert!(Orden { falta: 5., ..nueva }.admisible(f, extra, None));
+        assert_eq!(pide(8., extra, Some(&resto)), Some((0, 2.)));
+        assert_eq!(pide(0., 2., None), Some((1, 2.)));
+        assert_eq!(pide(-1., 2., None), None);
     }
 
     #[test]
