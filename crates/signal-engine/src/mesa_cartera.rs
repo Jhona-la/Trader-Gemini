@@ -378,7 +378,8 @@ impl Mesa {
             l.coge = (l.coge)
                 .map(|g| Golpe {
                     desde: g.desde.or(Some(ahora_ms)),
-                    tope: falta.map_or(g.tope, |f| hasta_donde(g, f.0, libro)),
+                    // También mientras no llega al mínimo de la plaza: si llega porque ha subido, esa subida no se paga
+                    tope: hasta_donde(g, resta, libro),
                     ..g
                 })
                 .filter(|g| (g.desde).is_some_and(|t| ahora_ms.saturating_sub(t) < COGE_MS));
@@ -560,11 +561,11 @@ fn signo(lado: Lado) -> f64 {
 
 /// El último precio que merece la pena: lo que costaría esperando ahora y lo que promete de más, y nunca más de lo que ya se
 /// había visto desde que se decidió. Así, si el mercado salta antes de que la orden salga, el salto no se paga.
-fn hasta_donde(golpe: Golpe, lado: Lado, suyo: Cotizacion) -> Option<f64> {
-    let s = signo(lado);
-    let espera = match lado {
-        Lado::Compra => suyo.compra,
-        Lado::Venta => suyo.venta,
+fn hasta_donde(golpe: Golpe, resta: f64, suyo: Cotizacion) -> Option<f64> {
+    let (s, espera) = match resta {
+        r if r > 0.0 => (1.0, suyo.compra),
+        r if r < 0.0 => (-1.0, suyo.venta),
+        _ => return golpe.tope,
     };
     let ahora = Some(espera * (1.0 + s * golpe.mas)).filter(|x| *x > 0.0);
     match (golpe.tope, ahora) {
@@ -1618,6 +1619,17 @@ mod tests {
                     assert_eq!(hasta, paga, "{x} {v:?}");
                 }
             }
+        }
+        // A 99,5 lo que falta no llega al mínimo de 5 dólares, y a 101,5 sí: lo que ha subido entre medias tampoco se paga
+        let mut m = Mesa::nueva(vec![regla], &[0.0], 7).unwrap();
+        m.quiero(0, 0.05);
+        m.coge(0, 250.0, 2.7 / 99.5);
+        for (k, x) in [0.0, 2.0].into_iter().enumerate() {
+            let mut l = libro(1000 * k as u64);
+            l[0].compra += x;
+            l[0].venta += x;
+            let v = m.segundo(1000 * k as u64, &l, &[f64::NAN], false);
+            assert!(!matches!(v[..], [Mandato::Coger { .. }]), "{x} {v:?}");
         }
     }
 
