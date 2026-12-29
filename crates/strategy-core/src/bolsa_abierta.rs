@@ -15,8 +15,8 @@
 //! [`Dia::pesos`] le suma los minutos de los dos últimos días, y se puede llamar tantas veces como se quiera.
 
 use crate::bolsa_cerrada::{
-    cambios, con_todos, con_tope, cuentas, en_nueva_york, reparto, Contado, Dentro, Reparto, Serie,
-    ANTES, DIA_MS, HORAS, MINUTO_MS, ORDEN, SALTO,
+    cambios, con_todos, con_tope, cuentas, en_nueva_york, media_sesion, reparto, Contado, Dentro,
+    Reparto, Serie, ANTES, DIA_MS, HORAS, MINUTO_MS, ORDEN, SALTO,
 };
 use crate::bosque::{Bosque, Lector};
 
@@ -40,9 +40,9 @@ pub fn por_abrir(ms: u64, antes: u64) -> bool {
     (ABRE - antes.min(ABRE)..NEGOCIA.end).contains(&en_nueva_york(ms))
 }
 /// ¿Está abierta Nueva York desde hace hora y media, y falta más de una hora para que cierre? De once a tres. Al abrir y al cerrar
-/// los precios van a donde manda otra gente.
+/// los precios van a donde manda otra gente. Los días que cierra a la una, a ninguna hora.
 pub fn con_ella(ms: u64) -> bool {
-    (11 * 60..15 * 60).contains(&en_nueva_york(ms))
+    (11 * 60..15 * 60).contains(&en_nueva_york(ms)) && !media_sesion(ms)
 }
 /// Cuando una acción se parte, o junta varias en una, Binance cambia el contrato de unidad: el precio salta, y durante un rato el
 /// suyo y el del índice no hablan de lo mismo. A los tantos minutos se suelta lo que hubiera. Antes no se toca, y no se vuelve a
@@ -1221,6 +1221,7 @@ mod pruebas {
                 (11 * 60, vec![0]),
                 (15 * 60 - 1, vec![0]),
                 (15 * 60, vec![]),
+                (16 * 60 - 1, vec![]),
                 (16 * 60, vec![0, 1, 2]),
             ] {
                 for pide in [None, Some(20.0)] {
@@ -1242,6 +1243,13 @@ mod pruebas {
                     assert_eq!(hay, espera, "{noche} {hora} {pide:?}");
                 }
             }
+        }
+        // El 27 de noviembre de 2026 se cierra a la una, y a las doce ya falta menos de una hora
+        for minuto in 0..24 * 60 {
+            assert!(
+                !con_ella(1_795_755_600_000 + minuto * MINUTO_MS),
+                "{minuto}"
+            );
         }
     }
 

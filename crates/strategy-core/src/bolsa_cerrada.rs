@@ -148,6 +148,14 @@ fn fiesta(dia: u64, de_todos: bool) -> bool {
     siempre || de_la_bolsa && !de_todos
 }
 
+/// ¿Cierra Nueva York ese día a la una? El viernes de Acción de Gracias, y las vísperas de Navidad y del 4 de julio, si se trabaja.
+pub(crate) fn media_sesion(ms: u64) -> bool {
+    let dia = dia_de_bolsa(ms);
+    let (_, mes, d) = fecha(dia);
+    let gracias = mes == 11 && (dia + 3) % 7 == 4 && (23..=29).contains(&d);
+    !cerrada(ms) && (gracias || matches!((mes, d), (7, 3) | (12, 24)))
+}
+
 /// ¿Está cerrada la bolsa de Nueva York a esa hora?
 pub fn cerrada(ms: u64) -> bool {
     let dia = dia_de_bolsa(ms);
@@ -951,6 +959,23 @@ pub(crate) mod pruebas {
         let son: Vec<_> = (son.iter().zip(2026..))
             .flat_map(|(f, a)| f.iter().map(move |(m, d)| (a, *m, *d)))
             .collect();
+        assert_eq!(hay, son);
+    }
+
+    /// Las que publica la bolsa: en 2027 el 3 de julio es sábado y el 24 de diciembre se guarda la Navidad.
+    #[test]
+    fn las_medias_sesiones_de_tres_anos() {
+        let hay: Vec<_> = (dia(2026, 1, 1)..=dia(2028, 12, 31))
+            .filter(|d| media_sesion(d * DIA_MS + 15 * HORA_MS))
+            .map(fecha)
+            .collect();
+        let son = [
+            (2026, 11, 27),
+            (2026, 12, 24),
+            (2027, 11, 26),
+            (2028, 7, 3),
+            (2028, 11, 24),
+        ];
         assert_eq!(hay, son);
     }
 
