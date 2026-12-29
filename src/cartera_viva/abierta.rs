@@ -31,6 +31,9 @@ pub(super) struct Minutero {
     /// Los ratos que habían pasado desde el principio de los tiempos la última vez que se apuntó.
     van: usize,
     filas: Mapa<Fila>,
+    /// De los que no han llegado sus minutos. El precio que dé la bolsa para su acción sale entonces de no se sabe dónde: el de
+    /// OpenAI, de sus propias operaciones. Lo aprendido no ha visto ninguno así, y no se le pregunta por ellos.
+    sin_minutos: BTreeSet<String>,
     /// Lo de hace más de una hora, y en qué minuto se resumió.
     viejos: Option<(u64, Viejos)>,
     /// Cuándo se vio por última vez que un contrato se había movido como si hubiera una noticia.
@@ -45,6 +48,7 @@ impl Default for Minutero {
             veces: 1,
             van: 0,
             filas: Mapa::new(),
+            sin_minutos: BTreeSet::new(),
             viejos: None,
             noticias: Mapa::new(),
             cierres: Cierres::default(),
@@ -279,9 +283,11 @@ impl Minutero {
                         Ok(llega) => llega,
                         Err(e) => {
                             println!("BOLSA {s} sin minutos: {e}");
+                            self.sin_minutos.insert((*s).into());
                             continue;
                         }
                     };
+                    self.sin_minutos.remove(*s);
                     // Si mientras llegaban ha empezado otro día, lo de antes de la víspera ya no cabe
                     self.al_dia(b.ahora());
                     let fila = self.filas.entry((*s).into()).or_default();
@@ -372,9 +378,10 @@ impl Minutero {
             }))
         };
         let [precio, indice] = [0, 1].map(|j| ultima([&fila.minutos[j], &fila.ratos[j]]));
+        let tiene = !self.sin_minutos.contains(simbolo);
         Some(Cerca {
             precio: precio?,
-            indice: indice?,
+            indice: indice?.map(|x| if tiene { x } else { f64::NAN }),
             hueco,
         })
     }
@@ -3294,6 +3301,33 @@ pub(super) mod pruebas {
         assert!(!m.filas.is_empty());
         m.a_ritmo(MINUTO_MS);
         assert!(m.filas.is_empty());
+    }
+
+    /// El caso que debe fallar: que al cabo de una hora mirando se dé por bueno el precio de una acción que no existe.
+    #[tokio::test]
+    async fn sin_los_minutos_de_su_accion_no_se_sabe_nunca() {
+        let mut b = Feria::nueva(T + 300);
+        b.roto = Some(1);
+        let (uno, dos) = (nombre(1), nombre(2));
+        let nombres = [uno.as_str(), dos.as_str()];
+        let mut m = Minutero::default();
+        m.completa(&b, &nombres, || true).await.unwrap();
+        for minuto in 0..=90 {
+            let t = T + minuto * MINUTO_MS;
+            let de = |i| (nombre(i), precio(i, t));
+            let vale = Mapa::from([de(1), de(2)]);
+            m.apunta(t + 300, &vale, &vale);
+            // Lo que se mueve el contrato sí se sabe, y sirve para mirar a los demás
+            let [uno, dos] = [&uno, &dos].map(|s| m.cerca(s, 3.0).unwrap());
+            assert!(uno.precio[59].is_finite() && dos.precio[59].is_finite());
+            assert!(uno.indice.iter().all(|x| x.is_nan()), "{minuto}");
+            assert!(dos.indice[59].is_finite(), "{minuto}");
+        }
+        // Si era un fallo de un momento, con los minutos vuelve a saberse
+        b.roto = None;
+        b.pasa(90);
+        m.completa(&b, &nombres, || true).await.unwrap();
+        assert!(m.cerca(&uno, 3.0).unwrap().indice[59].is_finite());
     }
 
     #[tokio::test]
