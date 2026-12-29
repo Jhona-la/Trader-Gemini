@@ -1389,6 +1389,10 @@ async fn cuenta_con_marcas(
 }
 
 impl Diario {
+    fn requiere_paradas(&self) -> bool {
+        self.relevo.is_some() || self.recibido || !self.seguros.is_empty()
+    }
+
     /// `previo` es la última lectura de un día anterior: con ella empieza el día, aunque la red falle
     /// justo a medianoche o el portátil haya dormido. Lo perdido entretanto cuenta contra el freno.
     fn observar(
@@ -2567,6 +2571,7 @@ struct Gobernador {
     topes: [usize; 3],
     pagos: VentanaUso,
     pausa_hasta: u64,
+    archivo: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -2653,7 +2658,40 @@ impl Gobernador {
                 origen: OrigenLimite::RespaldoLg12,
             }),
             pausa_hasta: 0,
+            archivo: None,
         }
+    }
+
+    fn pared() -> Resultado<u64> {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .map_err(|e| e.to_string())
+    }
+
+    fn recuperar_pausa(&mut self, ruta: PathBuf, ahora: u64, utc: u64) -> Resultado<()> {
+        match std::fs::read_to_string(&ruta) {
+            Ok(s) => {
+                // Si no se entiende, un minuto: es peor no arrancar que esperar de más
+                let fin = s
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap_or(utc.saturating_add(MINUTO_MS));
+                self.pausa_hasta = ahora.saturating_add(fin.saturating_sub(utc));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        self.archivo = Some(ruta);
+        Ok(())
+    }
+
+    fn guardar_pausa(&self, ahora: u64, utc: u64) -> Resultado<()> {
+        if let Some(ruta) = &self.archivo {
+            let fin = utc.saturating_add(self.pausa_hasta.saturating_sub(ahora));
+            write_atomic(ruta, fin.to_string().as_bytes()).map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     fn reservar(&mut self, p: &Peticion, ahora: u64) -> Option<Reserva> {
@@ -2988,11 +3026,18 @@ impl Testnet {
         {
             let mut g = self.presupuesto(p.origen())?;
             let t = self.transcurrido();
+            let anterior = g.pausa_hasta;
             let fin = match &respuesta {
                 Ok(r) => g.cabeceras(r.status().as_u16(), r.headers(), p.ruta, t),
                 Err(_) => Desenlace::SinRespuesta,
             };
             g.puerta.cerrar(reserva, fin, t);
+            if g.pausa_hasta > anterior {
+                // La respuesta que ha llegado vale aunque no se pueda apuntar la espera
+                if let Err(e) = Gobernador::pared().and_then(|utc| g.guardar_pausa(t, utc)) {
+                    eprintln!("no se apunta la espera de Binance: {e}");
+                }
+            }
         }
         let r = respuesta.map_err(|_| format!("sin respuesta de {}", p.ruta))?;
         let estado = r.status().as_u16();
@@ -5327,6 +5372,16 @@ pub async fn ejecutar(
     bloqueo
         .try_lock()
         .map_err(|_| "ya hay otra cartera con esta cuenta")?;
+    for (origen, nombre) in [(TESTNET, "privada"), (MERCADO, "mercado")] {
+        let mut ruta = config.estado.as_os_str().to_owned();
+        ruta.push(format!(".espera-{nombre}"));
+        let ruta = PathBuf::from(ruta);
+        if se_pisan(&ruta, config.alto) || config.velas.is_some_and(|v| se_pisan(&ruta, v)) {
+            return Err("la espera de Binance coincide con ALTO o VELAS".into());
+        }
+        b.presupuesto(origen)?
+            .recuperar_pausa(ruta, b.transcurrido(), Gobernador::pared()?)?;
+    }
     let retoma = config.estado.try_exists().map_err(|e| e.to_string())?;
     let mut registro = Registro::leer(config.estado, cuenta.clone())?;
     let estado = config
@@ -5413,8 +5468,7 @@ pub async fn ejecutar(
         }
     }
     // Lo recibido trae sus paradas puestas, también si se cayó justo después de apuntarlo.
-    let recibe = suyo.diario.relevo.is_some() || suyo.diario.recibido;
-    if config.relevo || recibe || !suyo.diario.sin_abrir.is_empty() {
+    if config.relevo || suyo.diario.requiere_paradas() {
         bolsa.paradas.get_or_insert_default();
     }
     if config.hasta != Some(1)
@@ -8575,6 +8629,18 @@ mod pruebas {
         }
     }
 
+    #[test]
+    fn el_veto_solo_no_activa_paradas_al_reiniciar() {
+        let mut diario = Diario::default();
+        diario.sin_abrir.insert(S.into());
+        let datos = serde_json::to_vec(&diario).unwrap();
+        let mut leido: Diario = serde_json::from_slice(&datos).unwrap();
+        assert!(!leido.requiere_paradas(), "el veto encendió las paradas");
+        assert!(leido.sin_abrir.contains(S));
+        leido.recibido = true;
+        assert!(leido.requiere_paradas(), "se perdió la protección recibida");
+    }
+
     /// El caso que debe fallar: que lo que se pide no llegue al motor y siga saltando en el 10 %.
     #[test]
     fn el_freno_del_dia_salta_donde_se_diga() {
@@ -8851,6 +8917,22 @@ mod pruebas {
             assert!(g.reservar(&envio, fin - 1).is_none());
             assert!(g.reservar(&envio, fin).is_some());
         }
+    }
+
+    #[test]
+    fn la_espera_sobrevive_al_reinicio() {
+        let ruta = carpeta_propia().with_extension("espera");
+        let mut g = Gobernador::nuevo();
+        let mut h = reqwest::header::HeaderMap::new();
+        h.insert("retry-after", "90".parse().unwrap());
+        let _ = g.cabeceras(429, &h, CUENTA, 100);
+        g.archivo = Some(ruta.clone());
+        g.guardar_pausa(100, 1_000).unwrap();
+        let mut otro = Gobernador::nuevo();
+        otro.recuperar_pausa(ruta, 20, 31_000).unwrap();
+        let p = Peticion::privada(Metodo::Get, CUENTA, String::new()).unwrap();
+        assert!(otro.reservar(&p, 60_019).is_none(), "se olvidó Retry-After");
+        assert!(otro.reservar(&p, 60_020).is_some());
     }
 
     #[tokio::test(start_paused = true)]
