@@ -5069,8 +5069,18 @@ impl Motor {
     fn programar(
         &mut self,
         ahora: u64,
+        altas: Vec<(usize, Pedido, f64)>,
+        mas: bool,
+    ) -> Vec<Pedido> {
+        self.programar_lote(ahora, altas, mas, false)
+    }
+
+    fn programar_lote(
+        &mut self,
+        ahora: u64,
         mut altas: Vec<(usize, Pedido, f64)>,
         mas: bool,
+        solo_bajas: bool,
     ) -> Vec<Pedido> {
         let retirar = {
             let c = oido::abre(&self.comun);
@@ -5100,6 +5110,7 @@ impl Motor {
             .iter_mut()
             .filter(|(_, v)| {
                 mas && !v.en_vuelo
+                    && (!solo_bajas || v.quitar && v.paso == Paso::Esperar)
                     && v.toca(ahora)
                     && v.paso != Paso::Contrastar
                     // Tras un GET temprano sigue pendiente el cambio, pero ya se puede quitar.
@@ -5521,6 +5532,8 @@ impl Motor {
         if salida.is_empty() {
             self.gestionar(ahora, libros, parada, None)
         } else {
+            // Los cierres ya ocupan turno. Aprovechar los libres para retirar órdenes vivas.
+            salida.extend(self.programar_lote(ahora, Vec::new(), true, true));
             Ok(salida)
         }
     }
@@ -9464,6 +9477,31 @@ mod pruebas {
             m.respuesta(&p[0], Err("respuesta perdida".into()), T);
             let v = paso(&mut m, T + 1000, &c, Some(&objetivo()));
             assert_eq!((v.len(), v[0].metodo, v[0].id), (1, Metodo::Get, p[0].id));
+        }
+    }
+
+    #[test]
+    fn freno_retira_la_entrada_en_la_misma_tanda_que_otro_cierre() {
+        for n in [1, 16] {
+            let mut m = motor();
+            let alta = primero(&mut m);
+            m.respuesta(
+                &alta,
+                Ok(Respuesta::Parte {
+                    llenado: 0.,
+                    sigue: true,
+                }),
+                100,
+            );
+            let mut c = cuenta(0., 940.);
+            for i in 0..n {
+                c.posiciones.insert(format!("X{i:02}USDT"), 0.1);
+            }
+            let lote = paso(&mut m, T + 1000, &c, None);
+            assert_eq!(lote.iter().filter(|p| p.metodo == Metodo::Post).count(), n);
+            assert_eq!(lote.len(), (n + 1).min(MAX_ENVIOS));
+            let baja = |p: &Pedido| p.id == alta.id && p.metodo == Metodo::Delete;
+            assert_eq!(lote.iter().any(baja), n == 1);
         }
     }
 
