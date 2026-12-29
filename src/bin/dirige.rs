@@ -409,13 +409,8 @@ pub(crate) fn historia_confirmada(ruta: &Path, libro: &[u8]) -> Resultado<String
 // Misma apertura que repasa_noche/corrida.rs::ventana, en UTC.
 fn noche_terminada(fecha: NaiveDate, ahora: i64) -> bool {
     (13..=15)
-        .map(|h| {
-            fecha
-                .and_hms_opt(h, 0, 0)
-                .unwrap()
-                .and_utc()
-                .timestamp_millis()
-        })
+        .filter_map(|h| fecha.and_hms_opt(h, 0, 0))
+        .map(|t| t.and_utc().timestamp_millis())
         .find(|&t| strategy_core::bolsa_abierta::negocia(t as u64))
         .is_some_and(|t| ahora >= t + 1_800_000)
 }
