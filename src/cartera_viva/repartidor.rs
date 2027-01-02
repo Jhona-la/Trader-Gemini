@@ -42,6 +42,13 @@ fn a_trozos(peso: f64, hay: f64, trozo: Option<f64>) -> f64 {
 
 /// Lo que cobra Binance por no esperar, en puntos básicos. Prometer menos que eso no paga ni la comisión.
 const LO_QUE_COBRA: f64 = 4.0;
+/// Con aversión se mira a todos a la vez, y si además se dice cuánta garantía, sin más tope al total.
+fn mira_a_todos(r: &mut Reparto, aversion: Option<f64>, garantia: Option<f64>) {
+    if aversion.is_some() {
+        (r.aversion, r.sin_tope) = (aversion, garantia.is_some());
+        r.garantia = garantia.unwrap_or(regla::GARANTIA);
+    }
+}
 
 /// Lo que manda desde cierto dinero. Lo que no se dice va como siempre.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
@@ -72,6 +79,9 @@ pub(super) struct Manda {
     pub(super) senal: u64,
     /// Los minutos antes de que abra Nueva York en que ya no se entra: lo que se compra entonces se lleva la apertura encima.
     pub(super) antes: u64,
+    /// Los minutos desde que abre en que tampoco se entra. Si no se dice, hasta que cierre. Mirando a todos a la vez, dos horas: en
+    /// ese rato la nota no acierta (0,02, contra 0,13 el resto del día), y después sí. PALANCA_QUE_SALE_SOLA_20261228.md.
+    tras: Option<u64>,
     /// Los minutos que se aguanta lo que se lleva, si la nota no va más de estos puntos básicos en contra.
     pub(super) aguanta: u64,
     pub(super) contra: f64,
@@ -94,6 +104,15 @@ pub(super) struct Manda {
     pub(super) cruza: Option<[f64; 2]>,
     /// Con Nueva York abierta no entra ninguno. Con esto, de once a tres de allí entra el que promete más de estos puntos básicos.
     pub(super) con_ella: Option<f64>,
+    /// Con ella, cuánto llevar de cada contrato sale de mirarlos todos a la vez, y la palanca, de sumarlos: es lo que pesa el
+    /// riesgo contra la ganancia. [`strategy_core::bolsa_abierta::Dia::decide`]. Entonces de lo de arriba no cuentan ni las partes,
+    /// ni la nota, ni los minutos, ni la venta con ganancia puesta. PALANCA_QUE_SALE_SOLA_20261228.md.
+    pub(super) aversion: Option<f64>,
+    /// Y con ésta, el total no tiene más tope que el riesgo y la garantía que pide Binance, que ocupa esta parte de la cuenta.
+    pub(super) garantia: Option<f64>,
+    /// Con `aversion`, cuánto se cree de lo aprendido sobre lo que cuesta de verdad comprar o vender cada uno ahora, de cero a uno.
+    /// Con cero, lo de siempre: algo fijo y algo de lo que se mueve.
+    pub(super) coste: f64,
 }
 
 impl Default for Manda {
@@ -111,6 +130,7 @@ impl Default for Manda {
             nota: bolsa_abierta::ENTRA,
             senal: 0,
             antes: 30,
+            tras: None,
             aguanta: bolsa_abierta::AGUANTA_MS / MINUTO_MS,
             contra: bolsa_abierta::ENTRA,
             completa: bolsa_abierta::A_MEDIAS,
@@ -120,6 +140,9 @@ impl Default for Manda {
             lado: None,
             cruza: None,
             con_ella: None,
+            aversion: None,
+            garantia: None,
+            coste: 0.0,
         }
     }
 }
@@ -146,6 +169,7 @@ impl Manda {
             && (bolsa_abierta::ENTRA..=100.0).contains(&self.nota)
             && self.senal <= 240
             && (0..=570).contains(&self.antes)
+            && (self.tras).is_none_or(|x| self.aversion.is_some() && x <= bolsa_abierta::ABIERTA)
             && (15..=600).contains(&self.aguanta)
             && (bolsa_abierta::ENTRA..=100.0).contains(&self.contra)
             && (0.02..=0.9).contains(&self.completa)
@@ -157,6 +181,26 @@ impl Manda {
                 (LO_QUE_COBRA..=200.0).contains(&puntos) && (10.0..=1_000.0).contains(&dolares)
             })
             && self.con_ella.is_none_or(|x| (5.0..=200.0).contains(&x))
+            && (self.aversion).is_none_or(|x| {
+                let sola = self.parte.is_none() && self.cruza.is_none() && self.con_ella.is_none();
+                (5.0..=1_000.0).contains(&x) && sola
+            })
+            && (self.garantia).is_none_or(|x| self.aversion.is_some() && (0.5..=0.9).contains(&x))
+            && (0.0..=1.0).contains(&self.coste)
+            && (self.coste == 0.0 || self.aversion.is_some())
+    }
+
+    pub(super) fn mira_a_todos(&self, r: &mut Reparto) {
+        mira_a_todos(r, self.aversion, self.garantia);
+        r.coste = self.coste;
+    }
+
+    pub(super) fn tras(&self) -> u64 {
+        let siempre = match self.aversion {
+            Some(_) => 120,
+            None => bolsa_abierta::ABIERTA,
+        };
+        self.tras.unwrap_or(siempre)
     }
 
     /// Lo que se pone entre todos, en veces la cuenta, si lo de siempre son `veces`.
@@ -221,9 +265,24 @@ pub struct Cierra {
     /// una vez: con mucho dinero, eso sólo se llena entero cuando quien lo llena sabe algo.
     entra: Option<Parte>,
     sale: Option<Parte>,
+    /// Con ella, cuánto llevar de cada contrato sale de mirarlos todos a la vez: es lo que pesa el riesgo contra la ganancia.
+    /// Entonces `margen` no cuenta. PALANCA_QUE_SALE_SOLA_20261228.md.
+    aversion: Option<f64>,
+    /// Y con ésta, el total no tiene más tope que el riesgo y la garantía que pide Binance, que ocupa esta parte de la cuenta.
+    pub(super) garantia: Option<f64>,
 }
 
 impl Cierra {
+    /// Mirar a todos a la vez con esa aversión, y sin más tope que esa garantía. Con ceros, lo de siempre.
+    pub(super) fn de_todos(aversion: f64, garantia: f64) -> Self {
+        let si = |x: f64| Some(x).filter(|x| *x > 0.0);
+        Self {
+            aversion: si(aversion),
+            garantia: si(garantia),
+            ..Self::default()
+        }
+    }
+
     /// La que se escribe suelta, como la dice el programa al operar.
     pub fn lee(texto: &str) -> Option<Self> {
         serde_json::from_str(texto).ok().filter(Self::vale)
@@ -240,9 +299,13 @@ impl Cierra {
             && entre(self.lado, 1.0, 14.0)
             && self.entra.is_none_or(vale_parte)
             && self.sale.is_none_or(vale_parte)
+            && entre(self.aversion, 5.0, 1_000.0)
+            && entre(self.garantia, 0.5, 0.9)
+            && (self.aversion.is_some() || self.garantia.is_none())
     }
 
     pub(super) fn cambia(&self, r: &mut Reparto) {
+        mira_a_todos(r, self.aversion, self.garantia);
         r.margen = self.margen.unwrap_or(r.margen);
         r.en_uno = self.en_uno.unwrap_or(r.en_uno);
         r.quita = self.pierde.unwrap_or(r.quita);
@@ -342,7 +405,9 @@ impl Repartidor {
     }
 
     pub(super) fn lee(bytes: &[u8]) -> Option<Self> {
-        let r: Self = serde_json::from_slice(bytes).ok()?;
+        let mut r: Self = serde_json::from_slice(bytes).ok()?;
+        let todos = r.reglas.iter_mut().filter(|m| m.aversion.is_some());
+        todos.for_each(|m| m.gana = 0.0);
         let suben = |v: Vec<f64>| v[0] == 0.0 && v.windows(2).all(|p| p[0] < p[1]);
         let bien = !r.reglas.is_empty()
             && suben(r.reglas.iter().map(|x| x.desde).collect())
@@ -372,6 +437,16 @@ impl Repartidor {
         let desde: Vec<_> = self.reglas.iter().map(|x| x.desde).collect();
         let i = toca(&desde, cuenta, antes);
         (i, self.reglas[i])
+    }
+
+    /// ¿Con algún dinero se mira a todos a la vez con la bolsa cerrada?
+    pub(super) fn a_la_vez(&self) -> bool {
+        self.cierres.iter().any(|x| x.aversion.is_some())
+    }
+
+    /// ¿Con algún dinero se mira lo que cuesta de verdad cada orden?
+    pub(super) fn mira_lo_que_cuesta(&self) -> bool {
+        self.reglas.iter().any(|x| x.coste > 0.0)
     }
 
     /// Y cuál con la bolsa cerrada, si el archivo dice algo.
@@ -633,6 +708,11 @@ mod pruebas {
                     json!(45),
                 ],
             ),
+            (
+                "aversion",
+                vec![json!(5), json!(40), json!(1000)],
+                vec![json!(4), json!(1001), json!([40])],
+            ),
             ("desde", vec![], vec![json!(1), json!(-1)]),
             ("otra", vec![], vec![json!(1)]),
         ] {
@@ -651,6 +731,24 @@ mod pruebas {
         for (trabaja, vale) in [(699, false), (700, true)] {
             let r = json!({"reglas": [{}, {"desde": 700, "trabaja": trabaja}]});
             assert_eq!(lee(r).is_some(), vale, "{trabaja}");
+        }
+        // Lo que sólo sirve si se mira a todos a la vez
+        for (regla, vale) in [
+            (json!({"aversion": 25, "tras": 0}), true),
+            (json!({"aversion": 25, "tras": 390}), true),
+            (json!({"aversion": 25, "tras": 391}), false),
+            (json!({"tras": 60}), false),
+            (json!({"aversion": 25, "coste": 0.5}), true),
+            (json!({"aversion": 25, "coste": 1.1}), false),
+            (json!({"coste": 0.5}), false),
+            (json!({"coste": 0}), true),
+            (json!({"aversion": 25, "garantia": 0.9}), true),
+            (json!({"aversion": 25, "garantia": 0.95}), false),
+            (json!({"garantia": 0.9}), false),
+            (json!({"aversion": 25, "parte": [0.05, 60, 400]}), false),
+        ] {
+            let r = lee(json!({ "reglas": [regla] }));
+            assert_eq!(r.is_some(), vale, "{regla}");
         }
         assert!(lee(json!({"reglas": []})).is_none());
         assert!(lee(json!({"reglas": [{}, {"desde": 700}, {"desde": 700}]})).is_none());
@@ -740,6 +838,10 @@ mod pruebas {
             json!([{"inclina": 0.7}]),
             json!([{"entra": [0.05, 5, 60]}]),
             json!([{"sale": [2, 60, 400]}]),
+            json!([{"aversion": 4}]),
+            json!([{"aversion": 1_001}]),
+            json!([{"aversion": 25, "garantia": 0.95}]),
+            json!([{"garantia": 0.9}]),
             json!({}),
         ] {
             assert!(con(mal.clone()).is_none(), "{mal}");

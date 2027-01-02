@@ -156,6 +156,38 @@ impl Bosque {
         }
         suma
     }
+
+    /// Lo que da [`Bosque::nota`] con cada fila, mucho antes. Se va árbol a árbol y no fila a fila: un árbol cabe en la memoria
+    /// que el procesador tiene más a mano, y el bosque entero, no.
+    pub(crate) fn notas<const N: usize>(&self, filas: &[[f64; N]]) -> Vec<f64> {
+        const { assert!(N <= 16) };
+        debug_assert!(filas.iter().flatten().all(|x| x.is_finite()));
+        let en_corto = |x: &[f64; N]| {
+            let mut mira = [0f32; 16];
+            mira.iter_mut().zip(x).for_each(|(m, x)| *m = *x as f32);
+            mira
+        };
+        let miran: Vec<_> = filas.iter().map(en_corto).collect();
+        let mut sumas = vec![self.base; filas.len()];
+        for a in &self.arboles {
+            let (nodos, valen) = (&self.nodos[a.empieza..], &self.valen[a.empieza..]);
+            for (sumas, miran) in sumas.chunks_mut(8).zip(miran.chunks(8)) {
+                let mut va = [0usize; 8];
+                for _ in 0..a.hondo {
+                    for (va, mira) in va.iter_mut().zip(miran) {
+                        let n = nodos[*va];
+                        // Al leerlo se miró que no pide ninguna medida que no haya
+                        let x = mira[usize::from(n.medida) % 16];
+                        *va = usize::from(n.menor) + usize::from(x > n.corte);
+                    }
+                }
+                for (suma, va) in sumas.iter_mut().zip(va) {
+                    *suma += f64::from(valen[va]);
+                }
+            }
+        }
+        sumas
+    }
 }
 
 #[cfg(test)]
@@ -175,6 +207,47 @@ mod pruebas {
             }
         }
         Bosque::lee(&mut Lector(&b), 1)
+    }
+
+    #[test]
+    fn de_golpe_y_fila_a_fila_dan_lo_mismo() {
+        let mut x = 88_172_645_463_325_252u64;
+        let mut azar = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 20) % n
+        };
+        // Cincuenta árboles al azar, unos de una hoja y otros de muchos pasos, con cortes que caen justo en los datos
+        let mut b = 0.25f64.to_le_bytes().to_vec();
+        b.extend(50u32.to_le_bytes());
+        for _ in 0..50 {
+            let ramas = azar(40) as u16;
+            let mut nodos = vec![(HOJA, [0u16; 2])];
+            for _ in 0..ramas {
+                let hojas: Vec<_> = (0..nodos.len()).filter(|i| nodos[*i].0 == HOJA).collect();
+                let i = hojas[azar(hojas.len() as u64) as usize];
+                let n = nodos.len() as u16;
+                nodos[i] = (azar(12) as u8, [n, n + 1]);
+                nodos.extend([(HOJA, [0; 2]); 2]);
+            }
+            b.extend((nodos.len() as u32).to_le_bytes());
+            for (medida, hijos) in nodos {
+                b.extend([medida, 0, 0, 0]);
+                b.extend((azar(9) as f32 / 4.0 - 1.0).to_le_bytes());
+                b.extend((azar(1_000) as f32 / 977.0).to_le_bytes());
+                b.extend(hijos.map(u16::to_le_bytes).as_flattened());
+            }
+        }
+        let bosque = Bosque::lee(&mut Lector(&b), 12).unwrap();
+        for cuantas in [0, 1, 7, 8, 9, 195] {
+            let filas: Vec<[f64; 12]> = (0..cuantas)
+                .map(|_| std::array::from_fn(|_| azar(9) as f64 / 4.0 - 1.0))
+                .collect();
+            let una_a_una: Vec<_> = filas.iter().map(|x| bosque.nota(x).to_bits()).collect();
+            let de_golpe = bosque.notas(&filas).into_iter().map(f64::to_bits);
+            assert!(de_golpe.eq(una_a_una), "{cuantas}");
+        }
     }
 
     #[test]

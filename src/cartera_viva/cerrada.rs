@@ -2,7 +2,7 @@
 //! minuto, su precio de entonces y lo que ya hay puesto, y la regla de [`strategy_core::bolsa_cerrada`]. Con la bolsa
 //! abierta, si se pide, la de [`strategy_core::bolsa_abierta`]. En Testnet sólo cotiza uno de cada diez, pero los demás
 //! ayudan a saber qué se mueve junto.
-use super::abierta::{notas, Aperturas, Minutero, Mirada};
+use super::abierta::{dicen, Aperturas, Dicen, Minutero, Mirada};
 use super::*;
 use futures_util::future::join_all;
 use regla::ORDEN;
@@ -68,8 +68,12 @@ impl Cuenta {
         Ok(())
     }
 
+    fn puesta(&self, s: &str) -> u8 {
+        *self.palancas.get(s).filter(|&&x| x > 0).unwrap_or(&5)
+    }
+
     pub(super) fn palanca(&self, s: &str, n: f64) -> f64 {
-        let puesta = *self.palancas.get(s).filter(|&&x| x > 0).unwrap_or(&5);
+        let puesta = self.puesta(s);
         let ts = self.tramos.get(s).map_or(&[][..], Vec::as_slice);
         let tramo = ts.iter().find(|t| n <= t.techo).or(ts.last());
         puesta.min(tramo.and_then(|t| t.palanca).unwrap_or(5)) as f64
@@ -84,10 +88,18 @@ impl Cuenta {
     }
 
     pub(super) fn cabe(&self, s: &str, margen: f64) -> f64 {
-        let hasta = |n: f64| n.min(margen * self.palanca(s, n));
+        let puesta = self.puesta(s);
+        // La palanca de cada tramo, sin volver a buscarlo: se mira de todos los contratos en cada decisión
+        let hasta = |techo: f64, deja: Option<u8>| {
+            techo.min(margen * f64::from(puesta.min(deja.unwrap_or(5))))
+        };
         let techo = self.tramos.get(s).map_or_else(
-            || hasta(f64::INFINITY),
-            |ts| ts.iter().map(|t| hasta(t.techo)).fold(0.0, f64::max),
+            || hasta(f64::INFINITY, None),
+            |ts| {
+                ts.iter()
+                    .map(|t| hasta(t.techo, t.palanca))
+                    .fold(0.0, f64::max)
+            },
         );
         self.techos.get(s).map_or(techo, |t| techo.min(*t))
     }
@@ -192,6 +204,8 @@ pub(super) struct Ajustes {
     pub(super) en_uno: Option<f64>,
     /// La parte de la cuenta que se puede llevar ese salto.
     pub(super) pierde: f64,
+    /// Con la bolsa cerrada, la parte de la cuenta que se puede llevar en una hora que todo se mueva a la vez.
+    pub(super) suelta: Option<f64>,
     /// Con la bolsa abierta, lo más que se pone en un contrato, en dólares: lo que se gana está en contratos que se negocian
     /// poco, y una orden más grande sólo se llena cuando el precio se va en contra. PREREGISTRO_CUANTO_DINERO_CABE.md.
     pub(super) dolares: Option<f64>,
@@ -201,6 +215,9 @@ pub(super) struct Ajustes {
     pub(super) delante: bool,
     /// En cuántos contratos se tienen órdenes a la vez, si no es en los de siempre.
     pub(super) contratos: Option<usize>,
+    /// En cuántos contratos se tiene posición a la vez, contando los que están entrando. Binance se guarda dejar en sólo cerrar
+    /// a quien tenga algo en cincuenta o más.
+    pub(super) juntos: Option<usize>,
     /// Los que esta vez no se operan: el día que una acción se parte, su contrato puede valer la mitad durante una hora.
     pub(super) quita: BTreeSet<String>,
     /// Los que con la bolsa abierta no pagan, según lo que dejaron las noches anteriores. PREREGISTRO_LOS_QUE_NO_PAGAN.md.
@@ -275,6 +292,12 @@ impl Ajustes {
             con_ella: manda.con_ella,
             inclina: manda.inclina,
             familias: Vec::new(),
+            suelta: self.suelta,
+            aversion: None,
+            sin_tope: false,
+            garantia: regla::GARANTIA,
+            coste: 0.0,
+            palancas: Vec::new(),
         })
     }
 }
@@ -289,10 +312,12 @@ impl Default for Ajustes {
             cada_semana: MINUTO_MS,
             en_uno: None,
             pierde: regla::QUITA,
+            suelta: None,
             dolares: None,
             repartidor: None,
             delante: false,
             contratos: None,
+            juntos: None,
             quita: BTreeSet::new(),
             quita_semana: BTreeSet::new(),
             resultados: None,
@@ -315,6 +340,8 @@ pub(super) enum Regla {
 pub(super) struct Quieren {
     pub(super) pesos: Mapa<(f64, f64)>,
     pub(super) gana: Mapa<f64>,
+    /// De los que se llevan, los que tienen que bajar hasta su peso ya, cruzando el libro.
+    pub(super) ya: BTreeSet<String>,
     pub(super) coge: Mapa<(f64, f64)>,
 }
 
@@ -509,6 +536,23 @@ impl Vivo {
         q
     }
 
+    /// Si el total no tiene tope, los contratos en los que Binance deja más palanca de la que tienen puesta, contando con lo más
+    /// que se puede llevar de cada uno. Ponerla no mueve dinero ni acerca la liquidación: aparta menos garantía por lo mismo.
+    pub(super) fn les_falta_palanca(&self, cuenta: &Cuenta) -> Mapa<u8> {
+        let capital = reparto::parte_cartera(cuenta.patrimonio);
+        let r = self.reparto(capital, self.abierta().then_some(&self.manda));
+        let Some(en_uno) = r.filter(|_| self.sin_tope().is_some()).map(|r| r.en_uno) else {
+            return Mapa::new();
+        };
+        let deja = |s: &String| {
+            let tramo = (cuenta.tramos.get(s)?.iter()).find(|t| en_uno * capital <= t.techo)?;
+            (tramo.palanca).filter(|p| *p > cuenta.palancas.get(s).copied().unwrap_or(u8::MAX))
+        };
+        (self.nombres.iter())
+            .filter_map(|s| Some((s.clone(), deja(s)?)))
+            .collect()
+    }
+
     /// De qué dinero es una orden corriente con esta cuenta, si no la dice el total.
     pub(super) fn orden(&self, cuenta: f64) -> Option<f64> {
         match self.abierta() {
@@ -539,12 +583,21 @@ impl Vivo {
         }
     }
 
+    /// La parte de la cuenta que ocupa la garantía si lo que se pone entre todos no tiene tope, y nada si lo tiene.
+    fn sin_tope(&self) -> Option<f64> {
+        match self.abierta() {
+            true => self.manda.garantia,
+            false => self.cierra.garantia,
+        }
+    }
+
     /// Con qué se reparte: lo de las opciones con `manda`, o con lo que manda con la bolsa cerrada.
     pub(super) fn reparto(&self, cuenta: f64, manda: Option<&Manda>) -> Option<Reparto> {
         let mut r = self.ajustes.reparto(cuenta, manda)?;
         r.veces = self.veces();
-        if manda.is_none() {
-            self.cierra.cambia(&mut r);
+        match manda {
+            Some(m) => m.mira_a_todos(&mut r),
+            None => self.cierra.cambia(&mut r),
         }
         Some(r)
     }
@@ -573,11 +626,13 @@ impl Vivo {
         x.abs() > self.manda.nota && ahora.saturating_sub(v.1) >= self.manda.senal * MINUTO_MS
     }
 
-    /// Entre semana, ¿está Nueva York abierta o a punto de abrir? Entonces no se abre nada, menos a las horas en que la regla deja
-    /// entrar a lo que más promete: a los demás los para [`bolsa_abierta::Dia::pesos_por_riesgo`].
+    /// Entre semana, ¿está Nueva York a punto de abrir, o lleva abierta menos de lo que dice la regla? Entonces no se abre nada, menos
+    /// a las horas en que la regla deja entrar a lo que más promete: a los demás los para
+    /// [`bolsa_abierta::Dia::pesos_por_riesgo`].
     pub(super) fn por_abrir(&self, ahora: u64) -> bool {
         let deja = self.manda.con_ella.is_some() && bolsa_abierta::con_ella(ahora);
-        self.abierta() && !deja && bolsa_abierta::por_abrir(ahora, self.manda.antes)
+        let (antes, tras) = (self.manda.antes, self.manda.tras());
+        self.abierta() && !deja && bolsa_abierta::por_abrir(ahora, antes, tras)
     }
 
     /// Si en ese contrato manda ahora lo que se espera al abrir su bolsa, y no su nota de siempre.
@@ -659,8 +714,10 @@ impl Vivo {
                 mantenimiento += mantenimiento::margen(ts, n).unwrap_or_default();
             }
         }
-        // Lo que no trabaja sí es garantía: lo que ocupa otro motor se descuenta de la cuenta entera
-        let presupuesto = (0.8 * capital).min(0.8 * cuenta.patrimonio - margen.ajeno);
+        // Una décima más de lo que se quiere ocupar, sin llegar nunca a todo: el sitio para cambiar unos por otros. Lo que no trabaja
+        // sí es garantía: lo que ocupa otro motor se descuenta de la cuenta entera
+        let hasta = (self.sin_tope().unwrap_or(regla::GARANTIA) + 0.1).min(0.95);
+        let presupuesto = (hasta * capital).min(hasta * cuenta.patrimonio - margen.ajeno);
         let mut libre = presupuesto - margen.iniciales.values().sum::<f64>();
         let freno = cuenta.frena(mantenimiento, ahora);
         // Lo que puede llevar cada uno. `NaN` en los que ahora no se operan
@@ -733,7 +790,13 @@ impl Vivo {
         for (s, q) in &cuenta.posiciones {
             desde.entry(s.clone()).or_insert((*q > 0.0, ahora));
         }
+        if let Some(r) = reparte.as_mut().filter(|r| r.aversion.is_some()) {
+            r.palancas = (self.nombres.iter().zip(&topes))
+                .map(|(s, tope)| cuenta.palanca(s, total * tope))
+                .collect();
+        }
         let (mut gana, mut coge) = (Mapa::new(), Mapa::new());
+        let mut sale = vec![0.0; self.nombres.len()];
         // Lo que calla el calendario de resultados: con la bolsa abierta y, el domingo, los de Asia que ya se miran
         let calla = |s: &String, asia: &BTreeSet<&String>| {
             (self.ajustes.resultados.as_ref())
@@ -756,7 +819,10 @@ impl Vivo {
                 let sabe = self.ajustes.sabe.as_deref();
                 let quiero = match &reparte {
                     None => foto.pesos_en_orden(&vistos, &lleva, &llega, tope, sabe),
-                    Some(r) => foto.pesos_por_riesgo(&vistos, &lleva, &llega, r, sabe),
+                    Some(r) => (foto.decide(&vistos, &lleva, &llega, r, sabe)).map(|d| {
+                        sale = d.ya;
+                        (d.pesos, d.orden)
+                    }),
                 };
                 quiero.map(|(mut pesos, orden)| {
                     for ((p, hay), lote) in pesos.iter_mut().zip(&lleva).zip(&lotes) {
@@ -778,26 +844,40 @@ impl Vivo {
             None => domingo.take(),
             Some((dia, sabe)) => {
                 let minutero = &mut memoria.minutero;
-                let mut notas = match notas(dia, sabe, &self.nombres, mirada, ahora, minutero) {
-                    Err(_) if self.asia.is_some() => {
-                        vec![bolsa_abierta::Nota::NoSeSabe; self.nombres.len()]
-                    }
+                let cuestan = self.manda.coste > 0.0;
+                let Dicen {
+                    mut notas,
+                    mut espera,
+                    mueven,
+                } = match dicen(dia, sabe, &self.nombres, mirada, ahora, minutero, cuestan) {
+                    Err(_) if self.asia.is_some() => Dicen::nada(self.nombres.len()),
                     r => r?,
                 };
                 if let Some(a) = &self.ajustes.aperturas {
                     if self.asia.is_some() {
                         asia.extend(a.antiguas(ahora, ahora).map(|(s, _)| s));
                     }
-                    for (s, nota) in self.nombres.iter().zip(&mut notas) {
+                    let todos = self.nombres.iter().zip(&mut notas).zip(&mut espera);
+                    for ((s, nota), espera) in todos {
                         if self.asia.is_some() && !asia.contains(s) {
                             *nota = bolsa_abierta::Nota::NoSeSabe;
                             continue;
                         }
+                        let antes = *nota;
                         if a.mira(s, ahora, nota, minutero) {
                             abiertas.insert(s.as_str());
                         }
+                        if *nota != antes {
+                            *espera = Aperturas::en_una_hora(*nota);
+                        }
                     }
                 }
+                let mut reparto = self.reparto(capital, Some(&self.manda));
+                if let (Some(r), Some(suyo)) = (&mut reparto, &reparte) {
+                    r.familias.clone_from(&suyo.familias);
+                    r.palancas.clone_from(&suyo.palancas);
+                }
+                let a_la_vez = self.abierta() && self.manda.aversion.is_some();
                 // En los que entre semana no pagan ni se abre ni se completa, salvo cuando abre su bolsa, que es otra regla
                 let abre = |s: &str| self.abre_su_bolsa(s, ahora);
                 for (s, llega) in self.nombres.iter().zip(&mut llega) {
@@ -810,7 +890,7 @@ impl Vivo {
                     let cierra = self.por_abrir(ahora);
                     let senales = &mut memoria.senales;
                     for ((s, nota), llega) in self.nombres.iter().zip(&notas).zip(&mut llega) {
-                        let madura = self.madura(s, *nota, ahora, senales);
+                        let madura = a_la_vez || self.madura(s, *nota, ahora, senales);
                         *llega &= abre(s) || madura && !cierra;
                     }
                 }
@@ -818,12 +898,27 @@ impl Vivo {
                 if let Some(n) = &self.notas {
                     n.lock().unwrap().clone_from(&notas);
                 }
-                let mut reparto = self.reparto(capital, Some(&self.manda));
-                if let (Some(r), Some(suyo)) = (&mut reparto, &reparte) {
-                    r.familias.clone_from(&suyo.familias);
-                }
                 match &reparto {
                     None => dia.pesos(&notas, ahora, &lleva, &llega, tope),
+                    // Lo que calla el calendario y lo que acaba de abrir su bolsa, antes de repartir: su sitio es para otros
+                    Some(r) if a_la_vez => {
+                        for (i, s) in self.nombres.iter().enumerate() {
+                            let veto = calla(s, &asia);
+                            llega[i] &= veto.is_none() && !abiertas.contains(s.as_str());
+                            if veto == Some(false) {
+                                notas[i] = bolsa_abierta::Nota::Fuera;
+                            }
+                        }
+                        let vista = bolsa_abierta::Vista {
+                            notas: &notas,
+                            espera: &espera,
+                            ahora: &mueven,
+                        };
+                        (dia.decide(&vista, &lleva, &llega, r)).map(|d| {
+                            sale = d.ya;
+                            (d.pesos, d.orden)
+                        })
+                    }
                     Some(r) => {
                         for m in r.familias.iter().flatten() {
                             let s = &self.nombres[m.i];
@@ -900,6 +995,14 @@ impl Vivo {
                 }
             }
         }
+        // Si todo se mueve a la vez, lo que sobra a un lado sale ahora. Lo que además se quiera quitar, con calma
+        let mut ya = BTreeSet::new();
+        for (i, sale) in sale.iter().enumerate().filter(|(_, x)| **x != 0.0) {
+            pesos[i] = lleva[i] - sale;
+            orden.retain(|k| *k != i);
+            gana.remove(&self.nombres[i]);
+            ya.insert(self.nombres[i].clone());
+        }
         // ¿Hace falta una orden para llegar a ese peso?
         let hace_falta = |i: usize, p: f64| {
             let (s, precio) = (&self.nombres[i], precios[i]);
@@ -925,8 +1028,11 @@ impl Vivo {
             }
         }
         // Redondear al lote más cercano puede pasar del total: un poco, y no más. Con la bolsa abierta ocupa su sitio lo que
-        // se lleva, y con ella cerrada, lo que se va a quedar
-        let mut bruto = 1.05 * total - fuera;
+        // se lleva, y con ella cerrada, lo que se va a quedar. Sin tope, lo que manda es el margen
+        let mut bruto = match self.sin_tope() {
+            Some(_) => f64::INFINITY,
+            None => 1.05 * total - fuera,
+        };
         for (hay, p) in lleva.iter().zip(&pesos) {
             let queda = match self.abierta() {
                 true => hay.abs(),
@@ -938,6 +1044,8 @@ impl Vivo {
                 0.0
             };
         }
+        // Los que ya se llevan tienen su sitio, aunque se estén cerrando
+        let mut con_algo = cuenta.posiciones.values().filter(|q| **q != 0.0).count();
         for i in orden {
             let (s, precio, p) = (&self.nombres[i], precios[i], &mut pesos[i]);
             let Some(r) = reglas.get(s).filter(|_| precio > 0.0 && p.is_finite()) else {
@@ -983,10 +1091,13 @@ impl Vivo {
                 gana.remove(s);
             }
             if hace_falta(i, *p) {
-                if con_orden.len() >= self.contratos() && !con_orden.contains(s.as_str()) {
+                let nuevo = cuenta.posiciones.get(s).is_none_or(|q| *q == 0.0);
+                let lleno = nuevo && (self.ajustes.juntos).is_some_and(|n| con_algo >= n);
+                if lleno || con_orden.len() >= self.contratos() && !con_orden.contains(s.as_str()) {
                     *p = p.signum() * hay / total;
                     continue;
                 }
+                con_algo += usize::from(nuevo);
                 con_orden.insert(s);
             }
             libre -= (ocupa / cuenta.palanca(s, ocupa) - usado).max(0.0);
@@ -999,7 +1110,12 @@ impl Vivo {
             .filter(|((_, p), precio)| p.is_finite() && precio.is_finite())
             .map(|((s, p), precio)| (s.clone(), (p * de_siempre, precio)))
             .collect();
-        Ok(Quieren { pesos, gana, coge })
+        Ok(Quieren {
+            pesos,
+            gana,
+            ya,
+            coge,
+        })
     }
 }
 
@@ -1273,6 +1389,7 @@ pub(super) fn repartir(
     Quieren {
         pesos: o.pesos,
         gana: o.gana,
+        ya: o.ya,
         coge: o.coge,
     } = vivo.pesos_de_ahora(mirada, ahora, cuenta, reglas, memoria)?;
     o.delante = vivo.abierta() && vivo.ajustes.delante;
@@ -1346,6 +1463,14 @@ pub(super) mod pruebas {
             notas: None,
         };
         (vivo, Mirada::solo(precios), reglas)
+    }
+
+    /// Un árbol de una sola hoja, que no espera que vuelva nada: con él no se abre ninguno.
+    pub(in super::super) fn nada_vuelve() -> Arc<regla::Aprendido> {
+        let mut hoja = [0; 52];
+        hoja[..6].copy_from_slice(b"BOLSA1");
+        (hoja[8], hoja[28], hoja[32], hoja[36]) = (12, 1, 1, 255);
+        Arc::new(regla::Aprendido::lee(&hoja).unwrap())
     }
 
     fn con_palanca(x: u8, techo: f64) -> Cuenta {
@@ -1641,6 +1766,22 @@ pub(super) mod pruebas {
         );
         let r = v.reparto(10_000.0, Some(&v.manda)).unwrap();
         assert_eq!([r.veces, r.margen, r.suyo], [5.0, 0.2, regla::DE_SU_DINERO]);
+        // Mirar a todos a la vez también, y sin tope sólo si dice cuánta garantía. A las de Asia no les cambia nada
+        for (dice, lleva) in [
+            (json!({"aversion": 12}), (Some(12.0), false, 0.7)),
+            (
+                json!({"aversion": 12, "garantia": 0.9}),
+                (Some(12.0), true, 0.9),
+            ),
+            (json!({}), (None, false, 0.7)),
+        ] {
+            let (mut v, ..) = con(0.35, 7.0, q, json!([dice]));
+            v.al_dinero(10_000.0, &mut Memoria::default());
+            let r = v.reparto(10_000.0, None).unwrap();
+            assert_eq!((r.aversion, r.sin_tope, r.garantia), lleva);
+            let r = v.reparto(10_000.0, Some(&v.manda)).unwrap();
+            assert_eq!((r.aversion, r.sin_tope), (None, false));
+        }
     }
 
     #[test]
@@ -1731,6 +1872,122 @@ pub(super) mod pruebas {
         assert!(cuatro[8..16].iter().all(|x| *x == 0.0));
         assert!((cuatro[16].abs() * 700.0 - 15.0).abs() < 1e-9);
         assert_eq!(&cuatro[17..], &siete[17..]);
+    }
+
+    /// El caso que debe fallar: la bolsa está cerrada, todo cae a la vez y lo comprado espera en el libro a que alguien lo quiera.
+    #[test]
+    fn si_todo_cae_a_la_vez_lo_que_sobra_sale_ya() {
+        let (mut v, mut mirada, reglas) = escenario(1.12);
+        let mut c = con_palanca(20, 1000.0);
+        // Comprado de más: dos veces la cuenta, y sólo de lo que se espera que suba, que son los pares
+        for i in [4, 6, 12, 16] {
+            c.posiciones.insert(v.nombres[i].clone(), 0.5);
+        }
+        // Una hora cada cuarto de minuto. Al final, cada uno vale lo que valía por esto
+        let mut mira = |v: &Vivo, cae: f64| {
+            let vale = |k: u32| 100.0 * (1.0 - cae * f64::from(k) / 240.0);
+            let mut memoria = Memoria::default();
+            for k in 0..240 {
+                let precios = v.nombres.iter().map(|s| (s.clone(), vale(k))).collect();
+                let hace = u64::from(240 - k) * 15_000;
+                memoria.vistos.push((v.mirado - hace, precios));
+            }
+            for x in mirada.precios.values_mut() {
+                *x = vale(240);
+            }
+            let q = v.pesos(&mirada, v.mirado, &c, &reglas, &mut memoria);
+            q.unwrap()
+        };
+        assert!(mira(&v, 0.05).ya.is_empty(), "sin pedirlo, no");
+        v.ajustes.suelta = Some(0.05);
+        for aversion in [json!({}), json!({"aversion": 12})] {
+            v.cierra = Cierra::lee(&aversion.to_string()).unwrap();
+            assert!(mira(&v, 0.0).ya.is_empty(), "en calma, no");
+            let q = mira(&v, 0.05);
+            assert!(!q.ya.is_empty(), "{aversion}");
+            // Se queda con lo que quitaría la mitad de eso, y empieza por lo que menos promete
+            let queda = |s: &String| q.pesos[s].0 * 7.0;
+            let suma: f64 = c.posiciones.keys().map(queda).sum();
+            assert!((0.4..0.65).contains(&suma), "{aversion} {suma}");
+            assert!(q.ya.contains("C04USDT") && queda(&"C04USDT".into()).abs() < 1e-9);
+            assert!(q.pesos.iter().all(|(s, p)| !q.ya.contains(s) || p.0 >= 0.0));
+        }
+    }
+
+    /// Con todos a la vez nadie dice cuántas veces la cuenta: sale de lo que deja Binance en cada contrato.
+    #[test]
+    fn mirando_a_todos_la_palanca_sale_de_lo_que_deja_binance() {
+        let (mut v, mirada, reglas) = escenario(1.12);
+        (v.ajustes.veces, v.ajustes.pierde) = (14.0, 0.18);
+        v.ajustes.suelta = Some(0.05);
+        v.cierra = Cierra::lee(r#"{"aversion": 5}"#).unwrap();
+        let llega = |x: u8| {
+            let mut c = con_palanca(20, 1e6);
+            c.palancas.values_mut().for_each(|p| *p = x);
+            // Todas las órdenes se van llenando
+            let mut memoria = Memoria::default();
+            for k in 0..200 {
+                let t = v.mirado + k * 15_000;
+                let q = v.pesos(&mirada, t, &c, &reglas, &mut memoria).unwrap();
+                let hay = |p: f64| (p * 1400.0 / 100.0 * 1000.0).round() / 1000.0;
+                c.posiciones = (q.pesos.iter())
+                    .map(|(s, p)| (s.clone(), hay(p.0)))
+                    .filter(|(_, q)| *q != 0.0)
+                    .collect();
+            }
+            c.posiciones.values().map(|q| q.abs()).sum::<f64>()
+        };
+        let [cinco, diez, veinte] = [5, 10, 20].map(llega);
+        // Siete décimas de la cuenta en margen, y con más palanca, más. Sin pasar de lo que se pide
+        assert!((3.0..=3.6).contains(&cinco), "{cinco}");
+        assert!((6.0..=7.1).contains(&diez), "{diez}");
+        assert!((11.0..=14.1).contains(&veinte), "{veinte}");
+    }
+
+    /// El caso que debe fallar: sin tope, quedarse en lo que se pedía, o seguir con la palanca que tenía puesta cada contrato.
+    #[test]
+    fn sin_tope_el_total_lo_pone_el_margen_y_cada_uno_va_con_lo_que_deja_binance() {
+        let (mut v, mirada, reglas) = escenario(1.12);
+        (v.ajustes.veces, v.ajustes.pierde) = (14.0, 0.18);
+        v.ajustes.suelta = Some(0.05);
+        v.cierra = Cierra::lee(r#"{"aversion": 5}"#).unwrap();
+        // Binance deja cincuenta hasta mil dólares y once después, y en la cuenta están a veinte
+        let suyos = |s: &String| {
+            json!({"symbol": s, "brackets": [
+                {"notionalFloor": 0, "notionalCap": 1000, "initialLeverage": 50, "maintMarginRatio": 0.01, "cum": 0},
+                {"notionalFloor": 1000, "notionalCap": 1e6, "initialLeverage": 11, "maintMarginRatio": 0.04, "cum": 30}]})
+        };
+        let tramos: Value = v.nombres.iter().map(suyos).collect();
+        let mut c = Cuenta {
+            tramos: Arc::new(mantenimiento::leer(&tramos.to_string()).unwrap()),
+            ..con_palanca(20, 1e6)
+        };
+        assert!(v.les_falta_palanca(&c).is_empty(), "sin pedirlo, no");
+        v.cierra = Cierra::lee(r#"{"aversion": 5, "garantia": 0.7}"#).unwrap();
+        let faltan = v.les_falta_palanca(&c);
+        assert_eq!(faltan.len(), v.nombres.len());
+        assert!(faltan.values().all(|p| *p == 50));
+        // Con más dinero cabe en el tramo de once, y ya tiene más: no se le toca
+        c.patrimonio = 1_000.0;
+        assert!(v.les_falta_palanca(&c).is_empty());
+        c.patrimonio = 100.0;
+        c.palancas.remove("C03USDT");
+        assert!(!v.les_falta_palanca(&c).contains_key("C03USDT"));
+        c.palancas.extend(faltan);
+        assert!(v.les_falta_palanca(&c).is_empty(), "ya la tienen");
+        let mut memoria = Memoria::default();
+        for k in 0..200 {
+            let t = v.mirado + k * 15_000;
+            let q = v.pesos(&mirada, t, &c, &reglas, &mut memoria).unwrap();
+            let hay = |p: f64| (p * 1400.0 / 100.0 * 1000.0).round() / 1000.0;
+            c.posiciones = (q.pesos.iter())
+                .map(|(s, p)| (s.clone(), hay(p.0)))
+                .filter(|(_, q)| *q != 0.0)
+                .collect();
+        }
+        let lleva: f64 = c.posiciones.values().map(|q| q.abs()).sum();
+        // Veinte contratos y de cada uno como mucho 1,12 veces: ahora paran ahí, y no en catorce
+        assert!((16.0..=22.5).contains(&lleva), "{lleva}");
     }
 
     #[test]
@@ -1848,6 +2105,37 @@ pub(super) mod pruebas {
             "{salen:?}"
         );
         assert!(salen[..10].iter().all(|p| *p == 0.0));
+    }
+
+    #[test]
+    fn no_se_llega_a_los_contratos_con_los_que_binance_deja_solo_cerrar() {
+        let (mut v, mirada, reglas) = escenario(0.35);
+        let mut c = con_palanca(20, 1000.0);
+        let pesos = |v: &Vivo, c: &Cuenta| -> Vec<f64> {
+            let q = v.pesos(&mirada, v.mirado, c, &reglas, &mut Memoria::default());
+            let q = q.unwrap();
+            v.nombres.iter().map(|s| q.pesos[s].0 * 700.0).collect()
+        };
+        let piden = |p: &[f64]| (0..TODOS).filter(|i| p[*i] != 0.0).collect::<Vec<_>>();
+        let todos = pesos(&v, &c);
+        v.ajustes.juntos = Some(4);
+        let cuatro = pesos(&v, &c);
+        assert_eq!(piden(&cuatro), [16, 17, 18, 19]);
+        // Ya los tiene: al contrario que con las órdenes, no hace sitio, y lo que se lleva se puede completar
+        for i in piden(&cuatro) {
+            c.posiciones
+                .insert(v.nombres[i].clone(), 0.5 * cuatro[i] / 100.0);
+        }
+        assert_eq!(pesos(&v, &c), cuatro);
+        // Uno que sale ocupa sitio hasta que no queda nada. Una posición a cero no ocupa
+        let sale = &v.nombres[0];
+        let q = c.posiciones.remove(&v.nombres[19]).unwrap();
+        (c.posiciones).insert(sale.clone(), -todos[0].signum() * 0.35);
+        let ahora = pesos(&v, &c);
+        assert!(ahora[0] * todos[0] >= 0.0 && ahora[19] == 0.0);
+        c.posiciones.insert(sale.clone(), 0.0);
+        assert_eq!(pesos(&v, &c)[19].signum(), q.signum());
+        assert_eq!(piden(&pesos(&v, &c)).len(), 4);
     }
 
     #[test]
@@ -2000,10 +2288,12 @@ pub(super) mod pruebas {
         cada_semana: MINUTO_MS,
         en_uno: None,
         pierde: regla::QUITA,
+        suelta: None,
         dolares: None,
         repartidor: None,
         delante: false,
         contratos: None,
+        juntos: None,
         quita: BTreeSet::new(),
         quita_semana: BTreeSet::new(),
         resultados: None,
@@ -2618,6 +2908,136 @@ pub(super) mod pruebas {
         assert!(!puestas.is_empty() && puestas.iter().all(|&t| t < T + 10 * MINUTO_MS));
     }
 
+    /// Todo cae a la vez desde que empieza la prueba. Lo que cruza se llena, y lo que espera en el libro, no.
+    struct Cae {
+        feria: Feria,
+        empieza: tokio::time::Instant,
+        tiene: Mutex<Mapa<f64>>,
+        cruzan: Mutex<Vec<(u64, String, f64)>>,
+    }
+
+    impl Cae {
+        fn vale(&self) -> f64 {
+            (-0.12 * (self.ahora() - T) as f64 / HORA_MS as f64).exp()
+        }
+    }
+
+    impl Bolsa for Cae {
+        async fn tramos(&self) -> Resultado<mantenimiento::Tablas> {
+            self.feria.tramos().await
+        }
+        fn ahora(&self) -> u64 {
+            T + 20_000 + self.empieza.elapsed().as_millis() as u64
+        }
+        async fn datos(&self, dato: Dato<'_>) -> Resultado<Value> {
+            self.feria.ahora.store(self.ahora(), Ordering::Relaxed);
+            if matches!(dato, Dato::Hora) {
+                return Ok(Value::Null);
+            }
+            let mut v = self.feria.datos(dato).await?;
+            for x in v.as_array_mut().into_iter().flatten() {
+                for lado in ["price", "bidPrice", "askPrice"] {
+                    if let Ok(p) = numero(&x[lado]) {
+                        x[lado] = (p * self.vale()).into();
+                    }
+                }
+            }
+            Ok(v)
+        }
+        async fn contratos(&self) -> Resultado<Mapa<Reglas>> {
+            catalogo(&info())
+        }
+        async fn cuenta(&self, _: bool) -> Resultado<Cuenta> {
+            Ok(Cuenta {
+                palancas: (0..TODOS).map(|i| (format!("C{i:02}USDT"), 20)).collect(),
+                posiciones: self.tiene.lock().unwrap().clone(),
+                ..de_sobra()
+            })
+        }
+        async fn abiertas(&self) -> Resultado<Abiertas> {
+            Ok(Abiertas::new())
+        }
+        async fn reservada(&self) -> Resultado<()> {
+            Ok(())
+        }
+        async fn orden(&self, p: &Pedido) -> Resultado<Respuesta> {
+            let mut llenado = 0.0;
+            if p.metodo == Metodo::Post && p.precio.is_none() {
+                let q: Mapa<String> = url::form_urlencoded::parse(p.consulta.as_bytes())
+                    .into_owned()
+                    .collect();
+                llenado = q["quantity"].parse().unwrap();
+                let q = if q["side"] == "SELL" {
+                    -llenado
+                } else {
+                    llenado
+                };
+                let ahora = (self.ahora(), p.simbolo.clone(), q);
+                self.cruzan.lock().unwrap().push(ahora);
+                let mut tiene = self.tiene.lock().unwrap();
+                let queda = tiene.remove(&p.simbolo).unwrap_or_default() + q;
+                if queda.abs() > 1e-9 {
+                    tiene.insert(p.simbolo.clone(), queda);
+                }
+            }
+            Ok(Respuesta::Parte {
+                llenado,
+                sigue: p.metodo != Metodo::Delete && llenado == 0.0,
+            })
+        }
+    }
+
+    /// El caso que debe fallar: el programa sabe lo que tiene que soltar, y la orden que sale es la de siempre, que espera.
+    #[tokio::test(start_paused = true)]
+    async fn si_todo_cae_el_programa_entero_suelta_cruzando() {
+        for suelta in [None, Some(0.05)] {
+            // Comprado de diez, dos veces la cuenta entre todos
+            let suyo = |i: usize| (format!("C{i:02}USDT"), (2e4 / precio(i, T)).round());
+            let b = Arc::new(Cae {
+                feria: feria(None),
+                empieza: tokio::time::Instant::now(),
+                tiene: Mutex::new((4..14).map(suyo).collect()),
+                cruzan: Mutex::default(),
+            });
+            let carpeta =
+                std::env::temp_dir().join(format!("cerrada_cae_{}_{suelta:?}", std::process::id()));
+            std::fs::create_dir_all(&carpeta).unwrap();
+            let config = Configuracion {
+                activa: true,
+                estado: &carpeta.join("estado.json"),
+                alto: &carpeta.join("ALTO"),
+                hasta: Some(T + 10 * MINUTO_MS),
+                referencia: Some((dia_utc(T), 1e5)),
+                ..Default::default()
+            };
+            let registro = Registro::leer(config.estado, "prueba".into()).unwrap();
+            let receta = Receta::Bolsa(Ajustes {
+                veces: 7.0,
+                en_uno: Some(0.56),
+                suelta,
+                cada: MINUTO_MS / 4,
+                contratos: Some(TODOS),
+                ..Default::default()
+            });
+            let fin = vigilar(Arc::clone(&b), receta, registro, config).await;
+            std::fs::remove_dir_all(&carpeta).unwrap();
+            fin.unwrap();
+            let cruzan = b.cruzan.lock().unwrap();
+            let pronto = cruzan.iter().filter(|(t, ..)| *t < T + 9 * MINUTO_MS);
+            let pronto: Vec<_> = pronto.collect();
+            if suelta.is_none() {
+                assert!(pronto.is_empty(), "{pronto:?}");
+                continue;
+            }
+            assert!(pronto.iter().all(|(_, _, q)| *q < 0.0), "{pronto:?}");
+            let sale: f64 = (pronto.iter())
+                .map(|(_, s, q)| -q * precio(s[1..3].parse().unwrap(), T) / 1e5)
+                .sum();
+            // Cayendo un 12 % por hora, en cinco minutos ya se sabe que todo se mueve un 3,5: caben siete décimas de cuenta
+            assert!((1.0..1.6).contains(&sale), "{sale} {pronto:?}");
+        }
+    }
+
     /// Cuántas veces en cada minuto entero.
     fn por_minuto(v: &[u64]) -> Vec<usize> {
         let en = |m: u64| (v.iter().filter(|t| **t / MINUTO_MS == m)).count();
@@ -2820,12 +3240,7 @@ pub(super) mod pruebas {
         let b = feria(None);
         let (reglas, nada) = (catalogo(&info()).unwrap(), de_sobra());
         let ultima = corte_cada(HORA_MS, b.ahora());
-        // Un árbol de una sola hoja, que no espera que vuelva nada: con él no se abre ninguno
-        let mut hoja = [0; 52];
-        hoja[..6].copy_from_slice(b"BOLSA1");
-        (hoja[8], hoja[28], hoja[32], hoja[36]) = (12, 1, 1, 255);
-        let sabe = Arc::new(regla::Aprendido::lee(&hoja).unwrap());
-        for (sabe, abre) in [(Some(sabe), false), (None, true)] {
+        for (sabe, abre) in [(Some(nada_vuelve()), false), (None, true)] {
             let mut memoria = Memoria::default();
             let ajustes = Ajustes {
                 sabe,

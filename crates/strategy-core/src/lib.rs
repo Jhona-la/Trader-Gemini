@@ -2,6 +2,7 @@ pub mod birch_swinnerton_dyer;
 pub mod bolsa_abierta;
 pub mod bolsa_cerrada;
 mod bosque;
+pub mod cartera_junta;
 pub mod cartera_seis;
 pub mod chromodynamic_gauge_su3;
 pub mod connes_spectral_geometry;

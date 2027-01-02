@@ -7,7 +7,8 @@ use super::cerrada::Vivo;
 use super::oido::{Cambios, Canal};
 use super::*;
 use futures_util::future::{join_all, try_join};
-use strategy_core::bolsa_abierta::{self as regla, Cerca, Nota, Viejos, CERCA};
+use strategy_core::bolsa_abierta::{self as regla, Cerca, Espera, Nota, Viejos, CERCA};
+use strategy_core::cartera_junta::Ahora;
 
 /// Velas de un minuto que se piden de una vez. Con una más, Binance cobra el doble.
 const DE_UNA: usize = 1_000;
@@ -27,7 +28,7 @@ struct Fila {
 #[cfg(feature = "repaso-noche")]
 #[derive(Debug, Default)]
 pub(super) struct Tabla {
-    filas: BTreeMap<String, Vec<Nota>>,
+    filas: BTreeMap<String, Dicen>,
     reserva: usize,
     por_precio: bool,
     pub(super) calculadas: u64,
@@ -53,6 +54,9 @@ pub(super) struct Minutero {
     /// Los ratos que habían pasado desde el principio de los tiempos la última vez que se apuntó.
     van: usize,
     filas: Mapa<Fila>,
+    /// De los que no han llegado sus minutos. El precio que dé la bolsa para su acción sale entonces de no se sabe dónde: el de
+    /// OpenAI, de sus propias operaciones. Lo aprendido no ha visto ninguno así, y no se le pregunta por ellos.
+    sin_minutos: BTreeSet<String>,
     /// Lo de hace más de una hora, y en qué minuto se resumió.
     viejos: Option<(u64, Viejos)>,
     /// Cuándo se vio por última vez que un contrato se había movido como si hubiera una noticia.
@@ -69,6 +73,7 @@ impl Default for Minutero {
             veces: 1,
             van: 0,
             filas: Mapa::new(),
+            sin_minutos: BTreeSet::new(),
             viejos: None,
             noticias: Mapa::new(),
             cierres: Cierres::default(),
@@ -345,9 +350,11 @@ impl Minutero {
                         Ok(llega) => llega,
                         Err(e) => {
                             println!("BOLSA {s} sin minutos: {e}");
+                            self.sin_minutos.insert((*s).into());
                             continue;
                         }
                     };
+                    self.sin_minutos.remove(*s);
                     // Si mientras llegaban ha empezado otro día, lo de antes de la víspera ya no cabe
                     self.al_dia(b.ahora());
                     let fila = self.filas.entry((*s).into()).or_default();
@@ -371,6 +378,11 @@ impl Minutero {
 
     /// El que ha tenido una noticia la sigue teniendo todo su rato, aunque se viera un solo segundo y no haya quedado en ningún
     /// minuto en punto.
+    fn recuerda_lo_dicho(&mut self, nombres: &[String], mut dicen: Dicen, ahora: u64) -> Dicen {
+        dicen.notas = self.recuerda(nombres, dicen.notas, ahora);
+        dicen
+    }
+
     fn recuerda(&mut self, nombres: &[String], notas: Vec<Nota>, ahora: u64) -> Vec<Nota> {
         let hace = |t: u64| (ahora.saturating_sub(t) / MINUTO_MS) as usize;
         self.noticias.retain(|_, t| hace(*t) < regla::CALLA);
@@ -449,9 +461,10 @@ impl Minutero {
             }))
         };
         let [precio, indice] = [0, 1].map(|j| ultima([&fila.minutos[j], &fila.ratos[j]]));
+        let tiene = !self.sin_minutos.contains(simbolo);
         Some(Cerca {
             precio: precio?,
-            indice: indice?,
+            indice: indice?.map(|x| if tiene { x } else { f64::NAN }),
             hueco,
         })
     }
@@ -686,23 +699,58 @@ impl Aperturas {
         };
         poco || ahora >= *abre
     }
+
+    /// De la previsión de una apertura, lo que se cuenta con que se cumpla en la hora que viene, en puntos básicos. Cuándo abre se
+    /// sabe, y cuánto tarda en notarse, no: la mitad.
+    pub(super) fn en_una_hora(nota: Nota) -> Espera {
+        let sube = match nota {
+            Nota::Puntos(x) | Nota::Sitio(x, _) => 0.5 * x,
+            _ => f64::NAN,
+        };
+        Espera {
+            sube,
+            ..Espera::NADA
+        }
+    }
 }
 
-/// La nota de cada uno, en el orden de `nombres`.
-pub(super) fn notas(
+/// Lo que se sabe de cada uno en un momento, en el orden de `nombres`.
+#[derive(Clone, Debug)]
+pub(super) struct Dicen {
+    pub(super) notas: Vec<Nota>,
+    pub(super) espera: Vec<Espera>,
+    /// Lo que se está moviendo cada uno de los que cuentan, y todos a la vez.
+    pub(super) mueven: Ahora,
+}
+
+impl Dicen {
+    pub(super) fn nada(n: usize) -> Self {
+        Self {
+            notas: vec![Nota::NoSeSabe; n],
+            espera: vec![Espera::NADA; n],
+            mueven: Ahora {
+                varia: Vec::new(),
+                conjunto: 0.0,
+            },
+        }
+    }
+}
+
+pub(super) fn dicen(
     dia: &regla::Dia,
     sabe: &regla::Aprendido,
     nombres: &[String],
     mirada: &Mirada,
     ahora: u64,
     minutero: &mut Minutero,
-) -> Resultado<Vec<Nota>> {
+    cuestan: bool,
+) -> Resultado<Dicen> {
     if mirada.indices.is_empty() {
         return Err("no se sabe lo que valen las acciones".into());
     }
     minutero.apunta(ahora, &mirada.precios, &mirada.indices);
     #[cfg(feature = "repaso-noche")]
-    let ficha = minutero.clave(nombres, mirada);
+    let ficha = (minutero.clave(nombres, mirada)).map(|(t, c)| (t, format!("{c} {cuestan}")));
     #[cfg(feature = "repaso-noche")]
     if let Some((tabla, clave)) = &ficha {
         let mut t = tabla.lock().unwrap();
@@ -711,7 +759,7 @@ pub(super) fn notas(
             if t.por_precio {
                 minutero.resume(dia, nombres, ahora);
             }
-            return Ok(minutero.recuerda(nombres, fila, ahora));
+            return Ok(minutero.recuerda_lo_dicho(nombres, fila, ahora));
         }
     }
     minutero.resume(dia, nombres, ahora);
@@ -721,18 +769,24 @@ pub(super) fn notas(
         let hueco = mirada.libros.get(s).copied().map_or(f64::NAN, hueco);
         minutero.cerca(s, hueco)
     };
-    let notas = (dia.notas(viejos, cerca, ahora, sabe)).ok_or("contratos insuficientes")?;
+    let (notas, espera) = (dia.notas_y_espera(viejos, cerca, ahora, sabe, cuestan))
+        .ok_or("contratos insuficientes")?;
+    let dicen = Dicen {
+        notas,
+        espera,
+        mueven: dia.se_mueven(cerca),
+    };
     #[cfg(feature = "repaso-noche")]
     if let Some((tabla, clave)) = ficha {
         let mut t = tabla.lock().unwrap();
         t.calculadas += 1;
-        let reserva = 512 + 32 * notas.len();
+        let reserva = 512 + 96 * dicen.notas.len();
         if t.reserva + reserva <= 96_000_000 {
-            t.filas.insert(clave, notas.clone());
+            t.filas.insert(clave, dicen.clone());
             t.reserva += reserva;
         }
     }
-    Ok(minutero.recuerda(nombres, notas, ahora))
+    Ok(minutero.recuerda_lo_dicho(nombres, dicen, ahora))
 }
 
 fn hueco((c, v): (f64, f64)) -> f64 {
@@ -993,7 +1047,7 @@ impl Despertador {
 }
 
 #[cfg(test)]
-mod pruebas {
+pub(super) mod pruebas {
     use super::cerrada::{calcular, Ajustes, Memoria};
     use super::*;
     use serde_json::json;
@@ -1210,12 +1264,12 @@ mod pruebas {
         b
     }
 
-    fn sabe() -> Arc<regla::Aprendido> {
+    pub(in super::super) fn sabe() -> Arc<regla::Aprendido> {
         Arc::new(regla::Aprendido::lee(&escrito()).unwrap())
     }
 
     /// Lo mismo, y todos los sitios valen algo.
-    fn sabe_del_sitio() -> Arc<regla::Aprendido> {
+    pub(in super::super) fn sabe_del_sitio() -> Arc<regla::Aprendido> {
         let mut b = escrito();
         b[5] = b'3';
         for _ in 0..2 {
@@ -2024,7 +2078,11 @@ mod pruebas {
         let mas = |a: &u64, b: &u64| desde(4, *a).abs().total_cmp(&desde(4, *b).abs());
         let cerro = (7..=20).map(|h| T - h * HORA_MS).max_by(mas).unwrap();
         let movido = |i| desde(i, cerro);
-        for propio in [2.0, -2.0] {
+        let a_la_vez = Repartidor::lee(br#"{"reglas": [{"aversion": 40}]}"#).map(Arc::new);
+        for (propio, repartidor) in [2.0, -2.0]
+            .into_iter()
+            .flat_map(|x| [(x, None), (x, a_la_vez.clone())])
+        {
             let espera = propio * movido(4) + 0.5 * movido(5);
             assert!(espera.abs() > 40e-4, "{espera}");
             let mut siempre = Mapa::new();
@@ -2045,6 +2103,7 @@ mod pruebas {
                     veces: 14.0,
                     en_uno: Some(1.12),
                     aperturas: sabe.map(Arc::new),
+                    repartidor: repartidor.clone(),
                     ..con_semana()
                 };
                 for lleva in [0.0, 2.0, -2.0] {
@@ -2883,7 +2942,10 @@ mod pruebas {
         let c = Canal::falso(&foto);
         let (otra, falta) = c.reciente().unwrap();
         assert_eq!(falta, [false; 3]);
-        let mut calcula = |m| notas(dia, sabe, &v.nombres, m, t, &mut memoria.minutero).unwrap();
+        let mut calcula = |m| {
+            let d = dicen(dia, sabe, &v.nombres, m, t, &mut memoria.minutero, true).unwrap();
+            (d.notas, format!("{:?} {:?}", d.espera, d.mueven))
+        };
         assert_eq!(calcula(&foto), calcula(&otra));
         c.corta();
         let b = EnMarcha::nueva(Some(c), Feria::nueva(T), 0..0);
@@ -3351,6 +3413,67 @@ mod pruebas {
         }
     }
 
+    /// El caso que debe fallar: con aversión en la regla se sigue repartiendo como antes, o uno que va a dar resultados ocupa el
+    /// sitio de otro.
+    #[tokio::test]
+    async fn entre_semana_se_mira_a_todos_a_la_vez_si_lo_dice_la_regla() {
+        let (tres, cuatro) = (nombre(3), nombre(4));
+        // De la regla, ni la nota ni los minutos de señal cuentan ya
+        let con = |aversion: u32| Ajustes {
+            suelta: Some(0.05),
+            ..con_regla(json!({"aversion": aversion, "nota": 100, "senal": 240}))
+        };
+        let (o, mirada, ahora, mut memoria, reglas) = al_minuto(&con(40)).await;
+        let mut v = o.vivo.unwrap();
+        let nada = Cuenta {
+            patrimonio: 1_000.0,
+            ..Default::default()
+        };
+        let mut decide = |v: &Vivo, m: &Mirada, t: u64, c: &Cuenta| {
+            let q = v.pesos(m, t, c, &reglas, &mut memoria).unwrap();
+            let hay: Mapa<f64> = (q.pesos.iter())
+                .map(|(s, p)| (s.clone(), p.0 * 7_000.0))
+                .collect();
+            (hay, q)
+        };
+        let (hay, q) = decide(&v, &mirada, ahora, &nada);
+        assert!(hay[&tres] > 50.0 && hay[&cuatro] < -50.0, "{hay:?}");
+        assert_eq!(hay.values().filter(|x| **x != 0.0).count(), 2);
+        assert!(q.gana.is_empty() && q.ya.is_empty() && q.coge.is_empty());
+        // Con el doble de aversión, menos de los dos. Con lo de siempre no entra ninguno: la señal acaba de empezar
+        v.manda.aversion = Some(80.0);
+        let (menos, _) = decide(&v, &mirada, ahora, &nada);
+        assert!(menos[&tres] < 0.7 * hay[&tres] && menos[&cuatro] > 0.7 * hay[&cuatro]);
+        v.manda.aversion = None;
+        let (antes, _) = decide(&v, &mirada, ahora, &nada);
+        assert!(antes.values().all(|x| *x == 0.0), "{antes:?}");
+        v.manda.aversion = Some(40.0);
+        // El que hay que vender y se lleva comprado sale, sin esperar a la hora ni ponerse a la venta con ganancia
+        let (sale, q) = decide(
+            &v,
+            &mirada,
+            ahora,
+            &con_uno(1_000.0, &cuatro, 300.0, &mirada),
+        );
+        assert!(sale[&cuatro] == 0.0 && q.gana.is_empty(), "{sale:?}");
+        // El cuatro da resultados en un cuarto de hora
+        let da = json!({ &cuatro: [[ahora + 15 * MINUTO_MS, ahora + HORA_MS]] });
+        v.ajustes.resultados = Resultados::lee(da.to_string().as_bytes()).map(Arc::new);
+        let (calla, _) = decide(&v, &mirada, ahora, &nada);
+        assert!(calla[&cuatro] == 0.0 && calla[&tres] > 50.0, "{calla:?}");
+        v.ajustes.resultados = None;
+        // Todo cae un cinco por ciento de golpe con seiscientos dólares comprados: parte sale ya, cruzando
+        let cae = |m: &Mapa<f64>| m.iter().map(|(s, x)| (s.clone(), 0.95 * x)).collect();
+        let golpe = Mirada {
+            precios: cae(&mirada.precios),
+            indices: cae(&mirada.indices),
+            ..Default::default()
+        };
+        let lleva = con_uno(1_000.0, &tres, 600.0, &golpe);
+        let (queda, q) = decide(&v, &golpe, ahora + MINUTO_MS, &lleva);
+        assert!(q.ya.contains(&tres) && queda[&tres] < 300.0, "{queda:?}");
+    }
+
     /// El tres hay que comprarlo. El caso que debe fallar: que con más dinero se siga poniendo lo que dicen las opciones, o que se
     /// ponga entre todos más de lo que dicen.
     #[tokio::test]
@@ -3647,24 +3770,31 @@ mod pruebas {
     }
 
     /// El lunes a las 02:00 UTC faltan once horas y media para que abra Nueva York. El caso que debe fallar: que se siga entrando
-    /// cuando ya está cerca, o que con cero minutos la última media hora siga cerrada.
+    /// cuando ya está cerca o acaba de abrir, que con cero minutos la última media hora siga cerrada, o que con la regla de siempre
+    /// se entre antes de que cierre.
     #[tokio::test]
     async fn entre_semana_no_se_entra_cuando_nueva_york_esta_cerca() {
-        for (antes, minuto, entra) in [
-            (570, 118, true),
-            (570, 120, false),
-            (30, 659, true),
-            (30, 660, false),
-            (0, 689, true),
-            (0, 690, false),
+        for (regla, minuto, entra) in [
+            (json!({"antes": 570}), 118, true),
+            (json!({"antes": 570}), 120, false),
+            (json!({"antes": 30}), 659, true),
+            (json!({"antes": 30}), 660, false),
+            (json!({"antes": 30}), 1_079, false),
+            (json!({"antes": 30}), 1_080, true),
+            (json!({"antes": 0}), 689, true),
+            (json!({"antes": 0}), 690, false),
+            (json!({"aversion": 25, "tras": 60}), 749, false),
+            (json!({"aversion": 25, "tras": 60}), 750, true),
+            (json!({"aversion": 25}), 659, true),
+            (json!({"aversion": 25}), 809, false),
+            (json!({"aversion": 25}), 810, true),
+            (json!({"aversion": 25, "tras": 390}), 1_079, false),
         ] {
-            let (o, ..) = al_minuto(&con_regla(json!({ "antes": antes }))).await;
+            let (o, ..) = al_minuto(&con_regla(regla.clone())).await;
             let v = o.vivo.as_ref().unwrap();
-            assert_eq!(
-                !v.por_abrir(T + minuto * MINUTO_MS),
-                entra,
-                "{antes} {minuto}"
-            );
+            let entra_ya = !v.por_abrir(T + minuto * MINUTO_MS);
+            assert_eq!(entra_ya, entra, "{regla} {minuto}");
+            let antes = regla["antes"].as_u64().unwrap_or(30);
             let reparto = v.reparto(1_000.0, Some(&v.manda)).unwrap();
             assert_eq!((reparto.antes, reparto.con_ella), (antes.min(30), None));
         }
@@ -4016,6 +4146,33 @@ mod pruebas {
         assert!(!m.filas.is_empty());
         m.a_ritmo(MINUTO_MS);
         assert!(m.filas.is_empty());
+    }
+
+    /// El caso que debe fallar: que al cabo de una hora mirando se dé por bueno el precio de una acción que no existe.
+    #[tokio::test]
+    async fn sin_los_minutos_de_su_accion_no_se_sabe_nunca() {
+        let mut b = Feria::nueva(T + 300);
+        b.roto = Some(1);
+        let (uno, dos) = (nombre(1), nombre(2));
+        let nombres = [uno.as_str(), dos.as_str()];
+        let mut m = Minutero::default();
+        m.completa(&b, &nombres, || true).await.unwrap();
+        for minuto in 0..=90 {
+            let t = T + minuto * MINUTO_MS;
+            let de = |i| (nombre(i), precio(i, t));
+            let vale = Mapa::from([de(1), de(2)]);
+            m.apunta(t + 300, &vale, &vale);
+            // Lo que se mueve el contrato sí se sabe, y sirve para mirar a los demás
+            let [uno, dos] = [&uno, &dos].map(|s| m.cerca(s, 3.0).unwrap());
+            assert!(uno.precio[59].is_finite() && dos.precio[59].is_finite());
+            assert!(uno.indice.iter().all(|x| x.is_nan()), "{minuto}");
+            assert!(dos.indice[59].is_finite(), "{minuto}");
+        }
+        // Si era un fallo de un momento, con los minutos vuelve a saberse
+        b.roto = None;
+        b.pasa(90);
+        m.completa(&b, &nombres, || true).await.unwrap();
+        assert!(m.cerca(&uno, 3.0).unwrap().indice[59].is_finite());
     }
 
     #[tokio::test]

@@ -19,6 +19,7 @@ Un nombre que empiece por TG_CARTERA_ y no esté aquí, o un interruptor que no 
 | TG_CARTERA_BOLSA_TAMANO | Tamaño propio de los contratos de bolsa | El de TG_CARTERA_TAMANO | 1 a 8; hasta 14 sólo con TG_CARTERA_BOLSA_EN_UNO | Fuera de rango: no arranca |
 | TG_CARTERA_BOLSA_EN_UNO | Cada contrato de bolsa lleva lo suyo según su peor salto | Apagado: todos llevan lo mismo | 0.05 a 1.2 | Fuera de rango: no arranca |
 | TG_CARTERA_BOLSA_PIERDE | Parte de la cuenta que se puede llevar ese salto | 0.09 | 0.05 a 0.2, sólo con EN_UNO | Sin EN_UNO o fuera de rango: no arranca |
+| TG_CARTERA_BOLSA_SUELTA | Con la bolsa cerrada, parte de la cuenta que se puede llevar en una hora que todo se mueva a la vez. Cuanto más se mueve el conjunto, menos se deja inclinar la cartera, y lo que sobra a un lado sale cruzando | Off: sólo el tope de siempre a la inclinación, y se sale esperando | 0.02 a 0.2, sólo con EN_UNO | Sin EN_UNO o fuera de rango: no arranca |
 | TG_CARTERA_BOLSA_SEMANA_DOLARES | Lo más que se pone en un contrato con la bolsa abierta, en dólares | Sin tope en dólares | 10 o más, sólo con EN_UNO | Menor de 10 o sin EN_UNO: no arranca |
 | TG_MONEDAS_BOT | Contratos USDT que son del bot; la cartera no los toca | Sin reparto: cuenta entera | Lista USDT por comas, con TG_PARTE_CAPITAL | Sola o mal formada: no arranca |
 | TG_PARTE_CAPITAL | Fracción del patrimonio que es del bot | Cuenta entera para la cartera | Número entre 0 y 1, admite coma | Sola, 0, 1 o no finita: no arranca |
@@ -67,6 +68,7 @@ Un nombre que empiece por TG_CARTERA_ y no esté aquí, o un interruptor que no 
 | TG_CARTERA_RELEVO | Con HASTA mayor que 1 omite RECOGE y entrega tras comprobar órdenes, paradas y temporizadores. Tras 120 s de lecturas seguidas cierra solo lo descubierto de bolsa. El entrante acepta reducciones, impide reabrir esos contratos de bolsa durante la sesión y cierra lo excluido por TG_CARTERA_BOLSA_QUITA. Una posición nueva, mayor o invertida, ALTO o HASTA=1 fuerzan el cierre de todo | Cierre habitual al vencer | `0`, `1` o vacío | Otro valor impide arrancar |
 | TG_CARTERA_RECOGE | Minutos antes de HASTA en que ya no entra nada | 0: a la hora se cruza todo | 0 a 60 | Más de 60: no arranca |
 | TG_CARTERA_BOLSA_CONTRATOS | En cuántos contratos de bolsa hay órdenes a la vez | Según el ritmo: 35 cerrada, 20/25/28/33 abierta | 10 a 40 | Fuera de rango: no arranca |
+| TG_CARTERA_BOLSA_JUNTOS | En cuántos contratos de bolsa hay posición a la vez, contando los que están entrando. Binance se guarda dejar en sólo cerrar a la cuenta con posición u orden en 50 o más. No cuenta las monedas | Sin límite | 10 a 49 | Fuera de rango: no arranca |
 | TG_CARTERA_BOLSA_DELANTE | Con la bolsa abierta, orden un escalón por delante del mejor precio | Off | `1` | Sin bolsa abierta no hace nada |
 
 ## Archivos y salidas
@@ -110,6 +112,7 @@ soltando. Si no se dice, abren siempre. Cambia con el programa en marcha, como e
 | nota | Puntos básicos que hacen falta para entrar o completar | 6 | De 6 a 100 |
 | senal | Minutos que tiene que llevar dando señal del mismo lado, con huecos de diez como mucho | 0 | De 0 a 240 |
 | antes | Minutos antes de que abra Nueva York en que ya no se entra. Con 0 se entra hasta que suena la campana | 30 | De 0 a 570 |
+| tras | Minutos desde que abre Nueva York en que tampoco se entra. Al abrir la nota no acierta, y dos horas después sí | Con `aversion`, 120. Sin ella, hasta que cierra | De 0 a 390, con `aversion` |
 | aguanta | Minutos que se aguanta lo que se lleva. Después sale cuando la nota deja de ir a favor | 60 | De 15 a 600 |
 | contra | Puntos básicos en contra con los que no se aguanta más | 6 | De 6 a 100 |
 | completa | Lo que tiene que faltarle a uno para completarlo, en partes de su tope | 0,25 | De 0,02 a 0,9 |
@@ -119,6 +122,9 @@ soltando. Si no se dice, abren siempre. Cambia con el programa en marcha, como e
 | lado | Lo más que se lleva hacia un mismo lado, en veces la cuenta y contando lo que se mueve cada contrato cuando se mueven todos. Es lo que salva la cuenta si todo salta a la vez | Sin tope | De 1 a 14 |
 | cruza | La entrada que, descontado lo que cuesta de más no esperar, promete estos puntos básicos o más, no espera en el libro: en cada decisión coge lo que haya al otro lado, hasta el último precio al que aún compensa y hasta estos dólares (el doble en los que negocian diez millones al día o más, y nunca más de lo que ese contrato negocia en un minuto). Lo demás espera como siempre. Paga la comisión de cruzar | Todo espera | [de 4 a 200, de 10 a 1.000] |
 | con_ella | Con Nueva York abierta no entra nada. Con esto, de once de la mañana a tres de la tarde de allí entra la que promete más de estos puntos básicos | No entra nada hasta que cierra | 5 a 200 |
+| aversion | Cuánto llevar de cada contrato sale de mirarlos todos a la vez, y la palanca, de sumarlos: es lo que pesa el riesgo contra la ganancia. De lo demás sólo cuentan `veces`, `en_uno`, `pierde`, `dolares`, `suyo`, `antes`, `tras`, `inclina` y `lado`; no hay minutos que aguantar ni venta con ganancia puesta, y entran también los más negociados. | Cada contrato por su lado | De 5 a 1.000, sin `parte` ni `cruza` |
+| garantia | El total no se queda en TAMANO ni en `veces`: lo ponen el riesgo y la garantía que pide Binance, que ocupa esta parte de la cuenta, y una décima más como mucho, sin pasar de 0,95. El programa pone en cada contrato la palanca más alta que deja Binance para lo que se puede llevar de él. `veces` dice qué parte de esa cartera se lleva: con 14 va entera | El total no pasa de `veces`, y cada contrato sigue con la palanca que tenga | De 0,5 a 0,9, con `aversion` |
+| coste | Cuánto se cree de lo aprendido sobre lo que cuesta de verdad comprar o vender cada contrato en ese momento. Una orden que espera se llena cuando el precio viene hacia ella, y entonces cumple mucho menos de lo que prometía la nota. Hace falta un archivo SEMANA aprendido con `--sitio`. Lo que mejor ha ido, 0,75 | 0: algo fijo y algo de lo que se mueve cada uno, igual para comprar que para vender | De 0 a 1, con `aversion` |
 
 ## La regla con la bolsa cerrada (`cierres`, en el mismo archivo)
 
@@ -137,6 +143,8 @@ Los contratos de Asia que abren el domingo siguen con su regla; de aquí sólo t
 | inclina | Lo más que se inclina hacia un lado lo que se lleva, en partes de lo que se pone entre todos | 0,30 | De 0,05 a 0,6 |
 | entra | Lo más que se añade a un contrato en cada decisión: parte de la cuenta, dólares como poco y dólares como mucho | De una vez | [de 0 a 1, 10 o más, lo segundo o más] |
 | sale | Lo más que se suelta de un contrato en cada decisión de lo que ya no se quiere, escrito igual | Entero | [de 0 a 1, 10 o más, lo segundo o más] |
+| aversion | Cuánto llevar de cada contrato sale de mirarlos todos a la vez, y la palanca, de sumarlos. Es lo que pesa el riesgo contra la ganancia: cuanto más alta, menos se mueve la cuenta. `veces` pasa a ser lo más que se pone, y `margen` no cuenta. Hacen falta SUELTA y APRENDIDO | Se llena el total con lo que más convence | De 5 a 1.000 |
+| garantia | El total no se queda en `veces`: lo ponen el riesgo y la garantía que pide Binance, que ocupa esta parte de la cuenta, y una décima más como mucho, sin pasar de 0,95. El programa pone en cada contrato la palanca más alta que deja Binance para lo que se puede llevar de él. `veces` dice qué parte de esa cartera se lleva: con 14 va entera | El total no pasa de `veces`, y cada contrato sigue con la palanca que tenga en la cuenta | De 0,5 a 0,9, con `aversion` |
 
 Al empezar y cada vez que cambia, el programa dice con qué regla va: `BOLSA CERRADA 1798326000000 CON 6550 DOLARES {…}`. `repasa_cierre` la lee de ahí
 para volver a operar el cierre igual, y también la acepta suelta en un archivo (`--simula … REGLA.json`).
