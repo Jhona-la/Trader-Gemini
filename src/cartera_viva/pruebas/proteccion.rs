@@ -1809,11 +1809,11 @@ async fn al_recuperar_internet_busca_el_id_antes_de_repetir_y_con_parada_quita_e
     let p = b.plaza.lock().unwrap();
     assert_eq!(p.vivas().len(), 1);
     assert!(!p.vencen.contains_key(A));
-    let relojes = p
+    let mut relojes = p
         .peticiones
         .iter()
         .filter(|(_, q, _, _)| q.contains("countdownTime="));
-    assert!(relojes.last().unwrap().1.ends_with("countdownTime=0"));
+    assert!(relojes.next_back().unwrap().1.ends_with("countdownTime=0"));
     assert_eq!(
         p.peticiones.iter().filter(|(_, _, _, n)| *n == 1).count(),
         2
