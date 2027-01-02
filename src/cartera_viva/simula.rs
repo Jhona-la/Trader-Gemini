@@ -1045,9 +1045,9 @@ impl Grabada {
     }
 }
 
-// Si cambia la semántica de countdownCancelAll, basta cambiar esta constante.
+// countdownCancelAll quita también las paradas: visto en Testnet el 29 de diciembre de 2026, con el ensayo del apagón.
 #[cfg(test)]
-const CANCELA_CONDICIONALES: bool = false;
+const CANCELA_CONDICIONALES: bool = true;
 
 impl Estado {
     #[cfg(test)]

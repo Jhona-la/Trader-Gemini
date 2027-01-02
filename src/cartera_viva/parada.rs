@@ -1,4 +1,8 @@
 //! La parada y el temporizador no ocupan turnos de Mesa.
+//!
+//! Cuando el temporizador de Binance vence, quita todo lo del contrato, también la parada: el 29 de diciembre de 2026, a los 135
+//! segundos de cortar el programa, las cuatro posiciones seguían y sus cuatro paradas ya no. Por eso sólo se pone mientras no hay
+//! parada, y se quita en cuanto Binance confirma una. Ella cierra la posición entera: cubre también lo que aún entre.
 use super::*;
 use Metodo::{Delete, Get, Post};
 const ALGO: &str = "/fapi/v1/algoOrder";
@@ -52,6 +56,22 @@ impl Seguro {
     /// ¿Queda algo suyo en la plaza, o por confirmar? Una ficha vacía no obliga a nada.
     pub(super) fn queda(&self) -> bool {
         !self.vivas.is_empty() || self.renovar != 0 || self.consultar_reloj
+    }
+
+    /// ¿Hay una parada en el lado de lo que se lleva? Con `t`, sólo vale si Binance la confirmó hace menos de dos minutos.
+    fn parada(&self, t: Option<u64>) -> bool {
+        let reciente = |u: u64| t.is_none_or(|t| u > 0 && t.saturating_sub(u) < 120_000);
+        (self.vivas.values()).any(|&(x, u)| x * self.lado > 0.0 && reciente(u))
+    }
+
+    /// ¿Cubre la parada a una orden que abre hacia ese lado? Si no, para mandarla hace falta el temporizador.
+    pub(super) fn cubre(&self, lado: Option<Lado>, t: u64) -> bool {
+        let suyo = match lado {
+            Some(Lado::Compra) => self.lado > 0.0,
+            Some(Lado::Venta) => self.lado < 0.0,
+            None => false,
+        };
+        suyo && self.parada(Some(t))
     }
 }
 fn prefijo(s: &str) -> String {
@@ -181,10 +201,9 @@ fn reloj_antes_de_seiscientos() {
 
 impl Seguro {
     pub(super) fn bloqueada(&self, t: u64) -> bool {
-        let falta = |u| t.saturating_sub(u) >= 120_000;
-        let sirve = |&(x, u): &(f64, u64)| u > 0 && x * self.lado > 0.0 && !falta(u);
         let ausente = self.lado == 0.0 && !self.vivas.is_empty();
-        let tarde = self.lado != 0.0 && falta(self.desde) && !self.vivas.values().any(sirve);
+        let tarde = self.lado != 0.0 && t.saturating_sub(self.desde) >= 120_000;
+        let tarde = tarde && !self.parada(Some(t));
         t < self.hasta || ausente || tarde
     }
     fn siguiente(
@@ -240,9 +259,9 @@ pub(super) fn margen(vence: Option<Instant>) -> bool {
 }
 
 impl Registro {
-    pub(super) fn con_reloj(&mut self, s: &str) -> bool {
+    pub(super) fn con_reloj(&mut self, s: &str, lado: Option<Lado>, t: u64) -> bool {
         let a = self.diario.seguros.entry(s.into()).or_default();
-        if margen(a.vence_reloj) {
+        if a.cubre(lado, t) || margen(a.vence_reloj) {
             return true;
         }
         a.pedido_reloj = true;
@@ -538,9 +557,13 @@ impl Motor {
         };
         let toca = |a: &Seguro| t >= a.proximo || salir && a.proximo < u64::MAX;
         for (s, a) in seguros.iter_mut().filter(|(_, a)| toca(a)) {
+            // Con la parada confirmada, fuera el temporizador: si vence se la lleva. Con una por confirmar se deja como esté.
+            let (segura, puesto) = (a.parada(Some(t)), a.renovar != 0 || a.consultar_reloj);
             let ms = match (fin || apagar, a.renovar) {
                 (true, 1..) => 0,
                 (true, 0) if fin && !salir && a.consultar_reloj => 0,
+                (false, _) if segura && puesto => 0,
+                (false, 0) if a.parada(None) => continue,
                 (false, u)
                     if (t >= u || oscuras && !margen(a.vence_reloj))
                         && (a.pedido_reloj || r.pendientes.values().any(|x| x == s)) =>
@@ -568,7 +591,7 @@ impl Motor {
                 };
             }
             a.plazo_ms = ms;
-            let consultar = ms == 0 && a.consultar_reloj;
+            let consultar = ms == 0 && a.consultar_reloj && (fin || apagar);
             a.consultar_reloj = !salir;
             (a.proximo, a.renovar) = (u64::MAX, if salir { 0 } else { t + intervalo });
             let q = format!("symbol={}&countdownTime={ms}", codificar(s));
@@ -598,7 +621,8 @@ impl Motor {
         if id.is_empty() {
             a.proximo = 0;
             // Antes de una vuelta o relevo, un silencio no confirma la retirada.
-            if confirmar && v["symbol"] == s && numero(&v["countdownTime"]) == Ok(0.0) {
+            let pedida = confirmar || a.plazo_ms == 0;
+            if pedida && v["symbol"] == s && numero(&v["countdownTime"]) == Ok(0.0) {
                 a.renovar = 0;
             }
             // El que no se puede quitar al despedirse vence solo en dos minutos, y ya no hay órdenes: no retiene al programa.

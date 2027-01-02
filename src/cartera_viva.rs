@@ -2319,6 +2319,10 @@ struct Pedido {
 }
 
 impl Pedido {
+    fn abre_a(&self) -> Option<Lado> {
+        self.esperado.map(|(lado, _)| lado)
+    }
+
     fn no_abre(&self) -> bool {
         if self.metodo == Metodo::Put {
             return self.cambio.is_some_and(|(_, cierre)| cierre);
@@ -5210,7 +5214,9 @@ impl Motor {
                     .is_some_and(|c| c.vetada || (c.minuto >= ahora / MINUTO_MS && c.usados >= 5));
             let lleno = salida.len() == cupo
                 || frenada
-                || !p.no_abre() && comun.oscuras.is_some() && !self.registro.con_reloj(&p.simbolo);
+                || !p.no_abre()
+                    && comun.oscuras.is_some()
+                    && !self.registro.con_reloj(&p.simbolo, p.abre_a(), ahora);
             #[cfg(test)]
             if comun.medir_simulacion && lleno && salida.len() < cupo && !frenada && !p.no_abre() {
                 comun.vetos_simulados[4] += 1;
@@ -7312,16 +7318,10 @@ impl<B: Bolsa> Camino<'_, B> {
             let libro = self.libros.get(&p.simbolo).copied();
             let marcas = [self.precio, Some(decision), None, None, None];
             let comun = compartido.clone();
-            let reloj = if exigir_reloj {
-                motor
-                    .registro
-                    .diario
-                    .seguros
-                    .get(&p.simbolo)
-                    .and_then(|a| a.vence_reloj)
-            } else {
-                None
-            };
+            let suyo = motor.registro.diario.seguros.get(&p.simbolo);
+            let suyo = suyo.filter(|_| exigir_reloj);
+            let cubierta = suyo.is_some_and(|a| a.cubre(p.abre_a(), ahora));
+            let reloj = suyo.and_then(|a| a.vence_reloj);
             let alto = (!p.no_abre()).then(|| self.config.alto.to_owned());
             self.envios.spawn(RED.scope(marcas.into(), async move {
                 let parado = alto.is_some_and(|ruta| ruta.exists());
@@ -7330,7 +7330,7 @@ impl<B: Bolsa> Camino<'_, B> {
                     .is_none_or(|c| oido::abre(c).respalda(&p, bolsa.ahora()));
                 let t = bolsa.ahora();
                 let vigente = p.no_abre()
-                    || (!exigir_reloj || parada::margen(reloj))
+                    || (!exigir_reloj || cubierta || parada::margen(reloj))
                         && !parado
                         && hasta.is_none_or(|h| t < h)
                         && (!bolsa_horaria || t / MINUTO_MS == ahora / MINUTO_MS);
@@ -9605,7 +9605,11 @@ mod pruebas {
     /// Con menos dinero del que dice la regla, los modelos de monedas no abren y sueltan lo que lleven. Los de bolsa no se enteran.
     #[test]
     fn con_poco_dinero_las_monedas_solo_sueltan() {
-        for (desde, hay, abre) in [(0., 999.9, true), (1000., 999.9, false), (1000., 1000., true)] {
+        for (desde, hay, abre) in [
+            (0., 999.9, true),
+            (1000., 999.9, false),
+            (1000., 1000., true),
+        ] {
             for (mut o, afecta) in [(objetivo(), true), (de_bolsa(objetivo().pesos), false)] {
                 let mut m = motor();
                 oido::abre(&m.comun).monedas = desde;
