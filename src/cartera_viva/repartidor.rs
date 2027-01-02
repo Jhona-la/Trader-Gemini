@@ -746,6 +746,8 @@ mod pruebas {
             (json!({"aversion": 25, "garantia": 0.95}), false),
             (json!({"garantia": 0.9}), false),
             (json!({"aversion": 25, "parte": [0.05, 60, 400]}), false),
+            (json!({"aversion": 25, "cruza": [30, 100]}), false),
+            (json!({"aversion": 25, "con_ella": 30}), false),
         ] {
             let r = lee(json!({ "reglas": [regla] }));
             assert_eq!(r.is_some(), vale, "{regla}");

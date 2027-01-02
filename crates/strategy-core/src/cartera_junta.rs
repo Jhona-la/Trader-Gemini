@@ -169,8 +169,10 @@ pub struct Cartera {
     pub riesgo: f64,
 }
 
-/// Las veces que se prueba un precio para el margen: con ocho queda a menos de una centésima del que lo llena justo.
-const PRUEBAS: usize = 8;
+/// Las veces que se prueba un precio para el margen: con dieciséis queda a menos de una diezmilésima del que lo llena justo.
+const PRUEBAS: usize = 16;
+/// Las vueltas que se dan como mucho hasta que ninguno cambia. Lo corriente son menos de diez.
+const VUELTAS: usize = 40;
 
 /// Lo que va cambiando mientras se busca.
 #[derive(Clone)]
@@ -410,50 +412,66 @@ impl Busca<'_> {
         })
     }
 
-    /// Una vuelta entera: cada contrato se lleva a lo que más conviene con los demás quietos. `precio`, lo que cuesta en una
-    /// hora ocupar el margen de toda la cuenta.
+    /// Cada contrato se lleva a lo que más conviene con los demás quietos, y se repite hasta que ninguno cambia. Una vuelta sola
+    /// dejaba sin coger la décima parte, y si no había sitio para todos se lo quedaba el primero de la lista: ahora elige primero
+    /// el que más da por cada dólar que inclina. `precio`, lo que cuesta en una hora ocupar el margen de toda la cuenta.
     fn vuelta(&self, mut van: Van, precio: f64) -> Van {
         let va = self.va();
         let aversion = self.limites.aversion;
-        for (i, c) in self.contratos.iter().enumerate() {
-            if c.sale {
-                continue;
-            }
-            let varia = c.varia();
-            // Lo que aprieta un dólar suyo por culpa de los demás
-            let otros = van.aprieta[i] - varia * van.cartera.pesos[i];
-            let ocupa = precio / c.palanca;
-            let desde = c.lleva.clamp(-c.tope.max(0.0), c.tope.max(0.0));
-            let vale = |x: f64| {
-                c.gana * x
-                    - c.cambiar(x - desde)
-                    - ocupa * x.abs()
-                    - aversion * (otros * x + 0.5 * varia * x * x)
-            };
-            let [bajo, alto] = self.cabe(&van, &va, i);
-            // Lo que se gana sube y luego baja, con un pico en no llevar nada y otro en no cambiar. El mejor sitio es uno de
-            // esos dos, o donde se iguala en cada tramo
-            let mut mejor = (desde.clamp(bajo, alto), 0.0);
-            mejor.1 = vale(mejor.0);
-            let mut prueba = |x: f64| {
-                let x = x.clamp(bajo, alto);
-                let y = vale(x);
-                if y > mejor.1 {
-                    mejor = (x, y);
-                }
-            };
-            prueba(0.0);
-            for lado in [1.0, -1.0] {
-                for (cambia, cuesta) in [1.0, -1.0].into_iter().zip(c.cuesta) {
-                    let x = (c.gana - cuesta * cambia - ocupa * lado - aversion * otros)
-                        / (aversion * varia);
-                    if x * lado > 0.0 && (x - desde) * cambia >= 0.0 {
-                        prueba(x);
+        // Lo que aprieta un dólar de cada uno por culpa de los demás
+        let otros =
+            |van: &Van, i: usize, c: &Contrato| van.aprieta[i] - c.varia() * van.cartera.pesos[i];
+        let da = |(i, c): (usize, &Contrato)| {
+            let gana = c.gana - aversion * otros(&van, i, c);
+            let cuesta = c.cuesta[usize::from(gana < 0.0)] + precio / c.palanca;
+            let inclina = c.cuentas().into_iter().map(f64::abs).fold(1e-9, f64::max);
+            (i, (gana.abs() - cuesta) / inclina)
+        };
+        let suyos = self.contratos.iter().enumerate();
+        let mut orden: Vec<_> = suyos.filter(|(_, c)| !c.sale).map(da).collect();
+        orden.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for _ in 0..VUELTAS {
+            let mut movido = 0.0f64;
+            for &(i, _) in &orden {
+                let c = &self.contratos[i];
+                let (varia, otros) = (c.varia(), otros(&van, i, c));
+                let ocupa = precio / c.palanca;
+                let desde = c.lleva.clamp(-c.tope.max(0.0), c.tope.max(0.0));
+                let vale = |x: f64| {
+                    c.gana * x
+                        - c.cambiar(x - desde)
+                        - ocupa * x.abs()
+                        - aversion * (otros * x + 0.5 * varia * x * x)
+                };
+                let [bajo, alto] = self.cabe(&van, &va, i);
+                // Lo que se gana sube y luego baja, con un pico en no llevar nada y otro en no cambiar. El mejor sitio es uno
+                // de esos dos, o donde se iguala en cada tramo
+                let mut mejor = (desde.clamp(bajo, alto), 0.0);
+                mejor.1 = vale(mejor.0);
+                let mut prueba = |x: f64| {
+                    let x = x.clamp(bajo, alto);
+                    let y = vale(x);
+                    if y > mejor.1 {
+                        mejor = (x, y);
+                    }
+                };
+                prueba(0.0);
+                for lado in [1.0, -1.0] {
+                    for (cambia, cuesta) in [1.0, -1.0].into_iter().zip(c.cuesta) {
+                        let x = (c.gana - cuesta * cambia - ocupa * lado - aversion * otros)
+                            / (aversion * varia);
+                        if x * lado > 0.0 && (x - desde) * cambia >= 0.0 {
+                            prueba(x);
+                        }
                     }
                 }
+                van.cartera.mejora[i] = mejor.1 - vale(desde);
+                movido = movido.max((mejor.0 - van.cartera.pesos[i]).abs());
+                self.cambia(&mut van, i, mejor.0);
             }
-            van.cartera.mejora[i] = mejor.1 - vale(desde);
-            self.cambia(&mut van, i, mejor.0);
+            if movido < 1e-6 {
+                break;
+            }
         }
         van
     }
@@ -612,6 +630,51 @@ mod pruebas {
             "{} {uno}",
             suma(0.0)
         );
+    }
+
+    /// El caso que debe fallar: quedarse a medias, y que lo de la siguiente decisión, con todo igual, sea otra cosa.
+    #[test]
+    fn de_una_vez_llega_a_donde_llegaria_en_doscientas() {
+        let notas = [0.0011, -0.0008, 0.0005, 0.0014, -0.0003, 0.0007];
+        for limites in [
+            HOLGADO,
+            Limites {
+                aversion: 6.0,
+                margen: 0.8,
+                inclinada: 1e3,
+            },
+        ] {
+            let gratis = notas.map(|x| Contrato {
+                cuesta: [0.0; 2],
+                ..gana(x)
+            });
+            let junto = juntos(notas.len(), 0.6);
+            let una = reparte(&gratis, &junto, &limites).unwrap().pesos;
+            let muchas = asienta(&mut gratis.clone(), &junto, &limites).pesos;
+            for (a, b) in una.iter().zip(&muchas) {
+                assert!((a - b).abs() < 0.01 * (1.0 + b.abs()), "{una:?} {muchas:?}");
+            }
+        }
+    }
+
+    /// El caso que debe fallar: el sitio se lo queda el primero de la lista y no el que más da.
+    #[test]
+    fn si_no_hay_sitio_para_todos_entra_el_que_mas_da_este_donde_este() {
+        let limites = Limites {
+            aversion: 5.0,
+            margen: 1e3,
+            inclinada: 1.0,
+        };
+        let mut todos = vec![gana(0.0006); 8];
+        todos.push(gana(0.003));
+        let junto = juntos(todos.len(), 0.0);
+        let ultimo = reparte(&todos, &junto, &limites).unwrap().pesos;
+        assert!(ultimo[8] > 0.99, "{ultimo:?}");
+        todos.swap(0, 8);
+        let primero = reparte(&todos, &junto, &limites).unwrap().pesos;
+        assert!((primero[0] - ultimo[8]).abs() < 1e-9, "{primero:?}");
+        let suma = |w: &[f64]| w.iter().sum::<f64>();
+        assert!(suma(&primero) <= 1.0 + 1e-9 && suma(&ultimo) <= 1.0 + 1e-9);
     }
 
     #[test]

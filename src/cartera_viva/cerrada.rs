@@ -2000,10 +2000,11 @@ pub(super) mod pruebas {
         // Veinte contratos y de cada uno como mucho 1,12 veces: ahora paran ahí, y no en catorce
         let lleva = llega(None);
         assert!((16.0..=22.5).contains(&lleva), "{lleva}");
-        // Si la cuenta entera tiene tope, se reparte sabiéndolo: nunca pide más, y lo que cabe se pone
+        // Si la cuenta entera tiene tope, se reparte sabiéndolo: nunca pide más, y lo que cabe se pone. Aquí cada uno de los
+        // veinte se redondea a la milésima más cercana, y entre todos eso son diez como mucho
         for tope in [14.0, 10.0] {
             let lleva = llega(Some(tope));
-            let bien = lleva <= tope + 1e-9 && lleva > 0.9 * tope;
+            let bien = lleva <= tope + 0.01 && lleva > 0.9 * tope;
             assert!(bien, "{lleva} con {tope}");
         }
     }
@@ -2312,6 +2313,7 @@ pub(super) mod pruebas {
         delante: false,
         contratos: None,
         juntos: None,
+        entre_todos: None,
         quita: BTreeSet::new(),
         quita_semana: BTreeSet::new(),
         resultados: None,
