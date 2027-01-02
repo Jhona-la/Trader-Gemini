@@ -2277,10 +2277,11 @@ pub(crate) mod pruebas {
         }
         // Sin tope lo que manda es el margen: con contratos de cincuenta cabe más de lo que se pide, y con la mitad de veces,
         // la mitad de lo mismo. Lo de cada uno no cambia
-        let lo_que_cabe = |veces: f64, palanca: f64, garantia: f64| {
+        let lo_que_cabe = |veces: f64, palanca: f64, garantia: f64, entre_todos| {
             let r = Reparto {
                 sin_tope: true,
                 garantia,
+                entre_todos,
                 veces,
                 en_uno: 1.12 * veces / 14.0,
                 quita: 0.18 * veces / 14.0,
@@ -2298,13 +2299,17 @@ pub(crate) mod pruebas {
             }
             lleva.iter().map(|x| x.abs()).sum::<f64>() * veces
         };
-        let (justo, holgado) = (lo_que_cabe(14.0, 20.0, 0.7), lo_que_cabe(14.0, 50.0, 0.7));
+        let justo = lo_que_cabe(14.0, 20.0, 0.7, None);
+        let holgado = lo_que_cabe(14.0, 50.0, 0.7, None);
         assert!(justo > 13.0 && justo <= 14.0 + 1e-9, "{justo}");
         assert!(holgado > 1.3 * justo && holgado <= 35.0 + 1e-9, "{holgado}");
-        let mitad = lo_que_cabe(7.0, 20.0, 0.7);
+        let mitad = lo_que_cabe(7.0, 20.0, 0.7, None);
         assert!((mitad / justo - 0.5).abs() < 0.03, "{mitad} de {justo}");
-        let mas = lo_que_cabe(14.0, 20.0, 0.9);
+        let mas = lo_que_cabe(14.0, 20.0, 0.9, None);
         assert!((mas / justo - 9.0 / 7.0).abs() < 0.04, "{mas} de {justo}");
+        // Si la cuenta entera tiene un tope, lo sabe aquí y no al mandar las órdenes
+        let sabe = lo_que_cabe(14.0, 20.0, 0.9, Some(10.0));
+        assert!(sabe > 9.0 && sabe <= 10.0 + 1e-9, "{sabe}");
         // El que no da para una orden no entra, y si está dentro, se puede quedar
         let mut llega = TODOS;
         (llega[2], llega[4]) = (false, false);
