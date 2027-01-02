@@ -14,11 +14,14 @@ use strategy_core::bolsa_cerrada::{self as regla, Reparto, HORAS};
 pub(super) const VISTOS_MS: u64 = 3 * HORA_MS;
 
 pub(super) fn actualizar_tramos(tablas: &mut Arc<Tablas>, lectura: Resultado<Tablas>) {
-    match lectura {
-        Ok(t) if !t.is_empty() && t.values().flatten().all(|v| v.palanca.unwrap_or(0) > 0) => {
-            Arc::make_mut(tablas).extend(t)
-        }
-        _ => eprintln!("BOLSA sin tramos nuevos, siguen los anteriores o 5x"),
+    // Uno sin palanca no deja a los demás sin la suya
+    let sanos: Tablas = (lectura.unwrap_or_default().into_iter())
+        .filter(|(_, t)| !t.is_empty() && t.iter().all(|v| v.palanca.unwrap_or(0) > 0))
+        .collect();
+    if sanos.is_empty() {
+        eprintln!("BOLSA sin tramos nuevos, siguen los anteriores o 5x");
+    } else {
+        Arc::make_mut(tablas).extend(sanos);
     }
 }
 
@@ -824,10 +827,43 @@ impl Vivo {
                 let sabe = self.ajustes.sabe.as_deref();
                 let quiero = match &reparte {
                     None => foto.pesos_en_orden(&vistos, &lleva, &llega, tope, sabe),
-                    Some(r) => (foto.decide(&vistos, &lleva, &llega, r, sabe)).map(|d| {
-                        sale = d.ya;
-                        (d.pesos, d.orden)
-                    }),
+                    Some(r) => {
+                        let mut caben = llega.clone();
+                        let mut d = foto.decide(&vistos, &lleva, &caben, r, sabe);
+                        // Lo que no da ni para la orden más pequeña no se puede mandar: su sitio es para los demás. Al quitar uno
+                        // puede quedarse corto otro. Si al final sobra algo que no da para nadie, no se cuenta como puesto
+                        for quedan in (0..=4).rev() {
+                            let Some(antes) = d.as_mut().filter(|_| r.aversion.is_some()) else {
+                                break;
+                            };
+                            let mut cortos: Vec<(f64, usize)> = Vec::new();
+                            for (i, p) in antes.pesos.iter().enumerate() {
+                                let nuevo = lleva[i] == 0.0 && p.is_finite() && *p != 0.0;
+                                if let Some(f) = reglas.get(&self.nombres[i]).filter(|_| nuevo) {
+                                    if al_lote(f.limite, p.abs() * total, precios[i]) == 0.0 {
+                                        cortos.push((p.abs(), i));
+                                    }
+                                }
+                            }
+                            // De golpe podrían irse todos: cada vez, la mitad que menos lleva
+                            cortos.sort_by(|a, b| a.0.total_cmp(&b.0));
+                            let salen = match quedan {
+                                0 => cortos.len(),
+                                _ => cortos.len().div_ceil(2),
+                            };
+                            for (_, i) in &cortos[..salen] {
+                                (caben[*i], antes.pesos[*i]) = (false, 0.0);
+                            }
+                            if quedan == 0 || cortos.is_empty() {
+                                break;
+                            }
+                            d = foto.decide(&vistos, &lleva, &caben, r, sabe);
+                        }
+                        d.map(|d| {
+                            sale = d.ya;
+                            (d.pesos, d.orden)
+                        })
+                    }
                 };
                 quiero.map(|(mut pesos, orden)| {
                     for ((p, hay), lote) in pesos.iter_mut().zip(&lleva).zip(&lotes) {
@@ -2219,6 +2255,43 @@ pub(super) mod pruebas {
         assert_eq!(c.palanca(s, 21.0), 10.0);
         assert_eq!(c.palanca("C18USDT", 19.0), 20.0);
         assert_eq!(c.palanca("SINTRAMOS", 10.0), 5.0);
+        // El caso que debe fallar: uno con cero, y los demás de la misma lectura se quedan sin los suyos
+        let mut mezcla = tramos_simulados(["NUEVO".to_owned()], 15, 120.0).unwrap();
+        mezcla.extend(tramos_simulados([s.to_owned()], 0, 120.0).unwrap());
+        c.palancas.insert("NUEVO".into(), 20);
+        actualizar_tramos(&mut c.tramos, Ok(mezcla));
+        assert_eq!([c.palanca("NUEVO", 19.0), c.palanca(s, 21.0)], [15.0, 10.0]);
+    }
+
+    /// El caso que debe fallar: el reparto pone unos céntimos en uno, la orden no se puede mandar y ese dinero no es de nadie.
+    #[test]
+    fn lo_que_no_da_para_una_orden_lo_llevan_los_demas() {
+        let (mut v, mirada, reglas) = escenario(1.12);
+        (v.ajustes.veces, v.ajustes.pierde) = (14.0, 0.18);
+        (v.ajustes.suelta, v.ajustes.entre_todos) = (Some(0.05), Some(14.0));
+        v.cierra = Cierra::lee(r#"{"aversion": 5, "garantia": 0.9}"#).unwrap();
+        // Con tan poco, al último que cabe le toca menos de cuatro dólares
+        let mut sin_nada = Vec::new();
+        for capital in (10..=40).map(|x| 0.5 * f64::from(x)) {
+            let c = Cuenta {
+                patrimonio: capital,
+                ..con_palanca(20, 1e6)
+            };
+            let q = v
+                .pesos(&mirada, v.mirado, &c, &reglas, &mut Memoria::default())
+                .unwrap();
+            let total = 14.0 * capital;
+            for (s, (p, precio)) in q.pesos.iter().filter(|(_, x)| x.0 != 0.0) {
+                let manda = al_lote(reglas[s].limite, p.abs() * total, *precio);
+                let pide = p.abs() * total;
+                assert!(manda > 0.0, "{s} con {capital}: {pide} dólares");
+            }
+            if q.pesos.values().all(|x| x.0 == 0.0) {
+                sin_nada.push(capital);
+            }
+        }
+        // Con cinco dólares puede que a ninguno le toque una orden entera; con diez, no
+        assert!(sin_nada.iter().all(|x| *x < 10.0), "{sin_nada:?}");
     }
 
     #[test]
