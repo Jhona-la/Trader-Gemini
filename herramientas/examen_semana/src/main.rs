@@ -1161,12 +1161,24 @@ fn casi(k: usize) -> f64 {
     1.0 + lado * 0.01 * k.div_ceil(2) as f64
 }
 
-/// Varias pasadas a la vez, una por cada cuatro hilos del procesador y cuatro como mucho: piden unos 200 MB cada una.
+/// Cuántas pasadas a la vez: una por cada cuatro hilos del procesador, cuatro como mucho, y las que quepan en la mitad de la
+/// memoria libre. Cada una pide unos 200 MB por día examinado.
+fn cuantas(hilos: usize, libres_mb: u64, dias: u32) -> usize {
+    let caben = libres_mb / 2 / (200 * u64::from(dias.max(1)));
+    (hilos / 4).clamp(1, 4).min(caben.max(1) as usize)
+}
+
+fn memoria_libre_mb() -> u64 {
+    let mut s = sysinfo::System::new();
+    s.refresh_memory();
+    s.available_memory() >> 20
+}
+
 fn a_la_vez<T: Send, D: Send>(
+    hilos: usize,
     trabajos: Vec<T>,
     hace: impl Fn(T) -> Resultado<D> + Sync,
 ) -> Resultado<Vec<D>> {
-    let hilos = std::thread::available_parallelism().map_or(1, |n| (n.get() / 4).clamp(1, 4));
     let cola = Mutex::new(trabajos.into_iter());
     let dieron = Mutex::new(Vec::new());
     std::thread::scope(|s| {
@@ -1303,7 +1315,9 @@ fn haz(receta: &Path, pide: Option<NaiveDate>) -> Resultado<()> {
                 let e = entorno(m, &base)?;
                 trabajos.extend((0..repite).map(|k| (m, c, k, e.clone())));
             }
-            let dieron = a_la_vez(trabajos, |(m, c, k, e)| {
+            let hilos = std::thread::available_parallelism().map_or(1, |n| n.get());
+            let hilos = cuantas(hilos, memoria_libre_mb(), p.dias as u32);
+            let dieron = a_la_vez(hilos, trabajos, |(m, c, k, e)| {
                 let cuenta = c * casi(k);
                 let d = corre(&programa, &carpeta, p, cuenta, &e)?;
                 Ok((clave(p, m, c), k, (d.fin / cuenta).max(1e-3).ln(), d))
@@ -1701,16 +1715,25 @@ mod pruebas {
 
     #[test]
     fn las_pasadas_cambian_poco_la_cuenta_y_salen_todas() {
+        // Un portátil de 16 hilos: cuatro a la vez con sitio de sobra, dos en un cierre de cuatro días con 4 GB, y siempre una
+        assert_eq!(
+            [(8_000, 1), (4_000, 4), (100, 1)].map(|(mb, d)| cuantas(16, mb, d)),
+            [4, 2, 1]
+        );
+        assert_eq!([2, 8, 64].map(|h| cuantas(h, 64_000, 1)), [1, 2, 4]);
         let v: Vec<_> = (0..5).map(casi).collect();
         assert!(v[0] == 1.0 && v.iter().all(|x| (x - 1.0).abs() < 0.021));
         assert!((v.iter().sum::<f64>() - 5.0).abs() < 1e-9);
-        let mut o = a_la_vez((0..40).collect(), |x: i32| Ok(x * 2)).unwrap();
+        let mut o = a_la_vez(3, (0..40).collect(), |x: i32| Ok(x * 2)).unwrap();
         o.sort_unstable();
         assert_eq!(o, (0..40).map(|x| x * 2).collect::<Vec<_>>());
-        let falla = a_la_vez(
-            vec![1, 2, 3],
-            |x| if x == 2 { Err("no".into()) } else { Ok(x) },
-        );
+        let falla = a_la_vez(2, vec![1, 2, 3], |x| {
+            if x == 2 {
+                Err("no".into())
+            } else {
+                Ok(x)
+            }
+        });
         assert!(falla.is_err());
     }
 
