@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2021"
 description = "Pasa por el programa de la cartera cada día que apuntó graba_bolsa.exe, y escribe lo que habría ganado"
 
+[workspace]
+resolver = "2"
+
 [dependencies]
 chrono = "0.4"
 flate2 = "=1.1.9"

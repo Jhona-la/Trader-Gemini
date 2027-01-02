@@ -938,21 +938,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "examen-semana"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "flate2",
- "hex",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "sysinfo 0.39.6",
- "zip",
-]
-
-[[package]]
 name = "execution-engine"
 version = "0.1.0"
 dependencies = [
