@@ -424,7 +424,8 @@ impl Motor {
         let oscuras = oido::abre(&self.comun).oscuras.is_some();
         let viva = |v: &&Value| (!entrega && !oscuras) || v["algoStatus"] == "NEW";
         for (s, id, x) in oido::abre(m).iter().filter(viva).filter_map(leer) {
-            if !seguros.get(s).is_some_and(|a| a.vivas.contains_key(id)) {
+            let nueva = !seguros.get(s).is_some_and(|a| a.vivas.contains_key(id));
+            if nueva {
                 let mut comun = oido::abre(&self.comun);
                 if comun.empresas.is_some() {
                     comun.revision.detener();
@@ -433,6 +434,10 @@ impl Motor {
             }
             let a = seguros.entry(s.into()).or_default();
             a.vivas.insert(id.into(), (x, b.ahora()));
+            // De una que no estaba en el diario no se sabe si quien la puso dejó un temporizador: se quita, que se la llevaría
+            if nueva && a.renovar == 0 {
+                a.renovar = b.ahora();
+            }
         }
         if oscuras {
             for (s, a) in seguros.iter() {

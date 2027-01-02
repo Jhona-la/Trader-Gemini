@@ -1514,7 +1514,10 @@ async fn salto_sin_programa_y_seis_ordenes_en_el_servidor() {
         assert_eq!(p.esperando.len(), 6);
         p.avanzar(T + 165_000);
         if activa {
-            assert!(p.esperando.is_empty() && !p.posiciones.contains_key(A));
+            // Se van las que no tenían parada. Donde la hay siguen las dos cosas: lo que se llene lo cierra ella
+            let quedan: Vec<_> = p.esperando.values().map(String::as_str).collect();
+            assert_eq!(quedan, [A, B, C]);
+            assert!(!p.posiciones.contains_key(A));
             assert_eq!((p.posiciones.len(), p.vivas().len()), (2, 2));
         } else {
             assert!(p.peticiones.is_empty());
@@ -1756,7 +1759,7 @@ async fn sin_la_opcion_un_diario_con_reloj_no_hace_ninguna_peticion() {
 }
 
 #[tokio::test]
-async fn al_recuperar_internet_busca_el_id_antes_de_repetir_y_rearma_el_reloj() {
+async fn al_recuperar_internet_busca_el_id_antes_de_repetir_y_con_parada_quita_el_reloj() {
     let (b, mut m) = iniciar();
     m.registro.pendientes.insert(7, A.into());
     pulso(&b, &mut m, 0, 100.0, false).await;
@@ -1772,7 +1775,12 @@ async fn al_recuperar_internet_busca_el_id_antes_de_repetir_y_rearma_el_reloj() 
     assert!(!m.bloqueada(A, T + 132_000));
     let p = b.plaza.lock().unwrap();
     assert_eq!(p.vivas().len(), 1);
-    assert_eq!(p.vencen[A], T + 250_000);
+    assert!(!p.vencen.contains_key(A));
+    let relojes = p
+        .peticiones
+        .iter()
+        .filter(|(_, q, _, _)| q.contains("countdownTime="));
+    assert!(relojes.last().unwrap().1.ends_with("countdownTime=0"));
     assert_eq!(
         p.peticiones.iter().filter(|(_, _, _, n)| *n == 1).count(),
         2

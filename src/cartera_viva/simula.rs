@@ -2866,7 +2866,8 @@ pub(super) mod pruebas_cola {
             let reloj = Peticion::privada(
                 Metodo::Post,
                 "/fapi/v1/countdownCancelAll",
-                "symbol=X&countdownTime=500".into(),
+                // Después de que salte la parada: si vence antes, se la lleva
+                "symbol=X&countdownTime=2500".into(),
             )
             .unwrap();
             b.auxiliar("X", reloj).await.unwrap();
@@ -2972,16 +2973,19 @@ pub(super) mod pruebas_cola {
             },
         );
         e.vivas.insert(1);
-        e.medidas.relojes.insert(0, 1_000);
+        e.medidas.relojes.insert(0, 2_000);
         b.protege(&mut e);
         assert!(e.ordenes[&1].viva);
         assert_eq!(e.posiciones[0].0, 1.);
         e.segundo = 1;
         e.marcas[0] = 95.;
         b.protege(&mut e);
+        assert!(e.ordenes[&1].viva);
+        assert_eq!(e.posiciones[0].0, 0.);
+        e.segundo = 2;
+        b.protege(&mut e);
         assert!(!e.ordenes[&1].viva);
         assert_eq!(e.ordenes[&1].llenado, 0.);
-        assert_eq!(e.posiciones[0].0, 0.);
         assert_eq!(
             b.paradas.as_ref().unwrap().lock().unwrap()[0]["algoStatus"],
             "TRIGGERED"
