@@ -290,7 +290,6 @@ pub fn reparte(contratos: &[Contrato], juntos: &[f32], limites: &Limites) -> Opt
             }
         }
     }
-    busca.recorta(&mut mejor);
     let Van {
         mut cartera,
         aprieta,
@@ -412,9 +411,23 @@ impl Busca<'_> {
         })
     }
 
+    /// Lo que se espera que gane la cartera en una hora, quitado lo que cuesta cambiar, el riesgo y el margen que ocupa.
+    fn vale(&self, van: &Van, precio: f64) -> f64 {
+        let suyos = (van.cartera.pesos.iter()).zip(&van.aprieta);
+        (self.contratos.iter().zip(suyos))
+            .map(|(c, (w, aprieta))| {
+                let desde = c.lleva.clamp(-c.tope.max(0.0), c.tope.max(0.0));
+                let riesgo = 0.5 * self.limites.aversion * w * aprieta;
+                c.gana * w - c.cambiar(w - desde) - precio / c.palanca * w.abs() - riesgo
+            })
+            .sum()
+    }
+
     /// Cada contrato se lleva a lo que más conviene con los demás quietos, y se repite hasta que ninguno cambia. Una vuelta sola
     /// dejaba sin coger la décima parte, y si no había sitio para todos se lo quedaba el primero de la lista: ahora elige primero
-    /// el que más da por cada dólar que inclina. `precio`, lo que cuesta en una hora ocupar el margen de toda la cuenta.
+    /// el que más da por cada dólar que inclina. Si al final de una vuelta no cabe todo, cede lo que menos mejora; y de todas las
+    /// vueltas se queda la mejor, que con poco sitio y posiciones por cerrar no siempre es la última. `precio`, lo que cuesta en una
+    /// hora ocupar el margen de toda la cuenta.
     fn vuelta(&self, mut van: Van, precio: f64) -> Van {
         let va = self.va();
         let aversion = self.limites.aversion;
@@ -430,6 +443,7 @@ impl Busca<'_> {
         let suyos = self.contratos.iter().enumerate();
         let mut orden: Vec<_> = suyos.filter(|(_, c)| !c.sale).map(da).collect();
         orden.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let mut mejor_vuelta = (f64::NEG_INFINITY, van.clone());
         for _ in 0..VUELTAS {
             let mut movido = 0.0f64;
             for &(i, _) in &orden {
@@ -469,11 +483,16 @@ impl Busca<'_> {
                 movido = movido.max((mejor.0 - van.cartera.pesos[i]).abs());
                 self.cambia(&mut van, i, mejor.0);
             }
+            self.recorta(&mut van);
+            let vale = self.vale(&van, precio);
+            if vale > mejor_vuelta.0 {
+                mejor_vuelta = (vale, van.clone());
+            }
             if movido < 1e-6 {
                 break;
             }
         }
-        van
+        mejor_vuelta.1
     }
 }
 
@@ -675,6 +694,53 @@ mod pruebas {
         assert!((primero[0] - ultimo[8]).abs() < 1e-9, "{primero:?}");
         let suma = |w: &[f64]| w.iter().sum::<f64>();
         assert!(suma(&primero) <= 1.0 + 1e-9 && suma(&ultimo) <= 1.0 + 1e-9);
+    }
+
+    /// El caso que debe fallar: al cerrar uno, en la segunda vuelta cedía el sitio el que más da, que es el primero que se mira.
+    #[test]
+    fn si_al_cerrar_uno_falta_sitio_cede_el_que_menos_da() {
+        let limites = Limites {
+            aversion: 5.0,
+            margen: 1e3,
+            inclinada: 0.6,
+        };
+        let medio = |gana, lleva| Contrato {
+            gana,
+            lleva,
+            tope: 0.5,
+            ..UNO
+        };
+        // Hay sitio para comprar 1: lo que se lleva vendido, 0,4, se cierra seguro
+        let todos = [medio(0.003, 0.0), medio(0.0015, 0.0), medio(0.0003, -0.4)];
+        let w = reparte(&todos, &juntos(3, 0.0), &limites).unwrap().pesos;
+        assert!((w[0] - 0.5).abs() < 1e-9 && w[2] >= 0.0, "{w:?}");
+        assert!((w[1] - 0.1).abs() < 1e-9, "{w:?}");
+    }
+
+    /// El caso que debe fallar: con casi todo por cerrar y poco sitio, la última vuelta soltaba el que tapaba a los demás.
+    #[test]
+    fn de_todas_las_vueltas_se_queda_la_mejor() {
+        let limites = Limites {
+            aversion: 5.0,
+            margen: 1e3,
+            inclinada: 1.0,
+        };
+        let suyos = [
+            (-0.002, 0.0),
+            (0.0025, -0.3),
+            (0.0, 0.3),
+            (0.0005, -0.4),
+            (0.001, -0.2),
+        ];
+        let todos = suyos.map(|(gana, lleva)| Contrato {
+            gana,
+            lleva,
+            tope: 0.5,
+            ..UNO
+        });
+        let junto = juntos(todos.len(), 0.9);
+        let w = reparte(&todos, &junto, &limites).unwrap().pesos;
+        assert!(w[0] < -0.3 && w[2] > 0.2, "{w:?}");
     }
 
     #[test]
