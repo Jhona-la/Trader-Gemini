@@ -541,6 +541,18 @@ fn suma_pagos<'a>(filas: impl IntoIterator<Item = &'a Value>) -> Pagos {
     p
 }
 
+/// A las 0, a las 8 y a las 16 UTC pagan todos. Las horas de ésas que caen dentro de lo que se examina y no trae nadie: sin ellas la
+/// cuenta saldría como si esos pagos no existieran.
+fn pagos_que_faltan(p: &Periodo, pagos: &Pagos) -> Vec<i64> {
+    const CADA: i64 = 8;
+    let traen: BTreeSet<_> = pagos.keys().map(|(_, hora)| *hora).collect();
+    let de = |ms: i64| ms.div_euclid(CADA * HORA);
+    (de(p.desde) + 1..=de(p.hasta))
+        .map(|k| k * CADA)
+        .filter(|hora| !traen.contains(hora))
+        .collect()
+}
+
 /// Los pide a Binance de mil en mil y despacio: deja cien peticiones cada cinco minutos y aquí son seis. A la primera pega, se deja.
 fn pagos_de(dia: NaiveDate) -> Resultado<Pagos> {
     let web = reqwest::blocking::Client::builder()
@@ -1293,6 +1305,12 @@ fn haz(receta: &Path, pide: Option<NaiveDate>) -> Resultado<()> {
             for k in 0..p.dias {
                 pagos.extend(pagos_de(p.dia + Days::new(k as u64))?);
             }
+            if let Some(hora) = pagos_que_faltan(p, &pagos).first() {
+                let cuando =
+                    DateTime::from_timestamp_millis(hora * HORA).ok_or("hora imposible")?;
+                let cuando = cuando.format("%Y-%m-%d a las %H:%M");
+                return Err(format!("faltan los pagos del {cuando} UTC").into());
+            }
             let (bien, aplicados) = prepara(&todos, &carpeta, &guardados, p, info.clone(), &pagos)?;
             di(&format!(
                 "{nombre}: vale el {:.1} % de los segundos",
@@ -1812,6 +1830,31 @@ mod pruebas {
         assert!(leidos(&archivo).is_err());
         assert!(leidos(&dir).is_err());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn un_cierre_con_un_dia_sin_pagos_no_da_cifra() {
+        let dia = |d: &str| d.parse::<NaiveDate>().unwrap();
+        let hora = |d: &str, h: i64| cero(dia(d)) / HORA + h;
+        // El de Año Nuevo: del jueves a las 21:00 UTC al lunes a la una
+        let p = de_cierre(hora("2026-12-31", 21) * HORA, hora("2027-01-04", 1) * HORA).unwrap();
+        let mut pagos: Pagos = (0..13)
+            .map(|k| (("KOUSDT".to_owned(), hora("2026-12-31", 8 * k)), 1e-4))
+            .collect();
+        assert!(pagos_que_faltan(&p, &pagos).is_empty());
+        pagos.retain(|(_, h), _| !(hora("2027-01-02", 0)..hora("2027-01-03", 0)).contains(h));
+        let faltan = [0, 8, 16].map(|h| hora("2027-01-02", h));
+        assert_eq!(pagos_que_faltan(&p, &pagos), faltan);
+        // Lo de antes de empezar y lo de después de acabar no se pide
+        let corto = Periodo {
+            desde: hora("2027-01-04", 0) * HORA + 10 * MINUTO,
+            hasta: hora("2027-01-04", 15) * HORA,
+            ..p
+        };
+        assert_eq!(
+            pagos_que_faltan(&corto, &Pagos::new()),
+            [hora("2027-01-04", 8)]
+        );
     }
 
     #[test]
