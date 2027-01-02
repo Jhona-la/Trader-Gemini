@@ -144,6 +144,7 @@ impl Cambios {
             {
                 return Err(error("hora, versión o huella incompatible".into()));
             }
+            plazo(cola.anterior, hasta, entra).map_err(error)?;
             anterior = entra;
             let p = Arc::new(Lote {
                 desde: entra,
@@ -474,6 +475,37 @@ impl Ronda {
         for (i, s) in self.nombres.iter().enumerate() {
             if v.ajustes.quita.contains(s) {
                 self.mesa.quiero(i, 0.);
+            }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "repaso-noche"))]
+#[test]
+fn cambios_archivados_validan_el_plazo_al_entrar() {
+    let c = Configuracion {
+        bolsa: true,
+        hasta: Some(4_000_000),
+        ..Default::default()
+    };
+    let orden = serde_json::json!({
+        "numero": 1, "desde": 1000, "entorno": {"TG_CARTERA_HASTA": "9000000"}
+    });
+    // El cambio se pidió a tiempo. A los 400000 ms queda exactamente una hora.
+    for (entra, vale) in [(399_999, true), (400_000, false), (400_001, false)] {
+        let aviso =
+            format!("CAMBIO HECHO numero=1 desde=1000 entra={entra} hasta=Some(9000000) {{}}");
+        let versiones = [(aviso, orden.clone())];
+        for empieza in [0, entra, 3_999_000] {
+            let resultado = Cambios::grabados(&c, &Mapa::new(), &versiones, empieza);
+            if vale {
+                let cambios = resultado.unwrap().unwrap();
+                assert_eq!(cambios.completo(), empieza >= entra);
+                let lote = cambios.tomar(empieza.max(entra), 0).unwrap();
+                assert_eq!(lote.hasta, Some(9_000_000));
+                assert!(cambios.completo());
+            } else {
+                assert!(matches!(resultado, Err(e) if e.contains("HASTA vencida")));
             }
         }
     }
