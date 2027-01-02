@@ -54,10 +54,22 @@ struct Receta {
     contratos: PathBuf,
     salida: PathBuf,
     cuentas: Vec<f64>,
+    /// De lunes a viernes.
     maneras: Vec<Manera>,
+    /// Con la bolsa cerrada. Sin ninguna, los cierres no se examinan.
+    #[serde(default)]
+    cierres: Vec<Manera>,
+    /// Veces que se pasa cada cosa, con la cuenta un poco distinta cada vez. Diez centavos de más cambian qué órdenes se llenan, y
+    /// con una sola pasada el mismo día da 11 o 18 %.
+    #[serde(default = "cinco")]
+    repite: usize,
 }
 
-#[derive(Deserialize)]
+fn cinco() -> usize {
+    5
+}
+
+#[derive(Clone, Deserialize)]
 struct Manera {
     nombre: String,
     #[serde(default)]
@@ -541,6 +553,18 @@ fn pagos_de(dia: NaiveDate) -> Resultado<Pagos> {
         let url = format!("https://fapi.binance.com/fapi/v1/fundingRate?startTime={desde}&endTime={hasta}&limit=1000");
         let r = web.get(url).send()?.error_for_status()?.bytes()?;
         let pagina: Vec<Value> = serde_json::from_slice(&r)?;
+        if pagina.iter().any(|f| {
+            f["symbol"].as_str().is_none_or(str::is_empty)
+                || !f["fundingTime"]
+                    .as_i64()
+                    .is_some_and(|v| (desde..=hasta).contains(&v))
+                || !f["fundingRate"]
+                    .as_str()
+                    .and_then(|x| x.parse::<f64>().ok())
+                    .is_some_and(f64::is_finite)
+        }) {
+            return Err("página de pagos inválida".into());
+        }
         let ultimo = pagina.last().and_then(|f| f["fundingTime"].as_i64());
         let llena = pagina.len() == 1000;
         filas.extend(pagina);
@@ -566,6 +590,7 @@ struct Precios {
 fn precios_de_antes(
     nombres: &[String],
     dia: NaiveDate,
+    dias: usize,
     guardados: &Path,
 ) -> Resultado<Vec<Precios>> {
     let hace = |n: usize| dia - Days::new(n as u64);
@@ -577,8 +602,8 @@ fn precios_de_antes(
         }
     }
     let vacio = || Precios {
-        velas: vec![[f64::NAN; 8]; (ANTES + 1) * 24],
-        minutos: vec![[f32::NAN; 2]; 3 * 1_440],
+        velas: vec![[f64::NAN; 8]; (ANTES + dias) * 24],
+        minutos: vec![[f32::NAN; 2]; (2 + dias) * 1_440],
     };
     let precios = Mutex::new(nombres.iter().map(|_| vacio()).collect::<Vec<_>>());
     let web = reqwest::blocking::Client::builder()
@@ -641,10 +666,12 @@ fn cero(dia: NaiveDate) -> i64 {
 fn precios_de_hoy(
     todos: &[Tramo],
     cero: i64,
+    dias: usize,
     cual: &HashMap<&str, usize>,
     p: &mut [Precios],
 ) -> Resultado<()> {
-    let suyos = |t: &&Tramo| t.clase != "libros" && (cero - HORA..cero + 24 * HORA).contains(&t.ms);
+    let largo = dias as i64 * 24 * HORA;
+    let suyos = |t: &&Tramo| t.clase != "libros" && (cero - HORA..cero + largo).contains(&t.ms);
     for tramo in todos.iter().filter(suyos) {
         for linea in lineas(&tramo.ruta)? {
             let linea = linea?;
@@ -658,7 +685,7 @@ fn precios_de_hoy(
                     .ok_or("línea rota")
             };
             let t = x(0)? as i64 - cero;
-            if !(0..24 * HORA).contains(&t) {
+            if !(0..largo).contains(&t) {
                 continue;
             }
             let m = &mut p[*i].minutos[2 * 1_440 + (t / MINUTO) as usize];
@@ -701,10 +728,11 @@ fn prepara(
     todos: &[Tramo],
     carpeta: &Path,
     guardados: &Path,
-    dia: NaiveDate,
+    p: &Periodo,
     mut info: Value,
     pagos: &Pagos,
-) -> Resultado<f64> {
+) -> Resultado<(f64, usize)> {
+    let (dia, dias, horas) = (p.dia, p.dias, p.horas);
     for d in ["libro", "indice", "cola"] {
         fs::create_dir_all(carpeta.join(d))?;
     }
@@ -716,27 +744,18 @@ fn prepara(
         .map(nombre)
         .collect();
     nombres.sort();
-    let mut precios = precios_de_antes(&nombres, dia, guardados)?;
+    let mut precios = precios_de_antes(&nombres, dia, dias, guardados)?;
     let cual: HashMap<&str, usize> = nombres
         .iter()
         .enumerate()
         .map(|(i, s)| (s.as_str(), i))
         .collect();
-    precios_de_hoy(todos, cero(dia), &cual, &mut precios)?;
-    for ((s, hora), tipo) in pagos {
-        let k = ANTES as i64 * 24 + hora - cero(dia) / HORA;
-        if let Some(v) = cual
-            .get(s.as_str())
-            .and_then(|i| precios[*i].velas.get_mut(k as usize))
-        {
-            v[7] = *tipo;
-        }
-    }
+    precios_de_hoy(todos, cero(dia), dias, &cual, &mut precios)?;
     // Sin historia o sin precio de su acción no hay nada que simular
     let vale = |p: &Precios| {
         p.velas.iter().any(|v| v[0].is_finite()) && p.minutos.iter().any(|m| m[1].is_finite())
     };
-    let (nombres, precios): (Vec<String>, Vec<Precios>) = nombres
+    let (nombres, mut precios): (Vec<String>, Vec<Precios>) = nombres
         .into_iter()
         .zip(precios)
         .filter(|(_, p)| vale(p))
@@ -744,6 +763,26 @@ fn prepara(
     let quedan: BTreeSet<&String> = nombres.iter().collect();
     if let Some(v) = info["symbols"].as_array_mut() {
         v.retain(|v| quedan.contains(&nombre(v)));
+    }
+    let cual: HashMap<&str, usize> = nombres
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.as_str(), i))
+        .collect();
+    // La descarga abarca todo el mercado. Sólo cuentan las horas que llegan a las velas del examen.
+    let mut aplicados = 0;
+    for ((s, hora), tipo) in pagos {
+        let k = ANTES as i64 * 24 + hora - cero(dia) / HORA;
+        if let Some(v) = cual
+            .get(s.as_str())
+            .and_then(|i| precios[*i].velas.get_mut(k as usize))
+        {
+            v[7] = *tipo;
+            aplicados += 1;
+        }
+    }
+    if aplicados == 0 {
+        return Err("sin pagos aplicables al examen".into());
     }
     let velas = precios
         .iter()
@@ -756,22 +795,17 @@ fn prepara(
     fs::write(carpeta.join("reglas.json"), serde_json::to_vec(&info)?)?;
     fs::write(carpeta.join("monedas.txt"), nombres.join("\n") + "\n")?;
     let ini = cero(dia) / HORA - ANTES as i64 * 24;
-    let eje = json!({"ini": ini, "horas": (ANTES + 1) * 24, "columnas": 5, "minutos": cero(dia) - 48 * HORA});
+    let eje = json!({"ini": ini, "horas": (ANTES + dias) * 24, "columnas": 5, "minutos": cero(dia) - 48 * HORA});
     fs::write(carpeta.join("eje.json"), eje.to_string())?;
-    let cual: HashMap<&str, usize> = nombres
-        .iter()
-        .enumerate()
-        .map(|(i, s)| (s.as_str(), i))
-        .collect();
     let mut abiertas = cortados(todos, cero(dia) - 2 * HORA)?;
     let mut bien = 0;
-    for k in 0..24 {
+    for k in 0..horas {
         let inicio = cero(dia) + k * HORA;
         let h = convierte(todos, &cual, inicio, &mut abiertas)?;
         bien += h.bien.iter().filter(|x| **x).count();
         h.guarda(carpeta, inicio / HORA, nombres.len())?;
     }
-    Ok(bien as f64 / (24 * SEGUNDOS) as f64)
+    Ok((bien as f64 / (horas as usize * SEGUNDOS) as f64, aplicados))
 }
 
 /// Lo que dio una manera con una cuenta.
@@ -828,18 +862,61 @@ fn entorno(m: &Manera, base: &Path) -> Resultado<BTreeMap<String, String>> {
     Ok(e)
 }
 
-/// Desde que arranca hasta que se cierra todo. El lunes hasta la una, y el viernes desde las nueve de la noche en UTC, manda la regla
-/// de la bolsa cerrada, que tiene su propio repaso.
-fn horario(dia: NaiveDate) -> (i64, i64) {
-    let desde = match dia.weekday() {
-        Weekday::Mon => 90,
-        _ => 10,
-    };
+/// Un examen: un día de lunes a viernes, o un cierre entero de la bolsa. `desde` y `hasta` son lo que opera; `dia` y `dias`, los de
+/// datos en UTC que hacen falta.
+#[derive(Debug, PartialEq)]
+struct Periodo {
+    nombre: String,
+    cierre: bool,
+    dia: NaiveDate,
+    dias: usize,
+    /// Las horas grabadas que se convierten, desde las 00:00 UTC de `dia`.
+    horas: i64,
+    desde: i64,
+    hasta: i64,
+}
+
+fn cerrada(ms: i64) -> bool {
+    u64::try_from(ms).is_ok_and(strategy_core::bolsa_cerrada::cerrada)
+}
+
+/// Un festivo es un cierre, no un día de lunes a viernes.
+fn habil(d: NaiveDate) -> bool {
+    !cerrada(cero(d) + 15 * HORA)
+}
+
+/// Desde que arranca hasta que se cierra todo. Mientras sigue cerrada la bolsa al empezar el día, y el viernes desde las nueve de la
+/// noche en UTC, manda la regla de la bolsa cerrada, que se examina aparte.
+fn de_semana(dia: NaiveDate) -> Periodo {
+    let desde = if cerrada(cero(dia)) { 90 } else { 10 };
     let hasta = match dia.weekday() {
         Weekday::Fri => 20 * 60,
         _ => 24 * 60 - 10,
     };
-    (cero(dia) + desde * MINUTO, cero(dia) + hasta * MINUTO)
+    Periodo {
+        nombre: dia.to_string(),
+        cierre: false,
+        dia,
+        dias: 1,
+        horas: 24,
+        desde: cero(dia) + desde * MINUTO,
+        hasta: cero(dia) + hasta * MINUTO,
+    }
+}
+
+/// El cierre que empieza a la hora `a` y acaba a la hora `z`, la primera con la bolsa abierta.
+fn de_cierre(a: i64, z: i64) -> Option<Periodo> {
+    let dia = DateTime::from_timestamp_millis(a)?.date_naive();
+    Some(Periodo {
+        nombre: format!("cierre {dia}"),
+        cierre: true,
+        dia,
+        dias: usize::try_from((z - cero(dia) + 24 * HORA - 1) / (24 * HORA)).ok()?,
+        horas: (z - cero(dia)) / HORA,
+        desde: a + 5 * MINUTO,
+        // La grabadora se para un cuarto de hora antes de que abra la bolsa
+        hasta: z - 30 * MINUTO,
+    })
 }
 
 fn libre_mb(carpeta: &Path) -> Option<u64> {
@@ -854,11 +931,10 @@ fn libre_mb(carpeta: &Path) -> Option<u64> {
 fn corre(
     programa: &Path,
     carpeta: &Path,
-    dia: NaiveDate,
+    p: &Periodo,
     cuenta: f64,
     e: &BTreeMap<String, String>,
 ) -> Resultado<Dio> {
-    let (desde, hasta) = horario(dia);
     let mut c = Command::new(programa);
     c.args([
         "cartera_viva::simula::la_cartera_entera",
@@ -871,8 +947,8 @@ fn corre(
     }
     c.env("TG_SIMULA", carpeta)
         .env("TG_SIMULA_BOLSA", "1")
-        .env("TG_SIMULA_DESDE", desde.to_string())
-        .env("TG_SIMULA_HASTA", hasta.to_string())
+        .env("TG_SIMULA_DESDE", p.desde.to_string())
+        .env("TG_SIMULA_HASTA", p.hasta.to_string())
         .env("TG_SIMULA_DINERO", cuenta.to_string())
         .envs(e);
     #[cfg(windows)]
@@ -884,6 +960,9 @@ fn corre(
     let r = c
         .output()
         .map_err(|e| format!("{}: {e}", programa.display()))?;
+    if !r.status.success() {
+        return Err(format!("simulador terminó con {}", r.status).into());
+    }
     let salida = String::from_utf8_lossy(&r.stdout);
     lee(&salida).ok_or_else(|| {
         let cola: Vec<_> = salida.lines().rev().take(5).collect();
@@ -891,22 +970,106 @@ fn corre(
     })
 }
 
-const CABECERA: &str = "dia,manera,cuenta,fin,gana,cae,juntos,llenas,segundos_buenos,pagos";
+const CABECERA: &str =
+    "dia,manera,cuenta,fin,gana,cae,juntos,llenas,segundos_buenos,pagos,aplicados";
 
-/// Lo escrito hasta ahora: día, manera y cuenta, y el resto de la fila. Las de antes de cobrar los pagos no valen y se repiten.
-fn leidos(ruta: &Path) -> Vec<Vec<String>> {
-    let texto = fs::read_to_string(ruta).unwrap_or_default();
-    let filas = texto
-        .lines()
-        .skip(1)
-        .map(|l| l.split(',').map(str::to_owned).collect::<Vec<_>>());
-    filas
-        .filter(|v| v.len() == CABECERA.split(',').count())
-        .collect()
+// Conservar los datos antiguos aunque no acrediten los pagos de esta versión.
+fn leidos(ruta: &Path) -> Resultado<Vec<Vec<String>>> {
+    let texto = match fs::read_to_string(ruta) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut lineas = texto.lines();
+    let titulo = lineas.next().ok_or("CSV de examen vacío")?;
+    let numero = titulo.split(',').count();
+    if !(9..=11).contains(&numero)
+        || titulo
+            != CABECERA
+                .split(',')
+                .take(numero)
+                .collect::<Vec<_>>()
+                .join(",")
+    {
+        return Err("cabecera de examen desconocida".into());
+    }
+    let mut filas = Vec::new();
+    for linea in lineas {
+        let mut fila: Vec<_> = linea.split(',').map(str::to_owned).collect();
+        if fila.len() != numero {
+            return Err("fila de examen incompleta".into());
+        }
+        fila.resize(11, String::new());
+        filas.push(fila);
+    }
+    Ok(filas)
 }
 
-/// La tabla que se lee: por día, lo que ganó cada manera con cada cuenta, y lo que llevan entre todos.
-fn informe(filas: &[Vec<String>]) -> String {
+fn con_pagos(fila: &[String]) -> bool {
+    fila.len() == 11
+        && matches!((fila[9].parse::<usize>(),fila[10].parse::<usize>()), (Ok(total), Ok(n)) if n > 0 && n <= total)
+}
+
+// Sólo se llega aquí tras terminar todas las combinaciones en la misma descarga.
+fn sustituir(filas: &mut Vec<Vec<String>>, nuevas: Vec<Vec<String>>) {
+    filas.retain(|f| !nuevas.iter().any(|n| n[..3] == f[..3]));
+    filas.extend(nuevas);
+}
+
+/// Las dos tablas que se leen: la de lunes a viernes y la de los cierres.
+fn informe(filas: &[Vec<String>], repeticiones: &[Vec<String>]) -> String {
+    let mut s = String::from("# El examen de papel\n\nLo que habría ganado cada manera con el mercado que grabó el portátil, el libro de verdad, un segundo de tardanza y los pagos de financiación y de dividendos. En porcentaje. Cada número es la media de varias pasadas con la cuenta un poco distinta; lo que va detrás de ± es lo que baila esa media por puro azar de qué órdenes se llenan.\n");
+    let (cierres, semana): (Vec<_>, Vec<_>) =
+        (filas.iter().cloned()).partition(|f| f[0].starts_with("cierre"));
+    for (titulo, crece, suyas) in [
+        ("De lunes a viernes", "Crece al día", semana),
+        ("Con la bolsa cerrada", "Crece por cierre", cierres),
+    ] {
+        if !suyas.is_empty() {
+            s += &format!("\n## {titulo}\n\n{}", tabla(&suyas, repeticiones, crece));
+        }
+    }
+    s + &seguido(filas)
+}
+
+/// Lo mismo con la ganancia dentro, de un examen al siguiente y por orden de fecha, con los días y los cierres juntos.
+fn seguido(filas: &[Vec<String>]) -> String {
+    let fecha = |f: &[String]| f[0].trim_start_matches("cierre ").to_owned();
+    let mut cuentas: BTreeMap<u64, BTreeMap<String, f64>> = BTreeMap::new();
+    for f in filas {
+        let (Ok(c), Ok(g)) = (f[2].parse::<f64>(), f[4].parse::<f64>()) else {
+            continue;
+        };
+        // De cada fecha, la primera manera que se puso
+        let suya = cuentas.entry((c * 100.0).round() as u64).or_default();
+        suya.entry(fecha(f)).or_insert(g.max(-0.999).ln_1p());
+    }
+    let mut s = String::from("\n## Todo seguido, con la ganancia dentro\n\n| Empieza con | Exámenes | Acaba con | A ese ritmo dobla en |\n|---|---|---|---|\n");
+    for (c, v) in cuentas {
+        let (n, suma) = (v.len() as f64, v.values().sum::<f64>());
+        let dobla = match std::f64::consts::LN_2 * n / suma {
+            x if x > 0.0 && x < 1e4 => format!("{x:.1} exámenes"),
+            _ => "nunca".into(),
+        };
+        let c = c as f64 / 100.0;
+        s += &format!("| {c} USD | {n} | {:.2} USD | {dobla} |\n", c * suma.exp());
+    }
+    s
+}
+
+/// Lo que bailan las pasadas de una fila, en el error de su media.
+fn baile(fila: &[String], repeticiones: &[Vec<String>]) -> Option<f64> {
+    let v: Vec<f64> = (repeticiones.iter().filter(|r| r[..3] == fila[..3]))
+        .filter_map(|r| r[4].parse().ok())
+        .collect();
+    let n = v.len() as f64;
+    let m = v.iter().sum::<f64>() / n;
+    let s2 = v.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (n - 1.0);
+    (v.len() > 1).then(|| (s2 / n).sqrt())
+}
+
+/// Por día, lo que ganó cada manera con cada cuenta, y lo que llevan entre todos.
+fn tabla(filas: &[Vec<String>], repeticiones: &[Vec<String>], crece: &str) -> String {
     let mut columnas: Vec<(String, String)> = Vec::new();
     for f in filas {
         let c = (f[1].clone(), f[2].clone());
@@ -915,7 +1078,7 @@ fn informe(filas: &[Vec<String>]) -> String {
         }
     }
     let dias: BTreeSet<&String> = filas.iter().map(|f| &f[0]).collect();
-    let mut s = String::from("# El examen de papel, día a día\n\nLo que habría ganado cada manera con el mercado que grabó el portátil, el libro de verdad, un segundo de tardanza y los pagos de financiación y de dividendos. En porcentaje.\n\n| Día |");
+    let mut s = String::from("| |");
     for (m, c) in &columnas {
         s += &format!(" {m}, {c} USD |");
     }
@@ -929,11 +1092,14 @@ fn informe(filas: &[Vec<String>]) -> String {
     for d in &dias {
         s += &format!("| {d} |");
         for c in &columnas {
-            s += &gana(d, c).map_or(" |".into(), |x| format!(" {:+.1} |", 100.0 * x));
+            let suya = (filas.iter()).find(|f| f[0] == **d && f[1] == c.0 && f[2] == c.1);
+            let azar = suya.and_then(|f| baile(f, repeticiones));
+            let azar = azar.map_or(String::new(), |x| format!(" ± {:.1}", 100.0 * x));
+            s += &gana(d, c).map_or(" |".into(), |x| format!(" {:+.1}{azar} |", 100.0 * x));
         }
         s += "\n";
     }
-    s += "| **Crece al día** |";
+    s += &format!("| **{crece}** |");
     for c in &columnas {
         let v: Vec<f64> = dias
             .iter()
@@ -946,22 +1112,101 @@ fn informe(filas: &[Vec<String>]) -> String {
     s + "\n"
 }
 
-/// Los días que se pueden hacer: de lunes a viernes, con las 48 medias horas de las dos series que hacen falta.
-fn enteros(todos: &[Tramo]) -> Vec<NaiveDate> {
-    let mut hay: BTreeMap<NaiveDate, BTreeSet<(&str, i64)>> = BTreeMap::new();
-    for t in todos.iter().filter(|t| t.clase != "indice") {
-        if let Some(d) = DateTime::from_timestamp_millis(t.ms) {
-            hay.entry(d.date_naive())
-                .or_default()
-                .insert((&t.clase, t.ms));
+/// Lo que se puede examinar: los días de lunes a viernes y los cierres que tienen grabadas casi todas sus medias horas.
+fn periodos(todos: &[Tramo]) -> Vec<Periodo> {
+    let de = |clase: &str| -> BTreeSet<i64> {
+        (todos.iter().filter(|t| t.clase == clase))
+            .map(|t| t.ms)
+            .collect()
+    };
+    let hay: BTreeSet<i64> = de("libros").intersection(&de("tratos")).copied().collect();
+    let (Some(primera), Some(ultima)) = (hay.first(), hay.last()) else {
+        return Vec::new();
+    };
+    let media = HORA / 2;
+    // Al arrancar la grabadora se puede perder la primera media hora
+    let entero = |a: i64, z: i64| {
+        let tiene = hay.range(a..z).count() as i64;
+        tiene * 48 >= (z - a) / media * 47 && hay.contains(&(z - media))
+    };
+    let dias: BTreeSet<NaiveDate> = hay
+        .iter()
+        .filter_map(|ms| Some(DateTime::from_timestamp_millis(*ms)?.date_naive()))
+        .collect();
+    let mut v: Vec<Periodo> = dias
+        .into_iter()
+        .filter(|d| habil(*d) && entero(cero(*d), cero(*d) + 24 * HORA))
+        .map(de_semana)
+        .collect();
+    let mut empieza = None;
+    for h in primera.div_euclid(HORA)..=ultima.div_euclid(HORA) + 1 {
+        let h = h * HORA;
+        match (cerrada(h), empieza) {
+            (true, None) if !cerrada(h - HORA) => empieza = Some(h),
+            (false, Some(a)) => {
+                empieza = None;
+                if entero(a, h) {
+                    v.extend(de_cierre(a, h));
+                }
+            }
+            _ => {}
         }
     }
-    let habil = |d: &NaiveDate| !matches!(d.weekday(), Weekday::Sat | Weekday::Sun);
-    // Al arrancar la grabadora se puede perder la primera media hora
-    hay.into_iter()
-        .filter(|(d, v)| habil(d) && v.len() >= 94)
-        .map(|(d, _)| d)
-        .collect()
+    v
+}
+
+/// Lo que cambia la cuenta en cada pasada: nada, y luego uno o dos por ciento.
+fn casi(k: usize) -> f64 {
+    let lado = if k.is_multiple_of(2) { 1.0 } else { -1.0 };
+    1.0 + lado * 0.01 * k.div_ceil(2) as f64
+}
+
+/// Varias pasadas a la vez, una por cada cuatro hilos del procesador y cuatro como mucho: piden unos 200 MB cada una.
+fn a_la_vez<T: Send, D: Send>(
+    trabajos: Vec<T>,
+    hace: impl Fn(T) -> Resultado<D> + Sync,
+) -> Resultado<Vec<D>> {
+    let hilos = std::thread::available_parallelism().map_or(1, |n| (n.get() / 4).clamp(1, 4));
+    let cola = Mutex::new(trabajos.into_iter());
+    let dieron = Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        let trabaja = || -> Resultado<()> {
+            loop {
+                let Some(t) = cola.lock().map_err(|_| "cola rota")?.next() else {
+                    return Ok(());
+                };
+                let d = hace(t)?;
+                dieron.lock().map_err(|_| "resultados rotos")?.push(d);
+            }
+        };
+        let v: Vec<_> = (0..hilos).map(|_| s.spawn(trabaja)).collect();
+        for h in v {
+            h.join().map_err(|_| "se cayó una pasada")??;
+        }
+        Resultado::Ok(())
+    })?;
+    dieron.into_inner().map_err(|_| "resultados rotos".into())
+}
+
+const CABECERA2: &str = "dia,manera,cuenta,pasada,gana";
+
+/// Las pasadas sueltas ya hechas.
+fn leidas(ruta: &Path) -> Resultado<Vec<Vec<String>>> {
+    let texto = match fs::read_to_string(ruta) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let filas = (texto.lines().skip(1)).map(|l| l.split(',').map(str::to_owned).collect());
+    Ok(filas.filter(|v: &Vec<String>| v.len() == 5).collect())
+}
+
+fn guarda(ruta: &Path, cabecera: &str, filas: &[Vec<String>]) -> Resultado<()> {
+    let cuerpo: String = filas.iter().map(|f| f.join(",") + "\n").collect();
+    let nuevo = ruta.with_extension("nuevo");
+    fs::write(&nuevo, format!("{cabecera}\n{cuerpo}"))?;
+    fs::rename(&nuevo, ruta)?;
+    Ok(())
 }
 
 /// Una ruta, o todas las que empiezan como una que acaba en *, por orden.
@@ -1001,82 +1246,126 @@ fn haz(receta: &Path, pide: Option<NaiveDate>) -> Resultado<()> {
     }
     let todos = tramos(&grabaciones, chrono::Utc::now().timestamp_millis())?;
     let csv = salida.join("examenes.csv");
-    let mut filas = leidos(&csv);
+    let mut filas = leidos(&csv)?;
     let suyos = las_que(&base.join(&r.contratos))?;
     let info = contratos(suyos.last().ok_or("no está la lista de contratos")?)?;
     let programa = base.join(&r.programa);
-    let clave = |d: NaiveDate, m: &Manera, c: f64| [d.to_string(), m.nombre.clone(), c.to_string()];
-    let listos = enteros(&todos);
+    let clave =
+        |p: &Periodo, m: &Manera, c: f64| [p.nombre.clone(), m.nombre.clone(), c.to_string()];
+    let csv2 = salida.join("repeticiones.csv");
+    let mut repeticiones = leidas(&csv2)?;
+    // Los festivos que se apuntaron como un día cualquiera
+    filas.retain(|f| f[0].parse::<NaiveDate>().map_or(true, habil));
+    let listos = periodos(&todos);
     let mut fallos = Vec::new();
-    let dias = match pide {
+    let hechos: Vec<Periodo> = match pide {
         None => listos,
-        Some(d) if listos.contains(&d) => vec![d],
-        Some(d) => {
-            return Err(
-                format!("al {d} le faltan horas grabadas, o no es de lunes a viernes").into(),
-            )
-        }
+        Some(d) => listos.into_iter().filter(|p| p.dia == d).collect(),
     };
-    for dia in dias {
-        let mut faltan = Vec::new();
-        for m in &r.maneras {
-            for c in &r.cuentas {
-                if !filas.iter().any(|f| f[..3] == clave(dia, m, *c)) {
-                    faltan.push((m, *c));
-                }
-            }
-        }
-        if faltan.is_empty() {
+    if let (Some(d), true) = (pide, hechos.is_empty()) {
+        return Err(format!("al {d} le faltan horas grabadas, o no empieza ahí un cierre").into());
+    }
+    let repite = r.repite.max(1);
+    for p in &hechos {
+        let maneras = if p.cierre { &r.cierres } else { &r.maneras };
+        let serie: Vec<(&Manera, f64)> = maneras
+            .iter()
+            .flat_map(|m| r.cuentas.iter().map(move |c| (m, *c)))
+            .collect();
+        let hecha = |m: &Manera, c: f64| {
+            let k = clave(p, m, c);
+            let veces = repeticiones.iter().filter(|f| f[..3] == k).count();
+            veces == repite && filas.iter().any(|f| f[..3] == k && con_pagos(f))
+        };
+        if serie.iter().all(|&(m, c)| hecha(m, c)) {
             continue;
         }
-        if let Some(mb) = libre_mb(&salida).filter(|mb| *mb < LIBRE_MB) {
-            return Err(format!("quedan {mb} MB libres y hacen falta {LIBRE_MB}: hoy no").into());
+        let hacen_falta = LIBRE_MB + 1_300 * p.dias as u64;
+        if let Some(mb) = libre_mb(&salida).filter(|mb| *mb < hacen_falta) {
+            return Err(
+                format!("quedan {mb} MB libres y hacen falta {hacen_falta}: hoy no").into(),
+            );
         }
-        let carpeta = salida.join(format!("trabajo_{dia}"));
+        let nombre = &p.nombre;
+        let carpeta = salida.join(format!("trabajo_{}", nombre.replace(' ', "_")));
         let hecho = (|| {
-            let pagos = pagos_de(dia).unwrap_or_else(|e| {
-                di(&format!(
-                    "{dia}: sin los pagos de financiación ni los dividendos: {e}"
-                ));
-                Pagos::new()
-            });
-            let bien = prepara(&todos, &carpeta, &guardados, dia, info.clone(), &pagos)?;
+            let mut pagos = Pagos::new();
+            for k in 0..p.dias {
+                pagos.extend(pagos_de(p.dia + Days::new(k as u64))?);
+            }
+            let (bien, aplicados) = prepara(&todos, &carpeta, &guardados, p, info.clone(), &pagos)?;
             di(&format!(
-                "{dia}: vale el {:.1} % de los segundos",
+                "{nombre}: vale el {:.1} % de los segundos",
                 100.0 * bien
             ));
-            for (m, c) in &faltan {
-                let d = corre(&programa, &carpeta, dia, *c, &entorno(m, &base)?)?;
-                let gana = d.fin / c - 1.0;
-                di(&format!("{dia} {} {c}: {:+.2} %", m.nombre, 100.0 * gana));
-                let [a, b, x] = clave(dia, m, *c);
-                filas.push(vec![
+            let mut trabajos = Vec::new();
+            for &(m, c) in &serie {
+                let e = entorno(m, &base)?;
+                trabajos.extend((0..repite).map(|k| (m, c, k, e.clone())));
+            }
+            let dieron = a_la_vez(trabajos, |(m, c, k, e)| {
+                let cuenta = c * casi(k);
+                let d = corre(&programa, &carpeta, p, cuenta, &e)?;
+                Ok((clave(p, m, c), k, (d.fin / cuenta).max(1e-3).ln(), d))
+            })?;
+            let (mut nuevas, mut sueltas) = (Vec::new(), Vec::new());
+            for &(m, c) in &serie {
+                let k = clave(p, m, c);
+                let v: Vec<_> = dieron.iter().filter(|d| d.0 == k).collect();
+                let media = |f: &dyn Fn(&Dio, f64) -> f64| {
+                    v.iter().map(|d| f(&d.3, d.2)).sum::<f64>() / v.len().max(1) as f64
+                };
+                let gana = media(&|_, x| x).exp_m1();
+                let [a, b, x] = k;
+                for d in &v {
+                    sueltas.push(vec![
+                        a.clone(),
+                        b.clone(),
+                        x.clone(),
+                        d.1.to_string(),
+                        format!("{:.6}", d.2.exp_m1()),
+                    ]);
+                }
+                di(&format!(
+                    "{nombre} {} {c}: {:+.2} %",
+                    m.nombre,
+                    100.0 * gana
+                ));
+                nuevas.push(vec![
                     a,
                     b,
                     x,
-                    format!("{:.4}", d.fin),
+                    format!("{:.4}", c * (1.0 + gana)),
                     format!("{gana:.6}"),
-                    format!("{:.6}", d.cae),
-                    d.juntos.to_string(),
-                    d.llenas.to_string(),
+                    format!("{:.6}", media(&|d, _| d.cae)),
+                    v.iter().map(|d| d.3.juntos).max().unwrap_or(0).to_string(),
+                    format!("{:.0}", media(&|d, _| f64::from(d.llenas))),
                     format!("{bien:.4}"),
                     pagos.len().to_string(),
+                    aplicados.to_string(),
                 ]);
             }
-            Resultado::Ok(())
+            Resultado::Ok((nuevas, sueltas))
         })();
-        // Un giga: no se queda ni aunque falle
+        // Un giga por día: no se queda ni aunque falle
         let _ = fs::remove_dir_all(&carpeta);
-        // Un día que falla no deja sin examen a los demás
-        if let Err(e) = hecho {
-            fallos.push(format!("{dia}: {e}"));
+        // Uno que falla no deja sin examen a los demás
+        match hecho {
+            Ok((nuevas, sueltas)) => {
+                sustituir(&mut filas, nuevas);
+                sustituir(&mut repeticiones, sueltas);
+            }
+            Err(e) => {
+                fallos.push(format!("{nombre}: {e}"));
+                continue;
+            }
         }
         filas.sort_by(|a, b| a[0].cmp(&b[0]));
-        let cuerpo: String = filas.iter().map(|f| f.join(",") + "\n").collect();
-        fs::write(csv.with_extension("nuevo"), format!("{CABECERA}\n{cuerpo}"))?;
-        fs::rename(csv.with_extension("nuevo"), &csv)?;
-        fs::write(salida.join("EXAMENES.md"), informe(&filas))?;
-        barre(&guardados, dia)?;
+        guarda(&csv2, CABECERA2, &repeticiones)?;
+        guarda(&csv, CABECERA, &filas)?;
+        let validas: Vec<_> = filas.iter().filter(|f| con_pagos(f)).cloned().collect();
+        fs::write(salida.join("EXAMENES.md"), informe(&validas, &repeticiones))?;
+        barre(&guardados, p.dia)?;
     }
     if fallos.is_empty() {
         Ok(())
@@ -1324,42 +1613,105 @@ mod pruebas {
     }
 
     #[test]
-    fn el_informe_junta_los_dias_y_solo_se_hacen_los_enteros() {
-        let f = |d: &str, g: &str| {
-            ["2026-12-", "nueva", "50", "0", g, "0", "1", "1", "1"]
-                .iter()
-                .enumerate()
-                .map(|(i, x)| {
-                    if i == 0 {
-                        format!("{x}{d}")
-                    } else {
-                        (*x).to_owned()
-                    }
+    fn el_informe_junta_los_dias_y_aparta_los_cierres() {
+        let f = |d: &str, g: &str| -> Vec<String> {
+            [d, "nueva", "50", "0", g, "0", "1", "1", "1"]
+                .map(str::to_owned)
+                .into()
+        };
+        let filas = [
+            f("2026-12-28", "0.21"),
+            f("2026-12-29", "0"),
+            f("cierre 2026-12-25", "0.5"),
+        ];
+        let pasada = |k: &str, g: &str| -> Vec<String> {
+            ["2026-12-28", "nueva", "50", k, g]
+                .map(str::to_owned)
+                .into()
+        };
+        let pasadas = [pasada("0", "0.20"), pasada("1", "0.22")];
+        let s = informe(&filas, &pasadas);
+        for x in [
+            "| 2026-12-28 | +21.0 ± 1.0 |",
+            "| 2026-12-29 | +0.0 |",
+            "| **Crece al día** | **+10.0** |",
+            "| cierre 2026-12-25 | +50.0 |",
+            "| **Crece por cierre** | **+50.0** |",
+            "| 50 USD | 3 | 90.75 USD | 3.5 exámenes |",
+        ] {
+            assert!(s.contains(x), "{x}\n{s}");
+        }
+        assert!(baile(&filas[1], &pasadas).is_none());
+    }
+
+    /// Las medias horas que grabaría el portátil de `a` a `z`, sin las que se dicen.
+    fn grabado(a: i64, z: i64, sin: &[i64]) -> Vec<Tramo> {
+        (a..z)
+            .step_by(HORA as usize / 2)
+            .filter(|ms| !sin.contains(ms))
+            .flat_map(|ms| {
+                ["libros", "tratos"].map(|clase| Tramo {
+                    ms,
+                    reinicio: 0,
+                    clase: clase.into(),
+                    ruta: PathBuf::new(),
                 })
-                .collect::<Vec<_>>()
-        };
-        let s = informe(&[f("28", "0.21"), f("29", "0")]);
-        assert!(
-            s.contains("| 2026-12-28 | +21.0 |") && s.contains("| **Crece al día** | **+10.0** |"),
-            "{s}"
+            })
+            .collect()
+    }
+
+    #[test]
+    fn se_examina_cada_dia_entero_y_cada_cierre_entero_y_un_festivo_es_cierre() {
+        let dia = |d: &str| d.parse::<NaiveDate>().unwrap();
+        // Del domingo 27 a mediodía al lunes 4 de enero, a las 00:45 UTC, con Año Nuevo en medio
+        let (a, z) = (
+            cero(dia("2026-12-27")) + 12 * HORA,
+            cero(dia("2027-01-04")) + HORA,
         );
-        let t = |clase: &str, k: i64| Tramo {
-            ms: INICIO + k * HORA / 2,
-            reinicio: 0,
-            clase: clase.into(),
-            ruta: PathBuf::new(),
-        };
-        let dia = |de: i64, n: i64| {
-            ["libros", "tratos"]
-                .into_iter()
-                .flat_map(move |c| (de..de + n).map(move |k| t(c, k)))
-        };
-        // El lunes entero, el martes a medias y el domingo de antes
-        let todos: Vec<_> = dia(0, 48).chain(dia(48, 20)).chain(dia(-48, 48)).collect();
+        let v = periodos(&grabado(a, z, &[]));
+        let nombres: Vec<_> = v.iter().map(|p| p.nombre.as_str()).collect();
+        // El cierre de Navidad ya había empezado, y el 1 de enero no es un día de bolsa
         assert_eq!(
-            enteros(&todos),
-            [NaiveDate::from_ymd_opt(2026, 12, 28).unwrap()]
+            nombres,
+            [
+                "2026-12-28",
+                "2026-12-29",
+                "2026-12-30",
+                "2026-12-31",
+                "cierre 2027-01-01"
+            ]
         );
+        let p = &v[4];
+        assert!(p.cierre && p.dias == 4 && p.horas == 73);
+        assert_eq!(p.desde, cero(dia("2027-01-01")) + HORA + 5 * MINUTO);
+        assert_eq!(p.hasta, cero(dia("2027-01-04")) + 30 * MINUTO);
+        // El lunes a la una y media, y los demás a las 00:10
+        assert_eq!(v[0].desde - cero(v[0].dia), 90 * MINUTO);
+        assert_eq!(v[1].desde - cero(v[1].dia), 10 * MINUTO);
+        // Sin la última media hora no hay cierre, y a un día le puede faltar una
+        let falta = [cero(dia("2027-01-04")) + HORA / 2, cero(dia("2026-12-29"))];
+        let v = periodos(&grabado(a, z, &falta));
+        assert!(v.len() == 4 && v.iter().all(|p| !p.cierre));
+        let falta = [0, 1].map(|k| cero(dia("2026-12-29")) + k * HORA);
+        assert!(periodos(&grabado(a, z, &falta))
+            .iter()
+            .all(|p| p.nombre != "2026-12-29"));
+        assert!(periodos(&[]).is_empty() && !habil(dia("2027-01-01")) && habil(dia("2026-12-31")));
+    }
+
+    #[test]
+    fn las_pasadas_cambian_poco_la_cuenta_y_salen_todas() {
+        let v: Vec<_> = (0..5).map(casi).collect();
+        assert!(v[0] == 1.0 && v.iter().all(|x| (x - 1.0).abs() < 0.021));
+        assert!((v.iter().sum::<f64>() - 5.0).abs() < 1e-9);
+        let mut o = a_la_vez((0..40).collect(), |x: i32| Ok(x * 2)).unwrap();
+        o.sort_unstable();
+        assert_eq!(o, (0..40).map(|x| x * 2).collect::<Vec<_>>());
+        let falla = a_la_vez(
+            vec![1, 2, 3],
+            |x| if x == 2 { Err("no".into()) } else { Ok(x) },
+        );
+        assert!(falla.is_err());
     }
 
     #[test]
@@ -1426,6 +1778,40 @@ mod pruebas {
         ] {
             assert!(t.contains(x), "{x}");
         }
+    }
+
+    #[test]
+    fn un_dia_fallido_no_borra_el_historico_ni_mezcla_intentos() {
+        let dir = carpeta("pagos");
+        let archivo = dir.join("examenes.csv");
+        assert!(leidos(&archivo).unwrap().is_empty());
+        for n in 9..=11 {
+            let titulo = CABECERA.split(',').take(n).collect::<Vec<_>>().join(",");
+            let viejo = "2026-12-28,nueva,50,51,0.02,0.01,1,2,0.95,0,0"
+                .split(',')
+                .take(n)
+                .collect::<Vec<_>>()
+                .join(",");
+            fs::write(&archivo, format!("{titulo}\n{viejo}\n")).unwrap();
+            let mut filas = leidos(&archivo).unwrap();
+            let otra = filas[0].clone();
+            assert!(!con_pagos(&otra));
+            let mut hoy = otra.clone();
+            hoy[0] = "2026-12-29".into();
+            hoy[9] = "240".into();
+            assert!(!con_pagos(&hoy));
+            hoy[10] = "100".into();
+            assert!(con_pagos(&hoy));
+            sustituir(&mut filas, vec![hoy.clone()]);
+            assert_eq!(filas[0], otra);
+            hoy[10] = "80".into();
+            sustituir(&mut filas, vec![hoy.clone()]);
+            assert_eq!(filas, vec![otra, hoy]);
+        }
+        fs::write(&archivo, format!("{CABECERA}\nrota\n")).unwrap();
+        assert!(leidos(&archivo).is_err());
+        assert!(leidos(&dir).is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

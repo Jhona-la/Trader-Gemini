@@ -8,6 +8,7 @@ description = "Pasa por el programa de la cartera cada día que apuntó graba_bo
 resolver = "2"
 
 [dependencies]
+strategy-core = { path = "../../crates/strategy-core" }
 chrono = "0.4"
 flate2 = "=1.1.9"
 hex = "0.4"
