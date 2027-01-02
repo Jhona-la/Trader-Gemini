@@ -1,4 +1,8 @@
 //! La parada y el temporizador no ocupan turnos de Mesa.
+//!
+//! Cuando el temporizador de Binance vence, quita todo lo del contrato, también la parada: el 29 de diciembre de 2026, a los 135
+//! segundos de cortar el programa, las cuatro posiciones seguían y sus cuatro paradas ya no. Por eso sólo se pone mientras no hay
+//! parada, y se quita en cuanto Binance confirma una. Ella cierra la posición entera: cubre también lo que aún entre.
 use super::*;
 use Metodo::{Delete, Get, Post};
 const ALGO: &str = "/fapi/v1/algoOrder";
@@ -52,6 +56,22 @@ impl Seguro {
     /// ¿Queda algo suyo en la plaza, o por confirmar? Una ficha vacía no obliga a nada.
     pub(super) fn queda(&self) -> bool {
         !self.vivas.is_empty() || self.renovar != 0 || self.consultar_reloj
+    }
+
+    /// ¿Hay una parada en el lado de lo que se lleva? Con `t`, sólo vale si Binance la confirmó hace menos de dos minutos.
+    fn parada(&self, t: Option<u64>) -> bool {
+        let reciente = |u: u64| t.is_none_or(|t| u > 0 && t.saturating_sub(u) < 120_000);
+        (self.vivas.values()).any(|&(x, u)| x * self.lado > 0.0 && reciente(u))
+    }
+
+    /// ¿Cubre la parada a una orden que abre hacia ese lado? Si no, para mandarla hace falta el temporizador.
+    pub(super) fn cubre(&self, lado: Option<Lado>, t: u64) -> bool {
+        let suyo = match lado {
+            Some(Lado::Compra) => self.lado > 0.0,
+            Some(Lado::Venta) => self.lado < 0.0,
+            None => false,
+        };
+        suyo && self.parada(Some(t))
     }
 }
 fn prefijo(s: &str) -> String {
@@ -181,10 +201,9 @@ fn reloj_antes_de_seiscientos() {
 
 impl Seguro {
     pub(super) fn bloqueada(&self, t: u64) -> bool {
-        let falta = |u| t.saturating_sub(u) >= 120_000;
-        let sirve = |&(x, u): &(f64, u64)| u > 0 && x * self.lado > 0.0 && !falta(u);
         let ausente = self.lado == 0.0 && !self.vivas.is_empty();
-        let tarde = self.lado != 0.0 && falta(self.desde) && !self.vivas.values().any(sirve);
+        let tarde = self.lado != 0.0 && t.saturating_sub(self.desde) >= 120_000;
+        let tarde = tarde && !self.parada(Some(t));
         t < self.hasta || ausente || tarde
     }
     fn siguiente(
@@ -240,9 +259,9 @@ pub(super) fn margen(vence: Option<Instant>) -> bool {
 }
 
 impl Registro {
-    pub(super) fn con_reloj(&mut self, s: &str) -> bool {
+    pub(super) fn con_reloj(&mut self, s: &str, lado: Option<Lado>, t: u64) -> bool {
         let a = self.diario.seguros.entry(s.into()).or_default();
-        if margen(a.vence_reloj) {
+        if a.cubre(lado, t) || margen(a.vence_reloj) {
             return true;
         }
         a.pedido_reloj = true;
@@ -405,7 +424,8 @@ impl Motor {
         let oscuras = oido::abre(&self.comun).oscuras.is_some();
         let viva = |v: &&Value| (!entrega && !oscuras) || v["algoStatus"] == "NEW";
         for (s, id, x) in oido::abre(m).iter().filter(viva).filter_map(leer) {
-            if !seguros.get(s).is_some_and(|a| a.vivas.contains_key(id)) {
+            let nueva = !seguros.get(s).is_some_and(|a| a.vivas.contains_key(id));
+            if nueva {
                 let mut comun = oido::abre(&self.comun);
                 if comun.empresas.is_some() {
                     comun.revision.detener();
@@ -414,6 +434,10 @@ impl Motor {
             }
             let a = seguros.entry(s.into()).or_default();
             a.vivas.insert(id.into(), (x, b.ahora()));
+            // De una que no estaba en el diario no se sabe si quien la puso dejó un temporizador: se quita, que se la llevaría
+            if nueva && a.renovar == 0 {
+                a.renovar = b.ahora();
+            }
         }
         if oscuras {
             for (s, a) in seguros.iter() {
@@ -538,12 +562,19 @@ impl Motor {
         };
         let toca = |a: &Seguro| t >= a.proximo || salir && a.proximo < u64::MAX;
         for (s, a) in seguros.iter_mut().filter(|(_, a)| toca(a)) {
+            // Con la parada confirmada, fuera el temporizador: si vence se la lleva. Con una por confirmar, también si ya no
+            // espera ninguna orden; si no, se deja como esté.
+            let espera = r.pendientes.values().any(|x| x == s);
+            let segura = a.parada(Some(t)) || a.parada(None) && !espera;
+            let puesto = a.renovar != 0 || a.consultar_reloj;
             let ms = match (fin || apagar, a.renovar) {
                 (true, 1..) => 0,
                 (true, 0) if fin && !salir && a.consultar_reloj => 0,
+                (false, _) if segura && puesto => 0,
+                (false, 0) if a.parada(None) => continue,
                 (false, u)
                     if (t >= u || oscuras && !margen(a.vence_reloj))
-                        && (a.pedido_reloj || r.pendientes.values().any(|x| x == s)) =>
+                        && (a.pedido_reloj || espera) =>
                 {
                     plazo
                 }
@@ -568,7 +599,7 @@ impl Motor {
                 };
             }
             a.plazo_ms = ms;
-            let consultar = ms == 0 && a.consultar_reloj;
+            let consultar = ms == 0 && a.consultar_reloj && (fin || apagar);
             a.consultar_reloj = !salir;
             (a.proximo, a.renovar) = (u64::MAX, if salir { 0 } else { t + intervalo });
             let q = format!("symbol={}&countdownTime={ms}", codificar(s));
@@ -590,15 +621,15 @@ impl Motor {
         publicar(&self.comun, &s, &self.registro.diario.seguros[&s]);
     }
     fn aplicar_acuse(&mut self, (s, id, m, v): Acuse, t: u64) {
-        let confirmar = self.espera.is_some() || self.entrega.is_some();
         let a = self.registro.diario.seguros.entry(s.clone()).or_default();
         let no = v["code"].as_i64().filter(|c| *c < 0);
         let misma = v["clientAlgoId"] == id;
         let quitada = m == Delete && misma && numero(&v["code"]) == Ok(200.0);
         if id.is_empty() {
             a.proximo = 0;
-            // Antes de una vuelta o relevo, un silencio no confirma la retirada.
-            if confirmar && v["symbol"] == s && numero(&v["countdownTime"]) == Ok(0.0) {
+            // Un silencio no confirma la retirada.
+            let quitar = a.plazo_ms == 0;
+            if quitar && v["symbol"] == s && numero(&v["countdownTime"]) == Ok(0.0) {
                 a.renovar = 0;
             }
             // El que no se puede quitar al despedirse vence solo en dos minutos, y ya no hay órdenes: no retiene al programa.
@@ -616,19 +647,24 @@ impl Motor {
             }
             a.consultar_reloj = no.is_none_or(|c| DUDOSOS.contains(&c));
             // Cada uno pesa 10: insistir más tras un no, con todos los contratos a la vez, dejaría sin leer la cuenta. Aún
-            // caben dos intentos antes de que venza el anterior. Si lo que falla es la conexión, en cuanto vuelva.
+            // caben dos intentos antes de que venza el anterior. Si lo que falla es la conexión, en cuanto vuelva. Y quitarlo no
+            // espera tanto: el que no se quita a tiempo se lleva la parada.
             let espera = match no {
                 _ if v == QUEDAN => MINUTO_MS,
-                Some(_) => 30_000,
-                None => 10_000,
+                Some(_) if !quitar => 30_000,
+                _ => 10_000,
             };
             (a.proximo, a.renovar) = (t + espera, t + espera);
             una_vez(format!("BOLSA {s} sin temporizador, se reintenta: {no:?}"));
         } else if let (Post, Some(codigo)) = (m, no.filter(|c| !DUDOSOS.contains(c))) {
             // No la ha puesto. No gasta el cupo de salir, ese contrato no abre, y se vuelve a pedir al minuto. Si ya hay una
-            // que no se conoce, cierra la posición igual, y se espera más.
+            // que no se conoce, cierra la posición igual, y se espera más. Pero no tanto si hay un temporizador: se la llevaría.
             a.vivas.remove(&id);
-            let minutos = if codigo == YA_HAY_UNA { 10 } else { 1 };
+            let minutos = match codigo {
+                YA_HAY_UNA if a.renovar != 0 => 3,
+                YA_HAY_UNA => 10,
+                _ => 1,
+            };
             a.intento = t + minutos * MINUTO_MS;
             a.hasta = a.hasta.max(a.intento);
             // Si el ciclo acaba de cambiar, puede ser del anterior: mejor contar una de más.

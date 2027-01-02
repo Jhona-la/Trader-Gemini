@@ -80,6 +80,8 @@ pub(super) fn se_repite(clave: &str) -> Resultado<bool> {
         | "BOLSA_TAMANO"
         | "BOLSA_EN_UNO"
         | "BOLSA_PIERDE"
+        | "BOLSA_SUELTA"
+        | "BOLSA_JUNTOS"
         | "BOLSA_SEMANA_DOLARES"
         | "SEIS"
         | "BOLSA"
@@ -319,6 +321,8 @@ impl Opciones {
             contratos_bolsa: self.numero("BOLSA_CONTRATOS")?,
             quita_bolsa: self.texto("BOLSA_QUITA"),
             quita_semana: self.texto("BOLSA_SEMANA_QUITA"),
+            suelta_bolsa: self.numero("BOLSA_SUELTA")?,
+            juntos_bolsa: self.numero("BOLSA_JUNTOS")?,
             resultados: resultados.as_ref(),
             aperturas: aperturas.as_ref(),
             familias: familias.as_ref(),

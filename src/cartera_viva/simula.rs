@@ -1045,9 +1045,9 @@ impl Grabada {
     }
 }
 
-// Si cambia la semántica de countdownCancelAll, basta cambiar esta constante.
+// countdownCancelAll quita también las paradas: visto en Testnet el 29 de diciembre de 2026, con el ensayo del apagón.
 #[cfg(test)]
-const CANCELA_CONDICIONALES: bool = false;
+const CANCELA_CONDICIONALES: bool = true;
 
 impl Estado {
     #[cfg(test)]
@@ -2464,9 +2464,8 @@ async fn la_cartera_entera_contra_el_libro_grabado() {
             lee("TG_CARTERA_BOLSA_SEMANA_REGLA_SHA256"),
         );
         let manda = manda.unwrap();
-        let en_uno = std::env::var("TG_CARTERA_BOLSA_EN_UNO")
-            .ok()
-            .map(|x| x.parse().unwrap());
+        let numero = |k: &str| std::env::var(k).ok().map(|x| x.parse().unwrap());
+        let en_uno = numero("TG_CARTERA_BOLSA_EN_UNO");
         Receta::Bolsa(cerrada::Ajustes {
             veces: del_entorno("TG_CARTERA_TAMANO", 1.0),
             sabe: sabe.clone(),
@@ -2481,11 +2480,16 @@ async fn la_cartera_entera_contra_el_libro_grabado() {
             )
             .unwrap(),
             pierde: del_entorno("TG_CARTERA_BOLSA_PIERDE", 0.09),
+            suelta: numero("TG_CARTERA_BOLSA_SUELTA"),
             dolares: std::env::var("TG_CARTERA_BOLSA_SEMANA_DOLARES")
                 .ok()
                 .map(|x| x.parse().unwrap()),
             delante: del_entorno("TG_CARTERA_BOLSA_DELANTE", 0) == 1,
             contratos: std::env::var("TG_CARTERA_BOLSA_CONTRATOS")
+                .ok()
+                .map(|x| x.parse().unwrap()),
+            entre_todos: numero("TG_CARTERA_TOPE"),
+            juntos: std::env::var("TG_CARTERA_BOLSA_JUNTOS")
                 .ok()
                 .map(|x| x.parse().unwrap()),
             quita: lista(&std::env::var("TG_CARTERA_BOLSA_QUITA").unwrap_or_default()).unwrap(),
@@ -2863,7 +2867,8 @@ pub(super) mod pruebas_cola {
             let reloj = Peticion::privada(
                 Metodo::Post,
                 "/fapi/v1/countdownCancelAll",
-                "symbol=X&countdownTime=500".into(),
+                // Después de que salte la parada: si vence antes, se la lleva
+                "symbol=X&countdownTime=2500".into(),
             )
             .unwrap();
             b.auxiliar("X", reloj).await.unwrap();
@@ -2969,16 +2974,19 @@ pub(super) mod pruebas_cola {
             },
         );
         e.vivas.insert(1);
-        e.medidas.relojes.insert(0, 1_000);
+        e.medidas.relojes.insert(0, 2_000);
         b.protege(&mut e);
         assert!(e.ordenes[&1].viva);
         assert_eq!(e.posiciones[0].0, 1.);
         e.segundo = 1;
         e.marcas[0] = 95.;
         b.protege(&mut e);
+        assert!(e.ordenes[&1].viva);
+        assert_eq!(e.posiciones[0].0, 0.);
+        e.segundo = 2;
+        b.protege(&mut e);
         assert!(!e.ordenes[&1].viva);
         assert_eq!(e.ordenes[&1].llenado, 0.);
-        assert_eq!(e.posiciones[0].0, 0.);
         assert_eq!(
             b.paradas.as_ref().unwrap().lock().unwrap()[0]["algoStatus"],
             "TRIGGERED"

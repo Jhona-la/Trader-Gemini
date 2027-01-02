@@ -172,6 +172,9 @@ pub struct Configuracion<'a> {
     pub cada_precio: bool,
     /// La parte de la cuenta que se puede llevar ese salto, de 0,01 a 0,2. Si no se dice, 0,09.
     pub pierde_bolsa: Option<f64>,
+    /// Con la bolsa cerrada, la parte de la cuenta que se puede llevar en una hora que todo se mueva a la vez, de 0,02 a 0,2.
+    /// Lo que se lleva de más a un lado se suelta cruzando el libro antes de que quite tanto. Hace falta `en_uno`.
+    pub suelta_bolsa: Option<f64>,
     /// Entre semana, lo más que se pone en un contrato de bolsa, en dólares, de 10 en adelante. Hace falta `en_uno`.
     pub dolares_semana: Option<f64>,
     /// Entre semana, las órdenes de los contratos de bolsa se ponen un escalón por delante del mejor precio si hay sitio.
@@ -179,6 +182,8 @@ pub struct Configuracion<'a> {
     /// En cuántos contratos de bolsa se tienen órdenes a la vez, de 10 a 40. Si no se dice, los que deja Binance según cada
     /// cuánto se decide.
     pub contratos_bolsa: Option<usize>,
+    /// En cuántos contratos de bolsa se tiene posición a la vez, de 10 a 49. Si no se dice, en los que haga falta.
+    pub juntos_bolsa: Option<usize>,
     /// Los contratos de bolsa que no se operan en esta corrida, separados por comas.
     pub quita_bolsa: Option<&'a str>,
     /// Los contratos de bolsa en los que no se abre con la bolsa abierta, porque ahí no pagan, separados por comas.
@@ -223,9 +228,11 @@ impl Default for Configuracion<'_> {
             en_uno: None,
             cada_precio: false,
             pierde_bolsa: None,
+            suelta_bolsa: None,
             dolares_semana: None,
             delante_bolsa: false,
             contratos_bolsa: None,
+            juntos_bolsa: None,
             quita_bolsa: None,
             quita_semana: None,
             repartidor: None,
@@ -284,6 +291,26 @@ impl Configuracion<'_> {
         {
             return Err("un salto se puede llevar de 0,01 a 0,2 de la cuenta, y sólo si cada contrato lleva lo suyo".into());
         }
+        if (self.suelta_bolsa).is_some_and(|x| self.en_uno.is_none() || !(0.02..=0.2).contains(&x))
+        {
+            return Err("si todo se mueve a la vez se suelta con 0,02 a 0,2 de la cuenta, y sólo si cada contrato lleva lo suyo".into());
+        }
+        if self.repartidor.is_some_and(|r| r.a_la_vez())
+            && (self.suelta_bolsa.is_none() || self.aprendido.is_none())
+        {
+            return Err(
+                "la regla mira a todos a la vez, y eso necesita soltar lo que sobra y lo aprendido"
+                    .into(),
+            );
+        }
+        if self.repartidor.is_some_and(|r| r.mira_lo_que_cuesta())
+            && !self.semana.is_some_and(|s| s.sabe_lo_que_cuesta())
+        {
+            return Err(
+                "la regla mira lo que cuesta cada orden, y lo aprendido de entre semana no lo trae"
+                    .into(),
+            );
+        }
         if (self.dolares_semana)
             .is_some_and(|x| self.en_uno.is_none() || !x.is_finite() || x < 10.0)
         {
@@ -297,6 +324,9 @@ impl Configuracion<'_> {
         }
         if (self.contratos_bolsa).is_some_and(|n| !(10..=40).contains(&n)) {
             return Err("se tienen órdenes en 10 a 40 contratos de bolsa a la vez".into());
+        }
+        if (self.juntos_bolsa).is_some_and(|n| !(10..=49).contains(&n)) {
+            return Err("se tiene posición en 10 a 49 contratos de bolsa a la vez".into());
         }
         if self.recoge > 60 {
             return Err("se empieza a recoger una hora antes como mucho".into());
@@ -368,9 +398,12 @@ fn ajustes(config: &Configuracion<'_>) -> Resultado<cerrada::Ajustes> {
         cada_semana: ritmo(config.cada_semana)?,
         en_uno: config.en_uno,
         pierde: config.pierde_bolsa.unwrap_or(QUITA),
+        suelta: config.suelta_bolsa,
         dolares: config.dolares_semana,
         delante: config.delante_bolsa,
         contratos: config.contratos_bolsa,
+        juntos: config.juntos_bolsa,
+        entre_todos: config.tope,
         quita: config.quita_bolsa.map_or(Ok(BTreeSet::new()), lista)?,
         quita_semana: match config.repartidor {
             Some(r) => r.quita.clone(),
@@ -505,6 +538,10 @@ trait Bolsa: Send + Sync + 'static {
     }
     fn libros_ahora(&self) -> Option<(Value, bool)> {
         None
+    }
+    /// Pone en cada contrato esa palanca.
+    fn sube_palancas(&self, _: Mapa<u8>) -> impl Future<Output = ()> + Send {
+        async {}
     }
     fn seguir_libros(&self, _: &oido::Canal, _: &[String]) {}
     fn escuchar(self: Arc<Self>, _: oido::Emisor) -> impl Future<Output = ()> + Send {
@@ -997,6 +1034,8 @@ struct Objetivo {
     saltos: Mapa<f64>,
     /// A qué distancia del precio medio se vende con ganancia lo que se lleva de cada uno.
     gana: Mapa<f64>,
+    /// Los que bajan hasta su peso ya, cruzando el libro.
+    ya: BTreeSet<String>,
     /// Los dólares que se cogen ya del otro lado del libro, de los que entran y prometen tanto que no esperan, y lo que se puede
     /// pagar de más que esperando.
     coge: Mapa<(f64, f64)>,
@@ -1052,7 +1091,7 @@ impl Objetivo {
         let Some(v) = &mut self.vivo else { return };
         match v.pesos_de_ahora(mirada, ahora, cuenta, reglas, memoria) {
             Ok(q) => {
-                (self.pesos, self.gana, self.coge) = (q.pesos, q.gana, q.coge);
+                (self.pesos, self.gana, self.ya, self.coge) = (q.pesos, q.gana, q.ya, q.coge);
                 v.mirado = ahora;
             }
             Err(e) => {
@@ -2181,6 +2220,22 @@ impl Ronda {
         }
     }
 
+    /// Lo que sobra de éstos sale ahora, sin esperar en el libro. Va después de [`Ronda::mueve`].
+    fn suelta_ya(&mut self, ya: &BTreeSet<String>) {
+        for (i, s) in self
+            .nombres
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| ya.contains(*s))
+        {
+            println!(
+                "BOLSA SALE YA {s}: de {} a {}",
+                self.mesa.posicion(i),
+                self.mesa.ya(i)
+            );
+        }
+    }
+
     /// Lo que no espera en el libro, si no se le ha `dicha` ya a la mesa en esta decisión. Va después de [`Ronda::mueve_con`].
     fn coge_una_vez(&mut self, o: &Objetivo, dicha: &mut Option<u64>) {
         let esta = o.vivo.as_ref().map(|v| v.mirado);
@@ -2319,6 +2374,10 @@ struct Pedido {
 }
 
 impl Pedido {
+    fn abre_a(&self) -> Option<Lado> {
+        self.esperado.map(|(lado, _)| lado)
+    }
+
     fn no_abre(&self) -> bool {
         if self.metodo == Metodo::Put {
             return self.cambio.is_some_and(|(_, cierre)| cierre);
@@ -3387,15 +3446,20 @@ impl Testnet {
         let Some((antes, x)) = baja else {
             return Ok(());
         };
-        let contrato = self.en_usdc()?.contrato(simbolo);
-        let consulta = format!("symbol={}&leverage={x}", codificar(&contrato));
-        let pide = Peticion::privada(Metodo::Post, APALANCAMIENTO, consulta)?;
-        if let Err(e) = self.leer(pide).await {
+        let puesta = self.pone_apalancamiento(simbolo, x).await;
+        if puesta.is_err() {
             if let Ok(mut b) = self.apalancamientos.lock() {
                 repite_escalon(&mut b, simbolo, antes, x);
             }
-            return Err(e);
         }
+        puesta
+    }
+
+    async fn pone_apalancamiento(&self, simbolo: &str, x: u8) -> Resultado<()> {
+        let contrato = self.en_usdc()?.contrato(simbolo);
+        let consulta = format!("symbol={}&leverage={x}", codificar(&contrato));
+        self.leer(Peticion::privada(Metodo::Post, APALANCAMIENTO, consulta)?)
+            .await?;
         println!("APALANCAMIENTO {simbolo} {x}");
         Ok(())
     }
@@ -3655,6 +3719,15 @@ impl Bolsa for Testnet {
         let (mut v, falta) = self.canal()?.filas_locales(None, true)?;
         self.en_usdc().ok()?.traducir(&mut v, |_| Ok(false)).ok()?;
         Some((v, falta))
+    }
+
+    async fn sube_palancas(&self, faltan: Mapa<u8>) {
+        for (s, x) in faltan {
+            match self.pone_apalancamiento(&s, x).await {
+                Ok(()) => _ = oido::abre(&self.apalancamientos).insert(s, x),
+                Err(e) => eprintln!("{s}: se queda con la palanca que tiene: {e}"),
+            }
+        }
     }
 
     fn seguir_libros(&self, c: &oido::Canal, ronda: &[String]) {
@@ -5210,7 +5283,9 @@ impl Motor {
                     .is_some_and(|c| c.vetada || (c.minuto >= ahora / MINUTO_MS && c.usados >= 5));
             let lleno = salida.len() == cupo
                 || frenada
-                || !p.no_abre() && comun.oscuras.is_some() && !self.registro.con_reloj(&p.simbolo);
+                || !p.no_abre()
+                    && comun.oscuras.is_some()
+                    && !self.registro.con_reloj(&p.simbolo, p.abre_a(), ahora);
             #[cfg(test)]
             if comun.medir_simulacion && lleno && salida.len() < cupo && !frenada && !p.no_abre() {
                 comun.vetos_simulados[4] += 1;
@@ -5434,6 +5509,7 @@ impl Motor {
         if self.indice == 1 {
             if let (Some(v), Some(c)) = (objetivo.and_then(|o| o.vivo.as_ref()), cuenta) {
                 let mut comun = oido::abre(&self.comun);
+                comun.monedas = v.ajustes.repartidor.as_ref().map_or(0.0, |r| r.monedas);
                 if comun.tope.is_some() {
                     comun.lados = LimiteLados::de(v, c);
                 }
@@ -5580,6 +5656,7 @@ impl Motor {
                                 let (capital, abre) = (o.dinero(c), o.abre(ahora));
                                 r.mueve_con(&o.pesos, capital * self.tamano, abre, o.vivo.as_ref());
                                 r.espera_ganar(&o.gana);
+                                r.suelta_ya(&o.ya);
                                 r.coge_una_vez(o, &mut self.dicha);
                             }
                             self.ronda = Some(r);
@@ -5594,6 +5671,11 @@ impl Motor {
         }
         if cuenta.is_some_and(|c| c.frena(0.0, ahora)) {
             if let Some(r) = self.ronda.as_mut().filter(|r| r.bolsa) {
+                r.mesa.solo_reducir();
+            }
+        }
+        if cuenta.is_some_and(|c| c.patrimonio < oido::abre(&self.comun).monedas) {
+            if let Some(r) = self.ronda.as_mut().filter(|r| !r.bolsa) {
                 r.mesa.solo_reducir();
             }
         }
@@ -5960,6 +6042,7 @@ pub async fn ejecutar(
             .ok_or("A_OSCURAS necesita TOPE para compartir reservas y marcas")?;
         oido::abre(&b.estado_api).oscuras = Some(veces);
     }
+    oido::abre(&b.estado_api).monedas = config.repartidor.map_or(0.0, |r| r.monedas);
     if config.tope.is_some() {
         let mut comun = oido::abre(&b.estado_api);
         comun.fotos = vec![Cuenta::default(); 1 + usize::from(config.bolsa)];
@@ -6105,6 +6188,17 @@ pub async fn ejecutar(
             "BOLSA EN UNO {x} PIERDE {}: cada contrato, lo suyo",
             ajustes.pierde
         );
+    }
+    if let Some(x) = ajustes.suelta {
+        println!(
+            "BOLSA SUELTA {x}: si todo se mueve a la vez, lo que sobra a un lado sale cruzando"
+        );
+    }
+    if let Some(n) = ajustes.juntos {
+        println!("BOLSA JUNTOS {n}: con posición en tantos contratos, no entra en otro");
+    }
+    if let Some(x) = ajustes.entre_todos {
+        println!("BOLSA TOPE {x}: lo más que se lleva entre todos, aunque quede margen");
     }
     if !ajustes.quita.is_empty() {
         println!("BOLSA SIN {:?}", ajustes.quita);
@@ -6384,6 +6478,8 @@ async fn vigilar<B: Bolsa>(
     let mut contar = Instant::now();
     let mut tramos = Arc::default();
     let mut apuntes = JoinSet::<Resultado<()>>::new();
+    // A cada contrato, una vez por hora
+    let (mut palancas, mut pedidas) = (JoinSet::new(), BTreeSet::new());
     let detalle = (config.estado).with_file_name(if receta.es_bolsa() {
         "detalle_bolsa.jsonl"
     } else {
@@ -6734,6 +6830,7 @@ async fn vigilar<B: Bolsa>(
         let avanza = reloj.observar(t);
         if hora_valida && avanza && reloj.nuevo_corte(t).is_some() {
             pedir_tramos = Some(Instant::now());
+            pedidas.clear();
             objetivo = None;
             contar = Instant::now(); // la cuenta con la que se abre el reparto
             revisar = Instant::now();
@@ -7029,6 +7126,15 @@ async fn vigilar<B: Bolsa>(
             }
         }
         let vivo = objetivo.as_ref().and_then(|o| o.vivo.as_ref());
+        let _ = palancas.try_join_next();
+        if let (Some(v), Some(c), false) = (vivo, &cuenta, parar) {
+            let mut faltan = v.les_falta_palanca(c);
+            faltan.retain(|s, _| palancas.is_empty() && pedidas.insert(s.clone()));
+            if !faltan.is_empty() {
+                let bolsa = Arc::clone(&b);
+                palancas.spawn(async move { bolsa.sube_palancas(faltan).await });
+            }
+        }
         let activo = por_precio.filter(|_| vivo.is_some_and(cerrada::Vivo::abierta));
         let extra = despierta && !toca && confiable && vivo.is_some_and(|v| aviso.turno(v, ahora));
         aviso.pendiente &= !despierta;
@@ -7092,6 +7198,7 @@ async fn vigilar<B: Bolsa>(
                 }
                 r.mueve_con(&o.pesos, capital * motor.tamano, abre, o.vivo.as_ref());
                 r.espera_ganar(&o.gana);
+                r.suelta_ya(&o.ya);
                 r.coge_una_vez(o, &mut motor.dicha);
                 metas = va;
             }
@@ -7305,16 +7412,10 @@ impl<B: Bolsa> Camino<'_, B> {
             let libro = self.libros.get(&p.simbolo).copied();
             let marcas = [self.precio, Some(decision), None, None, None];
             let comun = compartido.clone();
-            let reloj = if exigir_reloj {
-                motor
-                    .registro
-                    .diario
-                    .seguros
-                    .get(&p.simbolo)
-                    .and_then(|a| a.vence_reloj)
-            } else {
-                None
-            };
+            let suyo = motor.registro.diario.seguros.get(&p.simbolo);
+            let suyo = suyo.filter(|_| exigir_reloj);
+            let cubierta = suyo.is_some_and(|a| a.cubre(p.abre_a(), ahora));
+            let reloj = suyo.and_then(|a| a.vence_reloj);
             let alto = (!p.no_abre()).then(|| self.config.alto.to_owned());
             self.envios.spawn(RED.scope(marcas.into(), async move {
                 let parado = alto.is_some_and(|ruta| ruta.exists());
@@ -7323,7 +7424,7 @@ impl<B: Bolsa> Camino<'_, B> {
                     .is_none_or(|c| oido::abre(c).respalda(&p, bolsa.ahora()));
                 let t = bolsa.ahora();
                 let vigente = p.no_abre()
-                    || (!exigir_reloj || parada::margen(reloj))
+                    || (!exigir_reloj || cubierta || parada::margen(reloj))
                         && !parado
                         && hasta.is_none_or(|h| t < h)
                         && (!bolsa_horaria || t / MINUTO_MS == ahora / MINUTO_MS);
@@ -8917,6 +9018,52 @@ mod pruebas {
             assert_eq!(a.en_uno.is_some(), en_uno.is_some());
             assert_eq!(a.pierde, pierde_bolsa.unwrap_or(0.09));
         }
+        // Soltar lo que sobra, sólo si cada uno lleva lo suyo. Mirarlos todos a la vez, además, con eso y con lo aprendido
+        let sabe = cerrada::pruebas::nada_vuelve();
+        let regla = |cierres: &str| {
+            let archivo = format!(r#"{{"reglas": [{{}}], "cierres": [{cierres}]}}"#);
+            Arc::new(Repartidor::lee(archivo.as_bytes()).unwrap())
+        };
+        let (una, todos) = (
+            regla(r#"{"margen": 0.2}"#),
+            regla(r#"{}, {"desde": 9, "aversion": 12}"#),
+        );
+        for (en_uno, suelta_bolsa, repartidor, sabe, vale) in [
+            (Some(1.12), Some(0.05), None, None, true),
+            (Some(1.12), None, Some(&una), None, true),
+            (Some(1.12), Some(0.05), Some(&todos), Some(&sabe), true),
+            (Some(1.12), Some(0.05), Some(&todos), None, false),
+            (Some(1.12), None, Some(&todos), Some(&sabe), false),
+            (None, Some(0.05), None, None, false),
+            (Some(1.12), Some(0.019), None, None, false),
+            (Some(1.12), Some(0.21), None, None, false),
+            (Some(1.12), Some(f64::NAN), None, None, false),
+        ] {
+            let c = Configuracion {
+                en_uno,
+                suelta_bolsa,
+                repartidor,
+                aprendido: sabe,
+                ..Default::default()
+            };
+            let dice = format!("{en_uno:?} {suelta_bolsa:?} {}", repartidor.is_some());
+            assert_eq!(c.comprobar().is_ok(), vale, "{dice}");
+            let llega = ajustes(&c).unwrap().suelta;
+            assert_eq!(llega.map(f64::to_bits), suelta_bolsa.map(f64::to_bits));
+        }
+        // Lo que cuesta cada orden, sólo si lo aprendido de entre semana lo trae
+        let mira = br#"{"reglas": [{}, {"desde": 9, "aversion": 25, "coste": 0.5}]}"#;
+        let mira = Arc::new(Repartidor::lee(mira).unwrap());
+        let (sin, con) = (abierta::pruebas::sabe(), abierta::pruebas::sabe_del_sitio());
+        for (semana, vale) in [(None, false), (Some(&sin), false), (Some(&con), true)] {
+            let c = Configuracion {
+                en_uno: Some(1.12),
+                repartidor: Some(&mira),
+                semana,
+                ..Default::default()
+            };
+            assert_eq!(c.comprobar().is_ok(), vale);
+        }
         for (en_uno, dolares_semana, vale) in [
             (Some(1.12), Some(10.0), true),
             (Some(1.12), Some(100.0), true),
@@ -9592,6 +9739,36 @@ mod pruebas {
                     .is_err(),
                 "{b}"
             );
+        }
+    }
+
+    /// Con menos dinero del que dice la regla, los modelos de monedas no abren y sueltan lo que lleven. Los de bolsa no se enteran.
+    #[test]
+    fn con_poco_dinero_las_monedas_solo_sueltan() {
+        for (desde, hay, abre) in [
+            (0., 999.9, true),
+            (1000., 999.9, false),
+            (1000., 1000., true),
+        ] {
+            for (mut o, afecta) in [(objetivo(), true), (de_bolsa(objetivo().pesos), false)] {
+                let mut m = motor();
+                oido::abre(&m.comun).monedas = desde;
+                let pide = |m: &mut Motor, o: &Objetivo, posicion| {
+                    let p = paso(m, T, &cuenta(posicion, hay), Some(o));
+                    p.iter().map(Pedido::no_abre).collect::<Vec<_>>()
+                };
+                let abren = pide(&mut m, &o, 0.);
+                assert_eq!(
+                    abren.contains(&false),
+                    abre || !afecta,
+                    "{desde} {hay} {afecta}"
+                );
+                // Lo que ya se llevaba y no se quiere sale igual
+                let mut m = motor();
+                oido::abre(&m.comun).monedas = desde;
+                o.pesos.get_mut(S).unwrap().0 = 0.;
+                assert_eq!(pide(&mut m, &o, 5.), [true], "{desde} {hay} {afecta}");
+            }
         }
     }
 
@@ -10820,6 +10997,31 @@ mod pruebas {
         let consulta = "symbol=X&leverage=5".to_owned();
         let p = Peticion::privada(Metodo::Post, APALANCAMIENTO, consulta).unwrap();
         assert_eq!((p.origen(), p.coste.ordenes), (TESTNET, 0));
+    }
+
+    /// El caso que debe fallar: dar por puesta la palanca que Binance no quiso, o dejar a los demás sin la suya.
+    #[tokio::test]
+    async fn se_apunta_la_palanca_que_binance_acepta() {
+        let mut bolsa = Testnet::nueva("simulada", "simulado").unwrap();
+        let catalogo = json!({"symbols": [{"symbol": "X"}, {"symbol": "Y"}, {"symbol": "Z"}]});
+        let en_usdc = contrato::EnUsdc::del_catalogo(&catalogo, false).unwrap();
+        assert!(bolsa.en_usdc.set(en_usdc).is_ok());
+        let contesta = |r| (Metodo::Post, APALANCAMIENTO, r);
+        bolsa.respuestas = Some(Mutex::new(
+            [
+                contesta(Ok(r#"{"leverage":50}"#.into())),
+                contesta(Err("sin turno".into())),
+                contesta(Ok(r#"{"leverage":75}"#.into())),
+            ]
+            .into(),
+        ));
+        let tenia = ["X", "Y", "Z"].map(|s| (s.to_owned(), 20));
+        *oido::abre(&bolsa.apalancamientos) = tenia.into();
+        let faltan = [("X", 50), ("Y", 50), ("Z", 75)].map(|(s, x)| (s.to_owned(), x));
+        bolsa.sube_palancas(faltan.into()).await;
+        let queda = oido::abre(&bolsa.apalancamientos).clone();
+        assert_eq!([queda["X"], queda["Y"], queda["Z"]], [50, 20, 75]);
+        assert!(oido::abre(bolsa.respuestas.as_ref().unwrap()).is_empty());
     }
 
     /// Rechazada una vez tras otra, descansa el doble cada vez, hasta 32 minutos. Una que entra lo borra.

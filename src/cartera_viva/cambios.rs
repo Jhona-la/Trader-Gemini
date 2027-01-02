@@ -213,6 +213,7 @@ impl Cambios {
             cada_semana: c.cada_semana,
             delante_bolsa: c.delante_bolsa,
             contratos_bolsa: c.contratos_bolsa,
+            juntos_bolsa: c.juntos_bolsa,
             ..Default::default()
         };
         let l = Lector {

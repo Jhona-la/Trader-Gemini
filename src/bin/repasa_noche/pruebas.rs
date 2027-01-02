@@ -1638,7 +1638,8 @@ fn el_tope_y_lo_que_queda_a_oscuras_mandan_en_el_repaso() -> Resultado<()> {
             c["entorno"][format!("TG_CARTERA_{k}")] = json!(v);
         }
         guarda_json(&configuracion, &c)?;
-        let carpeta = raiz.join(format!("tope-{}", entorno.len()));
+        let nombre: String = entorno.iter().map(|(k, v)| format!("-{k}{v}")).collect();
+        let carpeta = raiz.join(format!("tope{nombre}"));
         let mut p = mercado::Publicos::nuevos(&carpeta);
         p.inventados = true;
         let t = Trabajo {
@@ -1660,5 +1661,15 @@ fn el_tope_y_lo_que_queda_a_oscuras_mandan_en_el_repaso() -> Resultado<()> {
         libre > 0. && con_tope > 0.8 * libre && a_oscuras == 0.,
         "{libre} {con_tope} {a_oscuras}"
     );
+    // Lo que se suelta cruzando y los contratos a la vez también llegan: con un valor que el motor no admite, lo dice él
+    let suelta = opera(&[("BOLSA_SUELTA", "0.05"), ("BOLSA_JUNTOS", "10")])?;
+    assert!(suelta > 0.);
+    for (clave, valor, dice) in [
+        ("BOLSA_SUELTA", "0.5", "0,02 a 0,2"),
+        ("BOLSA_JUNTOS", "1", "10 a 49"),
+    ] {
+        let e = opera(&[(clave, valor)]).unwrap_err().to_string();
+        assert!(e.contains(dice), "{clave}: {e}");
+    }
     Ok(())
 }

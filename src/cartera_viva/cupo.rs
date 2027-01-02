@@ -22,6 +22,8 @@ pub(super) struct Estado {
     #[cfg(test)]
     pub(super) vetos_simulados: [u64; 6],
     pub(super) lados: Option<LimiteLados>,
+    /// Los dólares desde los que abren los modelos de monedas, según el archivo de la regla.
+    pub(super) monedas: f64,
     /// Un motor vio la cuenta por debajo del suelo: vale para los dos.
     pub(super) agotada: bool,
     pub(super) sentidos: Mapa<f64>,

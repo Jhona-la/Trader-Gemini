@@ -1,0 +1,19 @@
+[package]
+name = "examen-semana"
+version = "0.1.0"
+edition = "2021"
+description = "Pasa por el programa de la cartera cada día que apuntó graba_bolsa.exe, y escribe lo que habría ganado"
+
+[workspace]
+resolver = "2"
+
+[dependencies]
+chrono = "0.4"
+flate2 = "=1.1.9"
+hex = "0.4"
+reqwest = { version = "0.11", features = ["blocking", "rustls-tls"], default-features = false }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+sysinfo = "0.39.6"
+zip = "0.6"

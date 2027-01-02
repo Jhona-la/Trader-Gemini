@@ -15,13 +15,15 @@
 //! [`Dia::pesos`] le suma los minutos de los dos últimos días, y se puede llamar tantas veces como se quiera.
 
 use crate::bolsa_cerrada::{
-    cambios, con_todos, con_tope, cuentas, en_nueva_york, media_sesion, reparto, Contado, Dentro,
-    Reparto, Serie, ANTES, DIA_MS, HORAS, MINUTO_MS, ORDEN, SALTO,
+    cambios, con_todos, con_tope, cuentas, en_nueva_york, juntos, media_sesion, reparto, Contado,
+    Dentro, Reparto, Serie, ANTES, DIA_MS, HORAS, MINUTO_MS, ORDEN, SALTO,
 };
 use crate::bosque::{Bosque, Lector};
 
 mod en_vivo;
+mod junta;
 pub use en_vivo::EnVivo;
+pub use junta::{Espera, Vista};
 
 /// Lo que tiene que esperarse de uno, en puntos básicos, para entrar, y lo que tiene que ir en contra para salir.
 pub const ENTRA: f64 = 6.0;
@@ -34,10 +36,12 @@ const NEGOCIA: std::ops::Range<u64> = 9 * 60..16 * 60;
 pub fn negocia(ms: u64) -> bool {
     NEGOCIA.contains(&en_nueva_york(ms))
 }
-/// ¿Está abierta Nueva York, o abre dentro de esos minutos? Suena la campana a las nueve y media.
-pub fn por_abrir(ms: u64, antes: u64) -> bool {
-    const ABRE: u64 = 9 * 60 + 30;
-    (ABRE - antes.min(ABRE)..NEGOCIA.end).contains(&en_nueva_york(ms))
+/// Desde que suena la campana, a las nueve y media, los minutos que pasan hasta que cierra.
+pub const ABIERTA: u64 = 390;
+/// ¿Abre Nueva York dentro de `antes` minutos, o hace menos de `tras` que abrió? Cuando cierra ya no cuenta.
+pub fn por_abrir(ms: u64, antes: u64, tras: u64) -> bool {
+    let abre = NEGOCIA.end - ABIERTA;
+    (abre - antes.min(abre)..abre + tras.min(ABIERTA)).contains(&en_nueva_york(ms))
 }
 /// ¿Está abierta Nueva York desde hace hora y media, y falta más de una hora para que cierre? De once a tres. Al abrir y al cerrar
 /// los precios van a donde manda otra gente. Los días que cierra a la una, a ninguna hora.
@@ -108,6 +112,8 @@ pub struct Dia {
     filtro: Vec<f64>,
     /// Lo que pesa en la memoria larga lo de hace cero, uno, dos… minutos.
     larga: Vec<f64>,
+    /// Cuánto se mueven a la vez, por filas.
+    juntos: Vec<f32>,
 }
 
 /// Lo que se sabe al acabar la última vela de `series`. `None` si no hay contratos bastantes.
@@ -124,6 +130,7 @@ pub fn dia(series: &[Serie]) -> Option<Dia> {
         contratos,
         filtro,
         larga: larga(),
+        juntos: junta::encoge(juntos(&dentro), dentro.len()),
     })
 }
 
@@ -173,6 +180,11 @@ impl Aprendido {
         })
     }
 
+    /// ¿Aprendió también lo que gana una orden cuando se llena?
+    pub fn sabe_lo_que_cuesta(&self) -> bool {
+        self.sitio.is_some()
+    }
+
     /// Lo que se espera que suba un contrato en cada plazo, en puntos básicos. `mueve`, lo que se mueve en un minuto normal, en
     /// lo mismo.
     fn notas(&self, x: &[f64; MEDIDAS], mueve: f64) -> [f64; PLAZOS.len()] {
@@ -181,14 +193,32 @@ impl Aprendido {
 
     /// La nota del que tiene estas medidas. `noticia`, los minutos que hace de la última, si la hay.
     fn nota(&self, x: &[f64; MEDIDAS], mueve: f64, noticia: Option<usize>) -> Nota {
+        self.nota_y_hora(x, mueve, noticia).0
+    }
+
+    /// La nota, y lo que se espera que suba en la hora que viene, en puntos básicos.
+    fn nota_y_hora(&self, x: &[f64; MEDIDAS], mueve: f64, noticia: Option<usize>) -> (Nota, f64) {
         let plazos = self.notas(x, mueve);
         let puntos: f64 = plazos.iter().sum();
-        match noticia {
+        let nota = match noticia {
             Some(hace) => Nota::Noticia(puntos, hace),
             None if puntos.abs() > ENTRA => (self.vale(x, mueve, plazos))
                 .map_or(Nota::Puntos(puntos), |vale| Nota::Sitio(puntos, vale)),
             None => Nota::Puntos(puntos),
-        }
+        };
+        (nota, junta::en_una_hora(plazos))
+    }
+
+    /// Lo que cuesta de verdad comprar uno, y venderlo, en puntos básicos y sin la comisión. Al que ya lo lleva, la nota de un
+    /// cuarto de hora le llega entera. Al que espera a comprarlo, no: su orden se llena cuando el precio viene hacia ella. Lo que
+    /// cuesta es la diferencia. `NaN` si este archivo no lo aprendió.
+    fn cuestan(&self, x: &[f64; MEDIDAS], mueve: f64) -> [f64; 2] {
+        let Some([llena, _]) = &self.sitio else {
+            return [f64::NAN; 2];
+        };
+        let [corta, _] = self.notas(x, mueve);
+        [1.0, -1.0]
+            .map(|lado| lado * corta - llena.nota(&de_lado(x, lado)) * mueve * PLAZOS[0].sqrt())
     }
 
     /// Lo que vale darle el sitio al que tiene estas `notas`: lo que gana su orden si se llena, en puntos básicos y sumando lo
@@ -198,13 +228,17 @@ impl Aprendido {
         let nota: f64 = notas.iter().sum();
         let lado = nota.signum();
         let mut suyo = [0.0; CON_NOTAS];
-        for (j, (suyo, x)) in suyo.iter_mut().zip(x).enumerate() {
-            *suyo = if SIN_LADO.contains(&j) { *x } else { lado * x };
-        }
+        suyo[..MEDIDAS].copy_from_slice(&de_lado(x, lado));
         suyo[MEDIDAS] = nota.abs();
         (suyo[MEDIDAS + 1..].iter_mut().zip(notas)).for_each(|(suyo, n)| *suyo = lado * n);
         Some(llena.nota(&suyo[..MEDIDAS]) * mueve * PLAZOS[0].sqrt() + sale.nota(&suyo))
     }
+}
+
+/// Las medidas de uno, vistas para comprarlo o, con `lado` negativo, para venderlo.
+fn de_lado(x: &[f64; MEDIDAS], lado: f64) -> [f64; MEDIDAS] {
+    let signo = |j| if SIN_LADO.contains(&j) { 1.0 } else { lado };
+    std::array::from_fn(|j| signo(j) * x[j])
 }
 
 /// Qué hacer con un contrato en un minuto.
@@ -701,14 +735,36 @@ impl Dia {
         ahora_ms: u64,
         sabe: &Aprendido,
     ) -> Option<Vec<Nota>> {
+        let todos = self.notas_y_espera(viejos, cerca, ahora_ms, sabe, false)?;
+        Some(todos.0)
+    }
+
+    /// Las notas, y lo que se espera de cada uno en la hora que viene. Con `cuestan`, también lo que cuesta de verdad comprarlo y
+    /// venderlo, si `sabe` lo aprendió.
+    pub fn notas_y_espera(
+        &self,
+        viejos: &Viejos,
+        cerca: impl Fn(usize) -> Option<Cerca>,
+        ahora_ms: u64,
+        sabe: &Aprendido,
+        cuestan: bool,
+    ) -> Option<(Vec<Nota>, Vec<Espera>)> {
         let mut notas = vec![Nota::NoSeSabe; self.series];
+        let mut espera = vec![Espera::NADA; self.series];
         for (c, x) in (self.contratos.iter()).zip(self.medidas(viejos, cerca, ahora_ms)?) {
-            notas[c.i] = match x {
-                Ok((x, noticia)) => sabe.nota(&x, c.desvio / 60f64.sqrt() * 1e4, noticia),
-                Err(nota) => nota,
-            };
+            match x {
+                Ok((x, noticia)) => {
+                    let mueve = c.desvio / 60f64.sqrt() * 1e4;
+                    let suyo = &mut espera[c.i];
+                    (notas[c.i], suyo.sube) = sabe.nota_y_hora(&x, mueve, noticia);
+                    if cuestan {
+                        suyo.cuesta = sabe.cuestan(&x, mueve);
+                    }
+                }
+                Err(nota) => notas[c.i] = nota,
+            }
         }
-        Some(notas)
+        Some((notas, espera))
     }
 
     /// Parte del capital que debe haber ahora en cada contrato, con su signo. `lleva`, `llega` y `tope`, como en
@@ -819,7 +875,7 @@ impl Dia {
         {
             return None;
         }
-        let abre = !por_abrir(ahora_ms, reparto.antes);
+        let abre = !por_abrir(ahora_ms, reparto.antes, ABIERTA);
         let tarde = reparto.con_ella.filter(|_| con_ella(ahora_ms));
         let vale =
             |c: &Contado| matches!(notas[c.i], Nota::Sitio(_, v) if tarde.is_some_and(|x| v > x));
@@ -932,6 +988,7 @@ mod pruebas {
     }
 
     mod en_vivo;
+    mod junta;
 
     const N: usize = 20;
     /// Lunes 14 de septiembre de 2026, 02:00 UTC.
@@ -956,7 +1013,13 @@ mod pruebas {
                 .map(|k| if k % (N + 1) == 0 { 1.0 } else { 0.0 })
                 .collect(),
             larga: larga(),
+            juntos: solos(N),
         }
+    }
+
+    /// Cada uno, a lo suyo.
+    fn solos(n: usize) -> Vec<f32> {
+        (0..n * n).map(|k| f32::from(k % (n + 1) == 0)).collect()
     }
 
     /// Un contrato minuto a minuto, con sus precios, del más viejo al de ahora.
@@ -1203,6 +1266,13 @@ mod pruebas {
         con_ella: None,
         inclina: DE_GOLPE,
         familias: Vec::new(),
+        suelta: None,
+        aversion: None,
+        sin_tope: false,
+        entre_todos: None,
+        garantia: crate::bolsa_cerrada::GARANTIA,
+        coste: 0.0,
+        palancas: Vec::new(),
     };
     const SUYO: f64 = 0.09 / 0.21 / 7.0;
 
@@ -1212,25 +1282,30 @@ mod pruebas {
     fn antes_de_que_abra_nueva_york_son_los_minutos_que_se_digan() {
         // 14 de septiembre y 14 de diciembre de 2026, a las 00:00 UTC
         for (dia, abre) in [(1_789_344_000_000, 810), (1_797_206_400_000, 870)] {
-            for (antes, minuto, espera) in [
-                (30, abre - 31, false),
-                (30, abre - 30, true),
-                (150, abre - 151, false),
-                (150, abre - 150, true),
-                (150, abre, true),
-                (150, abre + 389, true),
-                (150, abre + 390, false),
-                (570, abre - 571, false),
-                (570, abre - 570, true),
-                (9_999, abre - 571, false),
+            for (antes, tras, minuto, espera) in [
+                (30, 390, abre - 31, false),
+                (30, 390, abre - 30, true),
+                (150, 390, abre - 151, false),
+                (150, 390, abre - 150, true),
+                (150, 390, abre, true),
+                (150, 390, abre + 389, true),
+                (150, 390, abre + 390, false),
+                (150, 9_999, abre + 390, false),
+                (30, 120, abre + 119, true),
+                (30, 120, abre + 120, false),
+                (30, 0, abre - 1, true),
+                (30, 0, abre, false),
+                (570, 390, abre - 571, false),
+                (570, 390, abre - 570, true),
+                (9_999, 390, abre - 571, false),
             ] {
-                let hay = por_abrir(dia + minuto * MINUTO_MS, antes);
-                assert_eq!(hay, espera, "{dia} {antes} {minuto}");
+                let hay = por_abrir(dia + minuto * MINUTO_MS, antes, tras);
+                assert_eq!(hay, espera, "{dia} {antes} {tras} {minuto}");
             }
             // Con media hora es lo de siempre
             for minuto in 0..24 * 60 {
                 let t = dia + minuto * MINUTO_MS;
-                assert_eq!(por_abrir(t, 30), negocia(t), "{dia} {minuto}");
+                assert_eq!(por_abrir(t, 30, ABIERTA), negocia(t), "{dia} {minuto}");
             }
         }
     }
@@ -1981,6 +2056,7 @@ mod pruebas {
                 .map(|k| if k % (n + 1) == 0 { 1.0 } else { 0.1 })
                 .collect(),
             larga: larga(),
+            juntos: solos(n),
         };
         // Los minutos inventados acaban a la una de la madrugada
         let ahora = T - T % DIA_MS + (m[0].precio.len() as u64 - 1440) * MINUTO_MS;
@@ -2160,6 +2236,7 @@ mod pruebas {
                     .collect(),
                 filtro,
                 larga: larga(),
+                juntos: solos(m),
             };
             let min: Vec<_> = (0..m)
                 .map(|i| Minutos {

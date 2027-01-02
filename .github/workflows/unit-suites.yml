@@ -149,6 +149,8 @@ jobs:
           - proyecto: turbo_guardian
             # La biblioteca contiene las pruebas del guardián y del avisador.
             objetivos: --lib --bin turbo_guardian --bin avisa
+          - proyecto: examen_semana
+            objetivos: --bin examen-semana
     env:
       CARGO_BUILD_JOBS: '4'
       CARGO_INCREMENTAL: '0'

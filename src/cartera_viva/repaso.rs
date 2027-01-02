@@ -1,8 +1,8 @@
 //! Un cierre de la bolsa que ya pasó, vuelto a operar con la regla del programa y con todo lo que se negoció de verdad.
 //!
 //! Dice lo que tenía que haber ganado, y con eso se decide cuánto poner en el siguiente. Se decide cada quince segundos y la
-//! orden espera al mejor precio del libro. Se llena sólo si alguien opera más allá de ese precio, y nunca más de la décima
-//! parte de lo que se negoció hasta él: delante había otras. No habla con nadie ni toca ninguna cuenta.
+//! orden espera al mejor precio del libro, detrás de todas las que suele haber. Se llena con lo que se negocia a ese precio cuando
+//! le llega el turno, y con todo lo que lo pasa de largo. No habla con nadie ni toca ninguna cuenta.
 use super::abierta::Mirada;
 use super::cerrada::{
     catalogo, meta, vuelve_antes, Ajustes, Memoria, Quieren, Regla, Vivo, VISTOS_MS,
@@ -10,7 +10,10 @@ use super::cerrada::{
 use super::*;
 use risk_engine::tamano_cartera::BLOQUE;
 use std::io::Read;
-use strategy_core::bolsa_cerrada::{self as regla, foto, Foto, Vistos, HORAS};
+use strategy_core::{
+    bolsa_cerrada::{self as regla, foto, Foto, Vistos, HORAS},
+    cartera_junta::Ahora,
+};
 
 const CADA_MS: u64 = 15_000;
 /// Lo que tarda una orden en llegar al libro.
@@ -18,14 +21,41 @@ const TARDA_MS: u64 = 1_000;
 /// Al volver la bolsa se sale esperando en el libro durante una hora. Lo que quede entonces se cruza, y eso se paga.
 const SALE_MS: u64 = HORA_MS;
 const CRUZAR: f64 = 3.6e-4;
-const NOS_TOCA: f64 = 0.1;
-/// La palanca que deja Binance en casi todos, y la parte de lo puesto que tiene que haber siempre en la cuenta.
+/// Lo que suele haber en el mejor precio de un contrato, en dólares: esto, por lo que mueve en una hora elevado a dos tercios. Sale
+/// de los libros de 195 contratos, grabados el 27 y el 28 de diciembre de 2026. Es el doble de lo que hay: así las órdenes que se
+/// llenan ganan lo que con la cola de verdad o algo menos, y se llenan menos. El 1 de diciembre, que no se usó para sacarlo, igual.
+/// PALANCA_QUE_SALE_SOLA_20261228.md.
+const COLA: f64 = 0.226;
+/// La palanca que deja Binance en casi todos, y la parte de lo puesto que tiene que haber siempre en la cuenta. Es lo que se
+/// supone si no se dice otra cosa: [`Cierre::con_tramos`].
 const PALANCA: (u8, f64) = (10, 0.05);
+/// La parte de la cuenta que se puede llevar en una hora que todo se mueva a la vez: antes de eso, lo que sobra se suelta.
+pub const SUELTA: f64 = 0.05;
+/// En cuántos contratos como mucho se tiene posición a la vez. Binance se guarda dejar en sólo cerrar a quien tenga posición u orden
+/// en cincuenta o más.
+pub const JUNTOS: usize = 48;
 /// Las velas de una hora que trae cada contrato, hasta que cierra la bolsa.
 const DE_ANTES: usize = 337;
 const PASOS_POR_HORA: usize = (HORA_MS / CADA_MS) as usize;
-/// El golpe que ningún cierre ha traído: en lo que se queda el mercado, a las cuántas horas empieza a caer y cuántas tarda.
-const GOLPE: (f64, usize, f64) = (0.9, 20, 2.0);
+/// El golpe que ningún cierre ha traído: en lo que se queda el mercado, y a qué horas empieza y acaba de caer.
+const GOLPE: (f64, [usize; 2]) = (0.9, [14, 22]);
+/// Lo que le queda por caer tantos minutos antes de acabar, en partes del golpe. Es lo más que cayeron en ese rato 454 caídas de un
+/// diez por ciento en un día, de bitcoin y de ether entre 2018 y 2026: dos de cada tres, eso o menos. Con un golpe de cada 348 cierres
+/// ([`risk_engine::tamano_cartera`]), uno peor que éste viene menos de una vez en veinte años, que es lo que se acepta. Lo peor llega al
+/// final, como en ellas: a la mitad le faltaban menos de cuatro partes de diez. PALANCA_QUE_SALE_SOLA_20261228.md.
+const LE_QUEDA: [(f64, f64); 11] = [
+    (0.0, 0.0),
+    (1.0, 0.27),
+    (2.0, 0.31),
+    (5.0, 0.37),
+    (10.0, 0.43),
+    (15.0, 0.47),
+    (30.0, 0.55),
+    (60.0, 0.66),
+    (120.0, 0.76),
+    (240.0, 0.86),
+    (480.0, 1.0),
+];
 
 /// Lo que se negoció de golpe a un precio.
 struct Trato {
@@ -63,9 +93,11 @@ pub struct Cierre {
     cuenta: Cuenta,
 }
 
-/// Una manera de llevarlo: los dólares de la cuenta, las veces que se ponen entre todos y la parte de la cuenta que se puede
-/// llevar el peor salto de un contrato.
-pub type Manera = [f64; 3];
+/// Una manera de llevarlo: los dólares de la cuenta, las veces que se ponen entre todos, la parte de la cuenta que se puede
+/// llevar el peor salto de un contrato, y la aversión si se mira a todos a la vez. Entonces las veces son lo más que se pone. Con
+/// cero, el reparto de siempre. Lo último, la parte de la cuenta que ocupa la garantía si el total no tiene tope y cada contrato
+/// va con la palanca más alta que deja Binance. Con cero, sí lo tiene. Todas sueltan con [`SUELTA`].
+pub type Manera = [f64; 5];
 
 /// Lo más que se pone en un contrato, en partes de la cuenta, según lo que se puede llevar su peor salto.
 pub fn en_uno(quita: f64) -> f64 {
@@ -73,12 +105,16 @@ pub fn en_uno(quita: f64) -> f64 {
 }
 
 /// Cómo se operó un cierre: con cuántos dólares, las veces la cuenta que se ponían, lo más que se ponía en un contrato y lo que
-/// se podía llevar su peor salto si cada uno llevaba lo suyo, lo que cambiaba la regla del dinero que había y desde cuándo mandó
-/// cada una, entre qué momentos y con qué contratos.
+/// se podía llevar su peor salto si cada uno llevaba lo suyo, con cuánto se soltaba, lo que cambiaba la regla del dinero que había y
+/// desde cuándo mandó cada una, entre qué momentos y con qué contratos.
 pub struct Corrida {
     pub cuenta: f64,
     pub veces: f64,
     pub cada_uno: Option<[f64; 2]>,
+    pub suelta: Option<f64>,
+    pub juntos: Option<usize>,
+    /// Lo más que se ponía entre todos si la regla no lo decía.
+    pub entre_todos: Option<f64>,
     pub cierra: Vec<(u64, Cierra)>,
     /// La parte de la cuenta que ponía, y desde cuándo. Con cero no abría nada.
     pub pone: Vec<(u64, f64)>,
@@ -108,9 +144,18 @@ type Desde<'a, T> = &'a [(usize, T)];
 
 /// Por cuánto multiplica el golpe un precio de ese momento: `cae` es cuánto se mueve éste con todos.
 fn golpe(ms: u64, cae: f64) -> f64 {
-    let (queda, hora, dura) = GOLPE;
-    let va = (ms as f64 / HORA_MS as f64 - hora as f64) / dura;
-    (cae * queda.ln() * va.clamp(0.0, 1.0)).exp()
+    let (queda, [_, acaba]) = GOLPE;
+    let faltan = (acaba as f64 * HORA_MS as f64 - ms as f64) / 60_000.0;
+    let i = LE_QUEDA.partition_point(|x| x.0 < faltan);
+    let le_queda = match (i.checked_sub(1), LE_QUEDA.get(i)) {
+        (None, _) => 0.0,
+        (_, None) => 1.0,
+        (Some(j), Some((hasta, mas))) => {
+            let (desde, menos) = LE_QUEDA[j];
+            menos + (mas - menos) * (faltan - desde) / (hasta - desde)
+        }
+    };
+    (cae * queda.ln() * (1.0 - le_queda)).exp()
 }
 
 /// Lee números seguidos de un archivo.
@@ -186,6 +231,14 @@ impl Contrato {
         [cierre, dinero]
     }
 
+    /// Lo que suele tener delante una orden recién puesta, en dólares, según lo que se movió en la semana de antes.
+    fn cola(&self) -> f64 {
+        let dinero = &self.velas[1];
+        let semana = &dinero[dinero.len() - 168..];
+        let suma: f64 = semana.iter().filter(|x| x.is_finite()).sum();
+        COLA * (suma / semana.len() as f64).powf(2.0 / 3.0)
+    }
+
     /// Rejilla del catálogo, sin inferirla de operaciones futuras.
     fn escalon(&self) -> f64 {
         self.filtro.map_or(1.0 / self.decimales, |f| f.tick_size)
@@ -220,7 +273,7 @@ impl Contrato {
         };
         (1..).map(move |k| {
             let (ultimo, ve) = hasta(k * CADA_MS, Some(&mut sigue));
-            sigue.visible = sigue.pasa;
+            sigue.visible = [sigue.justo, sigue.mas_alla];
             let (_, hay) = hasta(k * CADA_MS + TARDA_MS, Some(&mut sigue));
             std::mem::replace(&mut sigue, Paso::nuevo(ultimo, ve, hay))
         })
@@ -236,11 +289,12 @@ struct Paso {
     /// llegar, que es a lo que se puede cruzar.
     libro: [f64; 2],
     rechaza: [bool; 2],
-    /// Dólares negociados a ese precio o más allá, mientras espera: hasta la última operación que lo pasa de largo, y todos.
-    pasa: [f64; 2],
-    toca: [f64; 2],
-    /// De lo de `pasa`, lo que ya se sabía al decidir otra vez. Lo del segundo que tarda la orden se llena, pero se sabe después.
-    visible: [f64; 2],
+    /// Dólares negociados mientras espera: los que vinieron a buscar justo ese precio, y los que lo pasaron de largo o llegaron
+    /// hasta él desde el otro lado.
+    justo: [f64; 2],
+    mas_alla: [f64; 2],
+    /// Lo mismo, hasta que se decide otra vez. Lo del segundo que tarda la orden se llena, pero se sabe después.
+    visible: [[f64; 2]; 2],
 }
 
 impl Paso {
@@ -250,20 +304,21 @@ impl Paso {
             ultimo,
             libro: [0, 1].map(|l| if rechaza[l] { hay[l] } else { ve[l] }),
             rechaza,
-            visible: [0.0; 2],
-            pasa: [0.0; 2],
-            toca: [0.0; 2],
+            justo: [0.0; 2],
+            mas_alla: [0.0; 2],
+            visible: [[0.0; 2]; 2],
         }
     }
 
     fn pasa_por(&mut self, t: &Trato, escalon: f64) {
         for (lado, signo) in [(0, 1.0), (1, -1.0)] {
-            let mas_alla = (self.libro[lado] - t.precio) * signo;
-            if mas_alla > -0.5 * escalon {
-                self.toca[lado] += f64::from(t.dolares);
-            }
-            if mas_alla > 0.5 * escalon {
-                self.pasa[lado] = self.toca[lado];
+            let mas_alla = (self.libro[lado] - t.precio) * signo / escalon;
+            // A por el que compra viene el que cruza vendiendo
+            let viene = t.vende == (lado == 0);
+            if mas_alla > 0.5 || mas_alla > -0.5 && !viene {
+                self.mas_alla[lado] += f64::from(t.dolares);
+            } else if mas_alla > -0.5 {
+                self.justo[lado] += f64::from(t.dolares);
             }
         }
     }
@@ -277,11 +332,41 @@ struct Orden {
     precio: f64,
     /// Lo que falta por llenar.
     falta: f64,
-    /// Lo negociado desde que se puso que le toca a ella, en dólares.
+    /// Lo que tiene delante a su precio, en dólares.
+    delante: f64,
+    /// Lo que ha llegado hasta ella y no daba para un lote, en dólares.
     le_toca: f64,
 }
 
 impl Orden {
+    /// La que se manda para pasar de lo que se tiene a lo que se quiere, si la dejan salir. Si no cambia de precio ni pide más, sigue
+    /// en su sitio. Si no, se pone detrás de toda la `cola`.
+    fn pide(
+        quiere: f64,
+        tiene: f64,
+        p: &Paso,
+        f: Filtro,
+        cola: f64,
+        previa: Option<Self>,
+    ) -> Option<Self> {
+        let falta = quiere - tiene;
+        let (lado, medio) = (usize::from(falta < 0.0), 0.5 * f.step_size);
+        let (precio, falta) = (p.libro[lado], falta.abs());
+        let hay = precio.is_finite() && !p.rechaza[lado];
+        let sigue = previa.filter(|o| (o.lado, o.precio) == (lado, precio));
+        let suya = (sigue.as_ref()).filter(|o| o.falta > medio && falta < o.falta + medio);
+        let (delante, le_toca) = suya.map_or((cola, 0.0), |o| (o.delante, o.le_toca));
+        (falta > medio && hay)
+            .then_some(Self {
+                lado,
+                precio,
+                falta,
+                delante,
+                le_toca,
+            })
+            .filter(|o| o.admisible(f, tiene, sigue.as_ref()))
+    }
+
     fn admisible(&self, f: Filtro, posicion: f64, previa: Option<&Orden>) -> bool {
         // El resto intacto ya estaba en el libro. Cambiar precio o cantidad exige otra validación.
         if previa.is_some_and(|o| {
@@ -296,19 +381,24 @@ impl Orden {
     }
 
     /// Lo que se le llena en un paso, con su signo.
-    fn espera(&mut self, p: &Paso, lote: f64) -> f64 {
-        let nuestro = |x: f64| NOS_TOCA * x;
-        let mut llena = 0.0;
-        if p.pasa[self.lado] > 0.0 {
-            let cabe = (self.le_toca + nuestro(p.pasa[self.lado])) / self.precio;
-            llena = if cabe >= self.falta {
-                self.falta
-            } else {
-                (cabe / lote + 1e-9).floor() * lote
-            };
-        }
+    fn espera(&mut self, paso: [[f64; 2]; 2], lote: f64) -> f64 {
+        let [justo, mas_alla] = paso.map(|x| x[self.lado]);
+        let antes = self.delante.min(justo);
+        // Si alguien pasó de largo, delante no quedaba nadie
+        self.delante = if mas_alla > 0.0 {
+            0.0
+        } else {
+            self.delante - antes
+        };
+        self.le_toca += justo - antes + mas_alla;
+        let cabe = self.le_toca / self.precio;
+        let llena = if cabe >= self.falta {
+            self.falta
+        } else {
+            (cabe / lote + 1e-9).floor() * lote
+        };
         self.falta -= llena;
-        self.le_toca += nuestro(p.toca[self.lado]) - llena * self.precio;
+        self.le_toca -= llena * self.precio;
         if self.lado == 0 {
             llena
         } else {
@@ -319,12 +409,8 @@ impl Orden {
     /// Lo que se le llena en un paso, en dos: lo que ya se sabe al decidir otra vez y lo del segundo que tarda la orden, que se
     /// sabe después. Al acabar ya no se decide y se sabe todo.
     fn llena(&mut self, p: &Paso, lote: f64, acaba: bool) -> [f64; 2] {
-        let sabido = Paso {
-            pasa: p.visible,
-            ..*p
-        };
-        let sabido = self.clone().espera(&sabido, lote);
-        let todo = self.espera(p, lote);
+        let sabido = self.clone().espera(p.visible, lote);
+        let todo = self.espera([p.justo, p.mas_alla], lote);
         if acaba {
             [todo, 0.0]
         } else {
@@ -352,8 +438,8 @@ impl Pago {
     fn antes(c: &Contrato, mut p: Paso, cae: f64, escalon: f64, ms: u64) -> Paso {
         let inicio = Self::paso(ms) as u64 * CADA_MS;
         let desde = c.tratos.partition_point(|t| u64::from(t[0]) < inicio);
-        p.pasa = [0.0; 2];
-        p.toca = [0.0; 2];
+        p.justo = [0.0; 2];
+        p.mas_alla = [0.0; 2];
         for t in c.tratos(cae).skip(desde).take_while(|t| t.ms < ms) {
             p.ultimo = t.precio;
             if t.ms >= inicio + TARDA_MS {
@@ -371,9 +457,9 @@ impl Pago {
 
     fn importe(&self, tiene: f64, orden: Option<&Orden>) -> f64 {
         // No consumir dos veces la cola. La orden verdadera se llena con el paso entero.
-        let llena = orden
-            .cloned()
-            .map_or(0.0, |mut o| o.espera(&self.antes, self.lote));
+        let llena = orden.cloned().map_or(0.0, |mut o| {
+            o.espera([self.antes.justo, self.antes.mas_alla], self.lote)
+        });
         let q = tiene + llena;
         if q.abs() > 0.5 * self.lote {
             -q * self.precio * self.tipo
@@ -473,6 +559,23 @@ impl Cierre {
         Ok(())
     }
 
+    /// Lo que deja llevar Binance de cada contrato y lo que pide por ello, como lo dice `leverageBracket`. `puesta`, la palanca
+    /// que tiene cada uno en la cuenta, si Binance no la deja más baja.
+    pub fn con_tramos(&mut self, tramos: &str, puesta: u8) -> Resultado<()> {
+        let suyos = mantenimiento::leer(tramos)?;
+        let tramos = Arc::make_mut(&mut self.cuenta.tramos);
+        for c in &self.contratos {
+            let Some(suyo) = suyos.get(&c.nombre) else {
+                continue;
+            };
+            let mas = suyo.iter().filter_map(|t| t.palanca).max();
+            let mas = mas.ok_or_else(|| format!("{}: sin palanca", c.nombre))?;
+            (self.cuenta.palancas).insert(c.nombre.clone(), puesta.min(mas));
+            tramos.insert(c.nombre.clone(), suyo.clone());
+        }
+        Ok(())
+    }
+
     pub fn nombres(&self) -> impl Iterator<Item = &str> {
         self.contratos.iter().map(|c| c.nombre.as_str())
     }
@@ -480,7 +583,9 @@ impl Cierre {
     /// Lo que iba diciendo de este cierre lo aprendido. Sin nada, la fórmula.
     pub fn mira(&self, sabe: Option<&Arc<Aprendido>>) -> Resultado<Visto<'_>> {
         let mut visto = self.pasa(sabe, vec![0.0; self.contratos.len()])?;
-        visto.dicen = visto.dice(sabe.map(Arc::as_ref), 0..visto.vistos.len(), 1)?;
+        let todos = 0..visto.vistos.len();
+        visto.dicen = visto.dice(sabe.map(Arc::as_ref), todos.clone(), 1)?;
+        visto.mueven = visto.se_mueven(todos);
         Ok(visto)
     }
 
@@ -547,6 +652,7 @@ impl Cierre {
             pagos,
             vistos,
             dicen: Vec::new(),
+            mueven: Vec::new(),
         })
     }
 
@@ -584,6 +690,8 @@ pub struct Visto<'a> {
     vistos: Vec<Vistos>,
     /// En cada paso con la bolsa cerrada, lo que le queda por devolver a cada uno de los que cuentan.
     dicen: Vec<Vec<f64>>,
+    /// Y lo que se estaba moviendo cada uno y todos a la vez.
+    mueven: Vec<Ahora>,
 }
 
 fn primer_paso(ms: u64, inicio: u64) -> usize {
@@ -600,7 +708,7 @@ impl<'a> Visto<'a> {
     ) -> Resultado<Vec<Vec<f64>>> {
         let pasos: Vec<_> = pasos.step_by(cada).collect();
         let dicen = a_la_vez(&pasos, |k| {
-            let desde = k.saturating_sub((VISTOS_MS / CADA_MS) as usize).max(1);
+            let desde = Self::desde(k);
             match k {
                 // Al cerrar todavía no se ha movido nada
                 0 => Some(vec![0.0; self.cuentan.len()]),
@@ -613,16 +721,31 @@ impl<'a> Visto<'a> {
             .ok_or("en este cierre los contratos no son siempre los mismos".into())
     }
 
-    /// El mismo cierre con el mercado cayendo un diez por ciento en dos horas, y cada contrato lo que le toque.
+    /// El primer paso que el programa tiene todavía en la memoria.
+    fn desde(k: usize) -> usize {
+        k.saturating_sub((VISTOS_MS / CADA_MS) as usize).max(1)
+    }
+
+    fn se_mueven(&self, pasos: std::ops::Range<usize>) -> Vec<Ahora> {
+        a_la_vez(&pasos.collect::<Vec<_>>(), |k| {
+            let vistos = self.vistos.get(Self::desde(k)..=k).unwrap_or_default();
+            self.fotos[k / PASOS_POR_HORA].se_mueve(vistos)
+        })
+    }
+
+    /// El mismo cierre con el mercado cayendo un diez por ciento, y cada contrato lo que le toque.
     pub fn con_golpe(&self) -> Resultado<Visto<'a>> {
         let mut cae = self.fotos[0].con_todos();
         cae.iter_mut().filter(|x| x.is_nan()).for_each(|x| *x = 1.0);
         let mut visto = self.cierre.pasa(self.sabe.as_ref(), cae)?;
         // Hasta entonces es lo mismo
-        let igual = GOLPE.1 * PASOS_POR_HORA;
+        let igual = GOLPE.1[0] * PASOS_POR_HORA;
         visto.dicen = self.dicen[..igual].to_vec();
+        visto.mueven = self.mueven[..igual].to_vec();
         let cambian = visto.dice(self.sabe.as_deref(), igual..visto.vistos.len(), 1)?;
         visto.dicen.extend(cambian);
+        let cambian = visto.se_mueven(igual..visto.vistos.len());
+        visto.mueven.extend(cambian);
         Ok(visto)
     }
 
@@ -633,10 +756,18 @@ impl<'a> Visto<'a> {
 
     /// También se conserva la serie sin financiación para los cierres que aún no la tienen.
     pub fn caminos_con(&self, maneras: &[Manera], con_pagos: bool) -> Vec<Camino> {
-        a_la_vez(maneras, |[cuenta, veces, quita]| {
-            let cada_uno = Some([en_uno(quita), quita]);
-            let vivos = self.vivos(&self.fotos, veces, cada_uno);
-            self.opera(vivos, (&[], &[]), cuenta, 1..self.dicen.len(), con_pagos)
+        a_la_vez(maneras, |[cuenta, veces, quita, aversion, garantia]| {
+            let ajustes = Ajustes {
+                veces,
+                en_uno: Some(en_uno(quita)),
+                pierde: quita,
+                suelta: Some(SUELTA),
+                juntos: Some(JUNTOS),
+                ..Default::default()
+            };
+            let vivos = self.vivos(&self.fotos, &ajustes);
+            let regla = [(0, Cierra::de_todos(aversion, garantia))];
+            self.opera(vivos, (&regla, &[]), cuenta, 1..self.dicen.len(), con_pagos)
         })
     }
 
@@ -650,7 +781,16 @@ impl<'a> Visto<'a> {
         let fotos = self.cierre.fotos(&self.velas, suyos)?;
         let paso = |ms| primer_paso(ms, self.cierre.empieza);
         let entre = paso(corrida.desde).max(1)..paso(corrida.hasta).min(self.dicen.len());
-        let vivos = self.vivos(&fotos, corrida.veces, corrida.cada_uno);
+        let ajustes = Ajustes {
+            veces: corrida.veces,
+            en_uno: corrida.cada_uno.map(|[en_uno, _]| en_uno),
+            pierde: corrida.cada_uno.map_or(QUITA, |[_, pierde]| pierde),
+            suelta: corrida.suelta,
+            juntos: corrida.juntos,
+            entre_todos: corrida.entre_todos,
+            ..Default::default()
+        };
+        let vivos = self.vivos(&fotos, &ajustes);
         let cierra: Vec<_> = (corrida.cierra.iter())
             .map(|(ms, regla)| (paso(*ms), *regla))
             .collect();
@@ -675,13 +815,7 @@ impl<'a> Visto<'a> {
     }
 
     /// Lo que tiene el programa para decidir en cada hora.
-    fn vivos(&self, fotos: &[Foto], veces: f64, cada_uno: Option<[f64; 2]>) -> Vec<Vivo> {
-        let ajustes = Ajustes {
-            veces,
-            en_uno: cada_uno.map(|[en_uno, _]| en_uno),
-            pierde: cada_uno.map_or(QUITA, |[_, pierde]| pierde),
-            ..Default::default()
-        };
+    fn vivos(&self, fotos: &[Foto], ajustes: &Ajustes) -> Vec<Vivo> {
         let una = |foto: &Foto| Vivo {
             regla: Regla::Cerrada(foto.clone()),
             ajustes: ajustes.clone(),
@@ -702,6 +836,9 @@ impl<'a> Visto<'a> {
     fn decide(&self, vivo: &mut Vivo, k: usize, lleva: &Cuenta) -> Resultado<Quieren> {
         if let Regla::Cerrada(foto) = &mut vivo.regla {
             foto.dicho = Some(self.dicen[k].clone());
+            if vivo.ajustes.suelta.is_some() {
+                foto.ahora = Some(self.mueven[k].clone());
+            }
         }
         let nombre = |i: &usize| self.cierre.contratos[*i].nombre.clone();
         let mirada = Mirada {
@@ -731,6 +868,7 @@ impl<'a> Visto<'a> {
         let suyos: Vec<_> = (self.cuentan.iter().enumerate())
             .filter_map(|(j, i)| Some((j, *i, todos[*i].filtro?)))
             .collect();
+        let colas: Vec<_> = todos.iter().map(Contrato::cola).collect();
         let mut lleva = self.cierre.cuenta.clone();
         let mut precios = vec![f64::NAN; todos.len()];
         let mut tiene: Vec<f64> = vec![0.0; todos.len()];
@@ -773,14 +911,9 @@ impl<'a> Visto<'a> {
                     if llena != 0.0 {
                         let queda = tiene[*i] + llena;
                         dio[*i] -= llena * o.precio;
-                        let nombre = &todos[*i].nombre;
-                        if queda.abs() > 0.5 * filtro.step_size {
-                            tiene[*i] = queda;
-                            lleva.posiciones.insert(nombre.clone(), queda);
-                        } else {
-                            tiene[*i] = 0.0;
-                            lleva.posiciones.remove(nombre);
-                        }
+                        let algo = queda.abs() > 0.5 * filtro.step_size;
+                        tiene[*i] = if algo { queda } else { 0.0 };
+                        apunta(&mut lleva, &todos[*i].nombre, tiene[*i]);
                     }
                 }
                 precios[*i] = self.paso(k)[*j].ultimo;
@@ -797,19 +930,33 @@ impl<'a> Visto<'a> {
                 quiere.fill(0.0);
             } else if k >= entre.start {
                 lleva.patrimonio = hay;
-                // Si no salen, se quedan los de antes
                 let vivo = &mut vivos[k / PASOS_POR_HORA];
                 vivo.cierra = (cierra.iter().rfind(|(desde, _)| *desde <= k))
                     .map_or_else(Cierra::default, |(_, regla)| *regla);
                 let parte = pone.iter().rfind(|(desde, _)| *desde <= k);
                 vivo.parte = parte.map_or(if pone.is_empty() { 1.0 } else { 0.0 }, |x| x.1);
+                if k == entre.start || k.is_multiple_of(PASOS_POR_HORA) {
+                    let faltan = vivo.les_falta_palanca(&lleva);
+                    lleva.palancas.extend(faltan);
+                }
+                // Si no salen, se quedan los de antes
                 if let Ok(q) = self.decide(vivo, k, &lleva) {
                     let suyo = vivo.dinero(&lleva);
                     let (dinero, abre) = (suyo * veces, vivo.parte > 0.0);
-                    for (_, i, filtro) in &suyos {
-                        let toca = q.pesos.get(&todos[*i].nombre).map_or(0.0, |p| p.0 * dinero);
-                        let orden = vivo.minima(&todos[*i].nombre, suyo);
+                    for (j, i, filtro) in &suyos {
+                        let nombre = &todos[*i].nombre;
+                        let toca = q.pesos.get(nombre).map_or(0.0, |p| p.0 * dinero);
+                        let orden = vivo.minima(nombre, suyo);
                         quiere[*i] = meta(*filtro, tiene[*i], toca, precios[*i], abre, orden);
+                        // Lo que corre prisa se cruza: al que compra, o al que vende
+                        let sobra = tiene[*i] - quiere[*i];
+                        let precio = self.paso(k)[*j].libro[usize::from(sobra < 0.0)];
+                        if q.ya.contains(nombre) && sobra != 0.0 && precio.is_finite() {
+                            dio[*i] += sobra * precio - (sobra * precio).abs() * CRUZAR;
+                            llenas += 1;
+                            tiene[*i] = quiere[*i];
+                            apunta(&mut lleva, nombre, tiene[*i]);
+                        }
                     }
                 }
             }
@@ -825,22 +972,8 @@ impl<'a> Visto<'a> {
                 }
             }
             for (j, i, filtro) in &suyos {
-                let falta: f64 = quiere[*i] - tiene[*i];
-                let lado = usize::from(falta < 0.0);
-                let Paso { libro, rechaza, .. } = self.paso(k)[*j];
-                let precio = libro[lado];
-                let hay = precio.is_finite() && !rechaza[lado];
-                let vale = falta.abs() > 0.5 * filtro.step_size && hay;
-                // Si no cambia de precio, sigue en su sitio de la cola
-                let sigue = (ordenes[*i].take()).filter(|o| (o.lado, o.precio) == (lado, precio));
-                ordenes[*i] = vale
-                    .then(|| Orden {
-                        lado,
-                        precio,
-                        falta: falta.abs(),
-                        le_toca: sigue.as_ref().map_or(0.0, |o| o.le_toca),
-                    })
-                    .filter(|o| o.admisible(*filtro, tiene[*i], sigue.as_ref()));
+                let (p, previa) = (&self.paso(k)[*j], ordenes[*i].take());
+                ordenes[*i] = Orden::pide(quiere[*i], tiene[*i], p, *filtro, colas[*i], previa);
             }
         }
         for (j, i, _) in suyos.iter().filter(|(_, i, _)| tiene[*i] != 0.0) {
@@ -867,6 +1000,14 @@ impl<'a> Visto<'a> {
     /// Lo de cada uno de los que cuentan en un paso.
     fn paso(&self, k: usize) -> &[Paso] {
         &self.pasos[k * self.cuentan.len()..][..self.cuentan.len()]
+    }
+}
+
+fn apunta(lleva: &mut Cuenta, nombre: &str, tiene: f64) {
+    if tiene == 0.0 {
+        lleva.posiciones.remove(nombre);
+    } else {
+        lleva.posiciones.insert(nombre.to_owned(), tiene);
     }
 }
 
@@ -902,21 +1043,27 @@ mod pruebas {
             lado: 0,
             precio: 1.,
             falta: 6.,
+            delante: 0.,
             le_toca: 0.,
         };
         let mut p = Paso::nuevo(1., [1., 1.01], [1., 1.01]);
-        p.pasa[0] = 60.;
-        p.toca[0] = 60.;
+        p.mas_alla[0] = 6.;
         let [vista, extra] = o.llena(&p, 1., false);
         assert_eq!([vista, extra], [0., 6.]);
-        let nueva = Orden {
-            falta: 8. - extra,
+        // Se quieren 8 y entraron 6 en viaje: las 2 que faltan no llegan al mínimo de 5 y no salen
+        let pide = |quiere, tiene, previa: Option<&Orden>| {
+            Orden::pide(quiere, tiene, &p, f, 0., previa.cloned()).map(|o| (o.lado, o.falta))
+        };
+        assert_eq!(pide(8., extra, Some(&o)), None);
+        assert_eq!(pide(11., extra, None), Some((0, 5.)));
+        // Si ya esperaba en el libro y no cambia, sigue; y para soltar no hay mínimo de dólares
+        let resto = Orden {
+            falta: 2.,
             ..o.clone()
         };
-        assert!(!nueva.admisible(f, extra, Some(&o)));
-        assert!(nueva.admisible(f, extra, Some(&nueva)));
-        assert!(nueva.admisible(f, -extra, None));
-        assert!(Orden { falta: 5., ..nueva }.admisible(f, extra, None));
+        assert_eq!(pide(8., extra, Some(&resto)), Some((0, 2.)));
+        assert_eq!(pide(0., 2., None), Some((1, 2.)));
+        assert_eq!(pide(-1., 2., None), None);
     }
 
     #[test]
@@ -938,7 +1085,7 @@ mod pruebas {
         let p = c.pasos(0.0).nth(1).unwrap();
         c.tratos.push([60_000, 9, 1f32.to_bits()]);
         assert_eq!(p.libro, c.pasos(0.0).nth(1).unwrap().libro);
-        assert_eq!((p.visible[0], p.pasa[0]), (0.0, 100.0));
+        assert_eq!((p.visible[1][0], p.mas_alla[0]), (0.0, 100.0));
     }
 
     #[test]
@@ -957,11 +1104,13 @@ mod pruebas {
         }
         let mut o = Orden {
             lado: 0,
-            precio: 10.0,
+            precio: 50.0,
             falta: 2.0,
+            delante: 0.0,
             le_toca: 0.0,
         };
-        assert_eq!(o.espera(&p, 1.0), 0.0);
+        // Falta un pelo para el segundo lote
+        assert_eq!(o.espera([p.justo, p.mas_alla], 1.0), 1.0);
     }
 
     #[test]
@@ -970,11 +1119,12 @@ mod pruebas {
             lado,
             precio: 10.0,
             falta: 5.0,
+            delante: 30.0,
             le_toca: 0.0,
         };
-        // A 10 dólares y con la décima parte de lo que pasa, 200 son dos y 500 son cinco
+        // A 10 dólares y con 30 delante: 50 al mismo precio son dos, y los 30 que lo pasan después, los otros tres
         let mut p = Paso::nuevo(10.0, [10.0; 2], [10.0; 2]);
-        (p.visible, p.pasa, p.toca) = ([200.0; 2], [500.0; 2], [500.0; 2]);
+        (p.visible, p.justo, p.mas_alla) = ([[50.0; 2], [0.0; 2]], [50.0; 2], [30.0; 2]);
         for (lado, acaba, espera) in [
             (0, false, [2.0, 3.0]),
             (1, false, [-2.0, -3.0]),
@@ -1051,22 +1201,127 @@ mod pruebas {
         Arc::new(Aprendido::lee(&b).unwrap())
     }
 
+    /// El caso que debe fallar: que caiga antes de tiempo, a saltos o más de la cuenta.
+    #[test]
+    fn el_golpe_cae_cada_vez_mas_deprisa() {
+        let minuto = |m: f64| (m * 60_000.0) as u64;
+        let caido = |m: f64| golpe(minuto(m), 1.0).ln() / 0.9f64.ln();
+        let acaba = 22.0 * 60.0;
+        for (antes, va) in [
+            (1e3, 0.0),
+            (480.0, 0.0),
+            (90.0, 0.29),
+            (10.0, 0.57),
+            (0.5, 0.865),
+        ] {
+            assert!((caido(acaba - antes) - va).abs() < 1e-9, "{antes}");
+        }
+        assert_eq!([0.0, 1.0, 1e3].map(|m| caido(acaba + m)), [1.0; 3]);
+        // A quien se mueve al revés que todos, le sube
+        assert!(golpe(minuto(acaba), -0.5) > 1.05);
+        let va: Vec<_> = (0..=480).map(|m| caido(840.0 + f64::from(m))).collect();
+        assert!(va.is_sorted());
+    }
+
+    /// El caso que debe fallar: el golpe llega con la cartera inclinada, y el repaso no suelta lo que el programa sí soltaría.
+    #[test]
+    fn en_el_golpe_se_suelta_y_las_cuentas_casan() {
+        let cierre = lee(&inventa(48, precio)).unwrap();
+        let visto = cierre.mira(Some(&aprendido(1.0))).unwrap();
+        let golpe = visto.con_golpe().unwrap();
+        let ajustes = Ajustes {
+            veces: 7.0,
+            en_uno: Some(0.56),
+            suelta: Some(SUELTA),
+            ..Default::default()
+        };
+        // Comprado de diez, dos veces la cuenta entre todos
+        let k = 22 * PASOS_POR_HORA;
+        let mut lleva = cierre.cuenta.clone();
+        lleva.patrimonio = 5e3;
+        for (i, p) in visto.cuentan.iter().zip(visto.paso(k)).take(10) {
+            apunta(&mut lleva, &cierre.contratos[*i].nombre, 1e3 / p.ultimo);
+        }
+        let ya = |v: &Visto| {
+            let mut vivos = v.vivos(&v.fotos, &ajustes);
+            v.decide(&mut vivos[22], k, &lleva).unwrap().ya.len()
+        };
+        assert!(ya(&visto) == 0 && ya(&golpe) > 0);
+        let corrida = |suelta| Corrida {
+            cuenta: 5e3,
+            veces: 7.0,
+            cada_uno: Some([0.56, 0.09]),
+            suelta,
+            juntos: None,
+            entre_todos: None,
+            cierra: Vec::new(),
+            pone: Vec::new(),
+            desde: CIERRA,
+            hasta: CIERRA + 48 * HORA_MS,
+            contratos: cierre.nombres().map(String::from).collect(),
+        };
+        let da = |suelta| golpe.como_el_programa(&corrida(suelta)).unwrap();
+        let (sin, con) = (da(None), da(Some(SUELTA)));
+        assert_ne!(sin.gana, con.gana);
+        for c in [&sin, &con] {
+            let suma: f64 = c.de_cada_uno.values().sum();
+            assert!((suma / 5e3 - c.gana).abs() < 1e-9, "{c:?}");
+        }
+    }
+
+    #[test]
+    fn la_palanca_de_cada_uno_es_la_que_deja_binance() {
+        let mut cierre = lee(&inventa(48, precio)).unwrap();
+        let tramos = serde_json::json!([
+            {"symbol": "C05USDT", "brackets": [
+                {"notionalFloor": 0, "notionalCap": 100, "initialLeverage": 50, "maintMarginRatio": 0.01, "cum": 0},
+                {"notionalFloor": 100, "notionalCap": 5000, "initialLeverage": 11, "maintMarginRatio": 0.04, "cum": 3}]},
+            {"symbol": "C06USDT", "brackets": [
+                {"notionalFloor": 0, "notionalCap": 5000, "initialLeverage": 7, "maintMarginRatio": 0.05, "cum": 0}]},
+            {"symbol": "OTRO", "brackets": [
+                {"notionalFloor": 0, "notionalCap": 5000, "initialLeverage": 7, "maintMarginRatio": 0.05, "cum": 0}]},
+        ]);
+        cierre.con_tramos(&tramos.to_string(), 20).unwrap();
+        let palanca = |s: &str, n: f64| cierre.cuenta.palanca(s, n);
+        assert_eq!([90.0, 900.0].map(|n| palanca("C05USDT", n)), [20.0, 11.0]);
+        assert_eq!(palanca("C06USDT", 90.0), 7.0);
+        // Del que no se dice nada, lo que se suponía
+        assert_eq!(palanca("C07USDT", 90.0), f64::from(PALANCA.0));
+        assert!(cierre.con_tramos("[{]", 20).is_err());
+    }
+
     /// El caso que debe fallar: que el repaso mire otros precios, otra hora o más rato que el programa en marcha.
     #[tokio::test]
     async fn decide_lo_mismo_que_el_programa() {
         let cierre = lee(&inventa(48, precio)).unwrap();
-        for (sabe, cada_uno) in [
-            (None, None),
-            (Some(aprendido(1.0)), None),
-            (Some(aprendido(1.0)), Some([0.4, 0.06])),
+        for (sabe, cada_uno, regla) in [
+            (None, None, None),
+            (Some(aprendido(1.0)), None, None),
+            (Some(aprendido(1.0)), Some([0.4, 0.06]), None),
+            (Some(aprendido(1.0)), Some([0.4, 0.06]), Some([12.0, 0.0])),
+            (Some(aprendido(1.0)), Some([0.4, 0.06]), Some([12.0, 0.9])),
         ] {
+            let regla = regla.map(|[aversion, garantia]| Cierra::de_todos(aversion, garantia));
             let visto = cierre.mira(sabe.as_ref()).unwrap();
             // Al tres, que en Testnet vale otra cosa, el programa no lo opera
             let fotos = cierre.fotos(&visto.velas, |s| s != "C03USDT").unwrap();
-            let mut vivos = visto.vivos(&fotos, 7.0, cada_uno);
+            let ajustes = Ajustes {
+                veces: 7.0,
+                en_uno: cada_uno.map(|[en_uno, _]| en_uno),
+                pierde: cada_uno.map_or(QUITA, |[_, pierde]| pierde),
+                suelta: regla.map(|_| SUELTA),
+                ..Default::default()
+            };
+            let mut vivos = visto.vivos(&fotos, &ajustes);
+            for v in &mut vivos {
+                v.cierra = regla.unwrap_or_default();
+            }
+            let archivo = serde_json::json!({"reglas": [{}], "cierres": Vec::from_iter(regla)});
+            let repartidor = Repartidor::lee(archivo.to_string().as_bytes()).map(Arc::new);
             let ajustes = Ajustes {
                 sabe,
-                ..vivos[0].ajustes.clone()
+                repartidor,
+                ..ajustes
             };
             let (b, reglas) = (feria(None), catalogo(&info()).unwrap());
             let mut memoria = Memoria::default();
@@ -1100,7 +1355,7 @@ mod pruebas {
                 assert!(suyos.keys().eq(nuestros.keys()) && suyos.len() > 10);
                 for ((s, suyo), nuestro) in suyos.iter().zip(nuestros.values()) {
                     // En el archivo los precios llevan cinco decimales
-                    let casi = (suyo.0 - nuestro.0).abs() < 1e-7;
+                    let casi = (suyo.0 - nuestro.0).abs() < 1e-6;
                     assert!(
                         casi && (suyo.1 / nuestro.1 - 1.0).abs() < 1e-7,
                         "{s} en el paso {k}: {suyo:?} y {nuestro:?}"
@@ -1171,47 +1426,104 @@ mod pruebas {
         assert_eq!(sube[1], ([103.0, 104.0], vale));
     }
 
+    /// El caso que debe fallar: que se llene antes de que le llegue el turno, o que haya que pasarla de largo para llenarla.
     #[test]
-    fn una_orden_solo_se_llena_si_la_pasan_de_largo_y_en_su_parte() {
-        let vende = |ms: u32, precio: u32, dolares: f32| [ms, precio, (-dolares).to_bits()];
+    fn una_orden_espera_su_turno_en_la_cola() {
+        let trato = |ms: u32, precio: u32, dolares: f32| [ms, precio, dolares.to_bits()];
+        // De lo que se movió sólo cuenta la última semana: antes de lo que trae el archivo no se sabe nada
+        let mut dinero = vec![1e6; HORAS];
+        dinero[..HORAS - 168].fill(9e6);
+        dinero[..HORAS - DE_ANTES].fill(f64::NAN);
         let c = Contrato {
             nombre: "UNO".into(),
             filtro: None,
             vuelve_antes: None,
-            velas: [vec![100.0; HORAS], vec![1e6; HORAS]],
+            velas: [vec![100.0; HORAS], dinero],
             decimales: 100.0,
-            // Lo que se ve al decidir. Antes de que llegue la orden; al mismo precio, que no la llena; por debajo; al mismo
-            // precio, sin contar; y luego
+            // Lo que se ve al decidir. Antes de que llegue la orden; al mismo precio; uno que compra arriba, que no va con ella; al
+            // mismo precio, cuando ya se decide otra vez; dos por debajo; y uno que compra ahí abajo
             tratos: vec![
-                vende(14_000, 10_000, 1.0),
-                vende(15_500, 10_000, 9e9),
-                vende(20_000, 10_000, 1_000.0),
-                vende(29_000, 9_999, 2_040.0),
-                vende(29_500, 10_000, 500.0),
-                vende(30_500, 10_000, 100.0),
-                vende(44_000, 9_998, 1e9),
+                trato(14_000, 10_000, -1.0),
+                trato(15_500, 10_000, -9e9),
+                trato(20_000, 10_000, -2_000.0),
+                trato(21_000, 10_001, 5e6),
+                trato(30_500, 10_000, -500.0),
+                trato(40_000, 9_999, -1_000.0),
+                trato(45_500, 9_999, -40.0),
+                trato(70_000, 9_999, 300.0),
             ],
         };
-        let pasos: Vec<_> = c.pasos(0.0).skip(1).take(3).collect();
+        // Un millón a la hora: suele haber unos dos mil doscientos dólares
+        assert!((c.cola() - 2_260.0).abs() < 1.0, "{}", c.cola());
+        let pasos: Vec<_> = c.pasos(0.0).skip(1).take(4).collect();
         assert_eq!((pasos[0].ultimo, pasos[0].libro), (100.0, [100.0, 100.01]));
+        assert_eq!(pasos[0].justo, [2_500.0, 5e6]);
+        assert_eq!(pasos[0].mas_alla, [0.0, 0.0]);
+        // Las siguientes ya se deciden con otro precio: aquí se mira sólo lo que le pasa a la que está a cien
+        let de = |justo, mas_alla| [[justo, 0.0], [mas_alla, 0.0]];
+        let f = Filtro::new(0.01, 0.01, 5.0);
+        let nueva = |quiere| Orden::pide(quiere, 0.0, &pasos[0], f, 2_260.0, None).unwrap();
+        // Primero los de delante, y lo que sobra, en lotes de una centésima
+        let mut compra = nueva(10.0);
+        assert_eq!(compra.espera(de(2_000.0, 0.0), 0.01), 0.0);
+        assert_eq!(compra.delante, 260.0);
+        assert!((compra.espera(de(500.5, 0.0), 0.01) - 2.4).abs() < 1e-9);
+        assert!((compra.falta - 7.6).abs() < 1e-9 && (compra.le_toca - 0.5).abs() < 1e-9);
+        assert!((compra.espera(de(0.5, 0.0), 0.01) - 0.01).abs() < 1e-9);
+        // Al que la pasa de largo le salía mejor ella: le toca entera, y la cola ya no está
+        let mut compra = nueva(30.0);
+        assert!((compra.espera(de(1_000.0, 1_040.0), 0.01) - 10.4).abs() < 1e-9);
+        assert_eq!(compra.delante, 0.0);
+        assert!((compra.espera(de(5_000.0, 0.0), 0.01) - 19.6).abs() < 1e-9);
+        // El que vende no tiene nada que ver con lo que se vende
+        let mut venta = nueva(-10.0);
+        assert_eq!(venta.espera(de(9e9, 9e9), 0.01), 0.0);
         assert_eq!(
-            (pasos[0].toca, pasos[0].pasa),
-            ([3_640.0, 0.0], [3_040.0, 0.0])
+            venta.espera([pasos[0].justo, pasos[0].mas_alla], 0.01),
+            -10.0
         );
-        // Lo de medio segundo después de volver a decidir todavía le llega: la siguiente no está puesta hasta un segundo después
-        let pon = |lado, falta| Orden {
-            lado,
+        // La que está a cien ve pasar de largo a los dos de abajo. Y si alguien compra al precio de la que compra, es que el otro lado
+        // ha llegado hasta ella: también le toca
+        assert_eq!((pasos[1].libro[0], pasos[2].libro[0]), (100.0, 99.99));
+        assert_eq!(
+            (pasos[1].justo, pasos[1].mas_alla),
+            ([0.0; 2], [1_040.0, 0.0])
+        );
+        assert_eq!(pasos[3].libro, [99.99, 100.01]);
+        assert_eq!(
+            (pasos[3].justo, pasos[3].mas_alla),
+            ([0.0; 2], [300.0, 0.0])
+        );
+    }
+
+    /// El caso que debe fallar: que al pedir más, o al volver a pedir, se conserve el sitio.
+    #[test]
+    fn la_orden_que_pide_mas_vuelve_al_final_de_la_cola() {
+        let a_medias = Orden {
+            lado: 0,
             precio: 100.0,
-            falta,
-            le_toca: 0.0,
+            falta: 5.0,
+            delante: 40.0,
+            le_toca: 0.5,
         };
-        let mut compra = pon(0, 10.0);
-        // Una décima parte de 3.040 dólares, en lotes de una centésima
-        assert!((compra.espera(&pasos[0], 0.01) - 3.04).abs() < 1e-9);
-        assert!((compra.falta - 6.96).abs() < 1e-9 && (compra.le_toca - 60.0).abs() < 1e-3);
-        assert_eq!(compra.espera(&pasos[1], 0.01), 6.96);
-        assert_eq!(pon(1, 10.0).espera(&pasos[1], 0.01), 0.0);
-        assert_eq!((pasos[1].ultimo, pasos[2].ultimo), (100.0, 99.98));
+        let f = Filtro::new(0.01, 0.01, 5.0);
+        let pon = |antes: &Orden, lado, precio, falta: f64| {
+            let p = Paso::nuevo(precio, [precio, precio + 1.0], [precio, precio + 1.0]);
+            let quiere = [falta, -falta][lado];
+            let o = Orden::pide(quiere, 0.0, &p, f, 900.0, Some(antes.clone())).unwrap();
+            assert_eq!((o.lado, o.falta), (lado, falta));
+            (o.delante, o.le_toca)
+        };
+        assert_eq!(pon(&a_medias, 0, 100.0, 5.0), (40.0, 0.5));
+        assert_eq!(pon(&a_medias, 0, 100.0, 3.0), (40.0, 0.5));
+        for (lado, precio, falta) in [(0, 100.0, 5.01), (0, 99.0, 5.0), (1, 99.0, 5.0)] {
+            assert_eq!(pon(&a_medias, lado, precio, falta), (900.0, 0.0));
+        }
+        let llena = Orden {
+            falta: 0.0,
+            ..a_medias
+        };
+        assert_eq!(pon(&llena, 0, 100.0, 1.0), (900.0, 0.0));
     }
 
     fn al_final(tratos: &[[u32; 3]]) -> Pago {
@@ -1256,6 +1568,7 @@ mod pruebas {
             lado: 1,
             precio: 101.0,
             falta: 14.0,
+            delante: 0.0,
             le_toca: 0.0,
         };
         let cruza = |ms| al_final(&[[ms, 102, 20_000f32.to_bits()]]);
@@ -1266,7 +1579,7 @@ mod pruebas {
         assert!((cruza(fin).importe(14.0, Some(&venta)) + 0.14).abs() < 1e-12);
         assert_eq!(cruza(fin).importe(0.0, Some(&venta)), 0.0);
         // Aún quedan doce. Se valoran al último precio, 102, y no al de la orden.
-        let p = al_final(&[[fin.saturating_sub(1), 102, 2020f32.to_bits()]]);
+        let p = al_final(&[[fin.saturating_sub(1), 102, 202f32.to_bits()]]);
         assert!((p.importe(14.0, Some(&venta)) + 0.1224).abs() < 1e-12);
         assert_eq!(venta.falta, 14.0);
     }
@@ -1295,6 +1608,9 @@ mod pruebas {
             cuenta: 5e3,
             veces: 1.0,
             cada_uno: None,
+            suelta: None,
+            juntos: None,
+            entre_todos: None,
             cierra: Vec::new(),
             pone: Vec::new(),
             desde: CIERRA,
@@ -1338,6 +1654,16 @@ mod pruebas {
         assert!(
             vuelve.trozos[..12] == partes.trozos[..12] && vuelve.trozos[12] != partes.trozos[12]
         );
+        // Con sitio para tres se llena menos, y con sitio para todos es lo mismo
+        let en = |n| {
+            let corrida = Corrida {
+                juntos: Some(n),
+                ..corrida(todos.clone())
+            };
+            visto.como_el_programa(&corrida).unwrap()
+        };
+        assert!(en(3).llenas < dio.llenas && en(3).llenas >= 3);
+        assert_eq!(en(todos.len()), dio);
         // La que llega cuando ya abrió no cambia nada
         assert_eq!(con(vec![(CIERRA + 49 * HORA_MS, regla)]), dio);
         let despues = (CIERRA + 49 * HORA_MS, Cierra::default());
@@ -1371,13 +1697,18 @@ mod pruebas {
         let media = pone(1e4, &[(CIERRA, 0.5)]).de_cada_uno["C05USDT"];
         assert!((media / suyo - 1.0).abs() < 0.05, "{media} {suyo}");
 
-        let maneras = [[5e3, 7.0, 0.09], [5e3, 3.5, 0.0225]];
+        let maneras = [
+            [5e3, 7.0, 0.09, 0.0, 0.0],
+            [5e3, 3.5, 0.0225, 0.0, 0.0],
+            [5e3, 14.0, 0.18, 12.0, 0.0],
+            [5e3, 14.0, 0.18, 12.0, 0.9],
+        ];
         let (sin, con) = (visto.caminos(&maneras), visto.con_golpe().unwrap());
         let golpe = con.caminos(&maneras);
-        // Cuarenta y nueve horas en veinte trozos: los ocho primeros acaban antes de las veinte
+        // Cuarenta y nueve horas en veinte trozos: los cinco primeros acaban antes de las catorce
         for (a, b) in sin.iter().zip(&golpe) {
-            assert_eq!(a.trozos[..8], b.trozos[..8]);
-            assert_ne!(a.trozos[8..], b.trozos[8..]);
+            assert_eq!(a.trozos[..5], b.trozos[..5]);
+            assert_ne!(a.trozos[5..], b.trozos[5..]);
         }
         let cae: Vec<_> = (con.paso(30 * PASOS_POR_HORA).iter())
             .zip(visto.paso(30 * PASOS_POR_HORA))
@@ -1386,8 +1717,8 @@ mod pruebas {
         let media = cae.iter().sum::<f64>() / cae.len() as f64;
         assert!((0.88..0.92).contains(&media), "{cae:?}");
         assert_eq!(
-            con.dicen[..20 * PASOS_POR_HORA],
-            visto.dicen[..20 * PASOS_POR_HORA]
+            con.dicen[..14 * PASOS_POR_HORA],
+            visto.dicen[..14 * PASOS_POR_HORA]
         );
         assert_ne!(
             con.dicen[21 * PASOS_POR_HORA],
@@ -1543,7 +1874,10 @@ mod pruebas {
         }
         let cierre = Cierre::lee(&b[..], &otro).unwrap();
         assert!(cierre.contratos.iter().all(|c| c.filtro.is_none()));
-        assert!(cierre.mira(None).unwrap().caminos(&[[5e3, 7.0, 0.09]])[0]
+        assert!(cierre
+            .mira(None)
+            .unwrap()
+            .caminos(&[[5e3, 7.0, 0.09, 0.0, 0.0]])[0]
             .de_cada_uno
             .is_empty());
     }

@@ -660,8 +660,14 @@ impl Plaza {
     // Los dos mecanismos viven aquí. Ni el reloj de la bolsa ni el cruce conocen al motor.
     fn avanzar(&mut self, t: u64) {
         self.ahora = t;
-        self.esperando
-            .retain(|_, s| self.vencen.get(s).is_none_or(|fin| *fin > t));
+        let vence = |s: &str| self.vencen.get(s).is_some_and(|fin| *fin <= t);
+        self.esperando.retain(|_, s| !vence(s));
+        // El temporizador de Binance se lleva también las paradas: visto en Testnet el 29 de diciembre de 2026.
+        for v in self.algos.values_mut() {
+            if v["algoStatus"] == "NEW" && vence(v["symbol"].as_str().unwrap()) {
+                v["algoStatus"] = "CANCELED".into();
+            }
+        }
         self.vencen.retain(|_, fin| *fin > t);
     }
 
@@ -903,6 +909,95 @@ async fn la_parada_rechazada_no_libera_el_contrato() {
         let libre = oido::abre(&m.comun).libre_para("X", T);
         assert_eq!(libre, Some(if rechazo.is_some() { 0. } else { 100. }));
     }
+}
+
+/// Se va la luz. Lo que esperaba abrir se retira solo; la posición conserva su parada, y también lo que esperaba en su contrato, que
+/// esa misma parada cubre. El 29 de diciembre de 2026, a los 135 segundos, se habían ido las cuatro paradas.
+#[tokio::test(start_paused = true)]
+async fn se_va_la_luz_y_la_parada_sigue_puesta() {
+    for oscuras in [None, Some(2.)] {
+        let (b, mut m) = iniciar();
+        oido::abre(&m.comun).oscuras = oscuras;
+        let esperan = Abiertas::from([(7, A.into()), (8, B.into())]);
+        b.plaza.lock().unwrap().esperando = esperan.clone();
+        m.registro.pendientes = esperan;
+        pulso(&b, &mut m, 0, 100., false).await;
+        assert_eq!(b.plaza.lock().unwrap().vencen.len(), 2);
+        pulso(&b, &mut m, 30_000, 100., false).await;
+        pulso(&b, &mut m, 31_000, 100., false).await;
+        {
+            let mut p = b.plaza.lock().unwrap();
+            assert_eq!(p.vencen.keys().collect::<Vec<_>>(), [B]);
+            p.avanzar(T + 31_000 + 135_000);
+            assert_eq!(p.vivas().len(), 1);
+            assert_eq!(p.esperando, Abiertas::from([(7, A.into())]));
+        }
+        // Lo que se lleva está cubierto hacia su lado, y sólo mientras Binance lo haya confirmado hace poco
+        let a = &m.registro.diario.seguros[A];
+        let cubre = [Some(Lado::Compra), Some(Lado::Venta), None].map(|l| a.cubre(l, T + 31_000));
+        assert_eq!(cubre, [true, false, false]);
+        assert!(!a.cubre(Some(Lado::Compra), T + 30_000 + 120_000));
+    }
+}
+
+/// Mientras la parada está por confirmar no se toca el temporizador: ni se quita el que hay ni se pone uno que se la lleve.
+#[tokio::test(start_paused = true)]
+async fn con_la_parada_en_duda_el_temporizador_se_queda_como_este() {
+    let (b, mut m) = iniciar();
+    m.registro.pendientes.insert(7, A.into());
+    pulso(&b, &mut m, 0, 100., false).await;
+    pulso(&b, &mut m, 30_000, 100., false).await;
+    let duda = |m: &mut Motor| {
+        let a = m.registro.diario.seguros.get_mut(A).unwrap();
+        a.vivas.values_mut().for_each(|v| v.1 = 0);
+    };
+    duda(&mut m);
+    m.renovar(&b, T + 45_000, false);
+    assert_eq!(m.auxiliares.len(), 1);
+    while let Some(fin) = m.auxiliares.join_next().await {
+        m.acuse_parada(fin.unwrap(), T + 45_000);
+    }
+    assert_eq!(b.plaza.lock().unwrap().vencen[A], T + 30_000 + 120_000);
+    // Confirmada, fuera. Y en duda otra vez, no se vuelve a poner
+    pulso(&b, &mut m, 91_000, 100., false).await;
+    pulso(&b, &mut m, 92_000, 100., false).await;
+    assert!(b.plaza.lock().unwrap().vencen.is_empty());
+    duda(&mut m);
+    m.renovar(&b, T + 140_000, false);
+    assert!(m.auxiliares.is_empty());
+}
+
+/// Sin órdenes que esperen, el temporizador ya no protege de nada y se llevaría la parada: se quita aunque esté por confirmar.
+#[tokio::test(start_paused = true)]
+async fn lo_lleno_con_la_parada_en_camino_quita_el_temporizador() {
+    let (b, mut m) = iniciar();
+    m.registro.pendientes.insert(7, A.into());
+    pulso(&b, &mut m, 0, 100., false).await;
+    assert!(b.plaza.lock().unwrap().vencen.contains_key(A));
+    m.registro.pendientes.clear();
+    b.plaza.lock().unwrap().perder_acuse = true;
+    pulso(&b, &mut m, 30_000, 100., false).await;
+    let mut p = b.plaza.lock().unwrap();
+    assert!(p.vencen.is_empty());
+    p.avanzar(T + 200_000);
+    assert_eq!(p.vivas().len(), 1);
+}
+
+/// Un no al quitarlo se repite a los diez segundos: a los treinta, uno de sesenta ya podría haberse llevado la parada.
+#[tokio::test(start_paused = true)]
+async fn un_no_al_quitar_el_temporizador_se_repite_antes_de_que_venza() {
+    let (b, mut m) = iniciar();
+    m.registro.pendientes.insert(7, A.into());
+    pulso(&b, &mut m, 0, 100., false).await;
+    pulso(&b, &mut m, 30_000, 100., false).await;
+    b.plaza.lock().unwrap().niega = Some(-1001);
+    pulso(&b, &mut m, 31_000, 100., false).await;
+    assert!(b.plaza.lock().unwrap().vencen.contains_key(A));
+    b.plaza.lock().unwrap().niega = None;
+    pulso(&b, &mut m, 40_999, 100., false).await;
+    assert!(b.plaza.lock().unwrap().vencen.contains_key(A));
+    pulso(&b, &mut m, 41_000, 100., false).await;
+    assert!(b.plaza.lock().unwrap().vencen.is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -1452,7 +1547,10 @@ async fn salto_sin_programa_y_seis_ordenes_en_el_servidor() {
         assert_eq!(p.esperando.len(), 6);
         p.avanzar(T + 165_000);
         if activa {
-            assert!(p.esperando.is_empty() && !p.posiciones.contains_key(A));
+            // Se van las que no tenían parada. Donde la hay siguen las dos cosas: lo que se llene lo cierra ella
+            let quedan: Vec<_> = p.esperando.values().map(String::as_str).collect();
+            assert_eq!(quedan, [A, B, C]);
+            assert!(!p.posiciones.contains_key(A));
             assert_eq!((p.posiciones.len(), p.vivas().len()), (2, 2));
         } else {
             assert!(p.peticiones.is_empty());
@@ -1694,7 +1792,7 @@ async fn sin_la_opcion_un_diario_con_reloj_no_hace_ninguna_peticion() {
 }
 
 #[tokio::test]
-async fn al_recuperar_internet_busca_el_id_antes_de_repetir_y_rearma_el_reloj() {
+async fn al_recuperar_internet_busca_el_id_antes_de_repetir_y_con_parada_quita_el_reloj() {
     let (b, mut m) = iniciar();
     m.registro.pendientes.insert(7, A.into());
     pulso(&b, &mut m, 0, 100.0, false).await;
@@ -1710,7 +1808,12 @@ async fn al_recuperar_internet_busca_el_id_antes_de_repetir_y_rearma_el_reloj() 
     assert!(!m.bloqueada(A, T + 132_000));
     let p = b.plaza.lock().unwrap();
     assert_eq!(p.vivas().len(), 1);
-    assert_eq!(p.vencen[A], T + 250_000);
+    assert!(!p.vencen.contains_key(A));
+    let mut relojes = p
+        .peticiones
+        .iter()
+        .filter(|(_, q, _, _)| q.contains("countdownTime="));
+    assert!(relojes.next_back().unwrap().1.ends_with("countdownTime=0"));
     assert_eq!(
         p.peticiones.iter().filter(|(_, _, _, n)| *n == 1).count(),
         2
@@ -1839,14 +1942,14 @@ pub(super) async fn altas_con_reloj_en_tres_tandas() {
         b.plaza.lock().unwrap().avanzar(T + ms);
         let nombres: Vec<_> = (0..n).map(|i| format!("R{ms}X{i}")).collect();
         for s in &nombres {
-            assert!(!m.registro.con_reloj(s));
+            assert!(!m.registro.con_reloj(s, None, T + ms));
         }
         m.renovar(&b, T + ms, false);
         while let Some(r) = m.auxiliares.join_next().await {
             m.acuse_parada(r.unwrap(), T + ms + 200);
         }
         for s in &nombres {
-            assert_eq!(m.registro.con_reloj(s), ms != 21000);
+            assert_eq!(m.registro.con_reloj(s, None, T + ms), ms != 21000);
         }
     }
     assert_eq!(oido::abre(&m.comun).relojes.len(), 59);
@@ -1856,7 +1959,7 @@ pub(super) async fn altas_con_reloj_en_tres_tandas() {
     while let Some(r) = m.auxiliares.join_next().await {
         m.acuse_parada(r.unwrap(), T + 60200);
     }
-    assert!(m.registro.con_reloj("R21000X0"));
+    assert!(m.registro.con_reloj("R21000X0", None, T + 60_000));
     assert!(b.plaza.lock().unwrap().vencen.contains_key("R21000X0"));
 }
 
