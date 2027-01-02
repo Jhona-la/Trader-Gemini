@@ -299,6 +299,97 @@ fn lo_que_se_espera_en_una_hora_sale_de_los_dos_plazos() {
     assert!(suben[3].cuesta.iter().all(|x| x.is_nan()) && !sabe.sabe_lo_que_cuesta());
 }
 
+/// Lo que han hecho en una hora los que se le parecen y su acción en dos, aparte de lo que han hecho todos. El caso que debe fallar:
+/// que cuente lo que hizo el parecido antes de esa hora, o lo que se ha movido él.
+#[test]
+fn sigue_lo_de_los_parecidos_y_lo_de_su_accion() {
+    let sabe = Aprendido::lee(&escrito()).unwrap();
+    let mut d = sueltos();
+    d.parecidos[3] = vec![(4, 0.75), (5, 0.25)];
+    let sigue = |mueve: &dyn Fn(&mut Vec<Minutos>)| {
+        let mut m = quietos(1560);
+        mueve(&mut m);
+        let (viejos, cerca) = parte(&d, &m).unwrap();
+        let cerca = |i: usize| cerca.get(i).cloned();
+        let (_, suben) = d.notas_y_espera(&viejos, cerca, T, &sabe, false).unwrap();
+        suben[3].sigue
+    };
+    let sube = |x: &mut [f64]| x.iter_mut().for_each(|x| *x *= 1.01);
+    let uno = 100.0 / 60f64.sqrt();
+    // Un 1 % es lo que se mueve cada uno en una hora, y a cada uno se le quita lo que han hecho de media los veinte
+    let aparte = 1.01f64.ln() / 0.01;
+    let media = aparte / N as f64;
+    for (que, da) in [
+        (sigue(&|m| sube(&mut m[4].precio[1530..])), 0.116 * (0.75 * aparte - media)),
+        (sigue(&|m| sube(&mut m[4].precio[1400..])), 0.0),
+        (sigue(&|m| sube(&mut m[3].precio[1530..])), -0.116 * media),
+        (sigue(&|m| sube(&mut m[3].indice[1450..])), 0.034 * (aparte - media) / 2f64.sqrt()),
+        (sigue(&|m| sube(&mut m[3].indice[1400..])), 0.0),
+    ] {
+        assert!((que - uno * da).abs() < 1e-9, "{que} {}", uno * da);
+    }
+}
+
+/// Si la regla no lo pide, lo que sigue no cuenta. Si lo pide, se suma a lo que se espera.
+#[test]
+fn lo_que_sigue_cuenta_lo_que_diga_la_regla() {
+    let d = sueltos();
+    let notas = puntos(&con([(0, 60.0), (1, -60.0)]));
+    let lleva = |sigue: f64, sube: f64, de_mas: f64| {
+        let mut espera = suben(&con([(0, sube), (1, -sube)]));
+        (espera[0].sigue, espera[1].sigue) = (de_mas, -de_mas);
+        let vista = Vista {
+            notas: &notas,
+            espera: &espera,
+            ahora: &quieta(),
+        };
+        let r = Reparto {
+            quita: 9.0,
+            suyo: 9.0,
+            en_uno: 4.0,
+            inclina: 1.0,
+            sigue,
+            ..juntos()
+        };
+        d.decide(&vista, &[0.0; N], &[true; N], &r).unwrap().pesos[0]
+    };
+    assert_eq!(lleva(0.0, 30.0, 10.0), lleva(0.0, 30.0, 0.0));
+    assert_eq!(lleva(1.0, 30.0, 10.0), lleva(0.0, 40.0, 0.0));
+    assert!(lleva(1.0, 30.0, 10.0) > lleva(0.5, 30.0, 10.0));
+}
+
+/// Dos que van juntos aparte de los demás se parecen; los que sólo van con todos, no.
+#[test]
+fn se_parecen_los_que_van_juntos_aparte_de_los_demas() {
+    use crate::bolsa_cerrada::{cambios, parecidos, reparto, Dentro, Serie, ANTES, HORAS};
+    let azar = |k: usize, t: usize| ((k * 7919 + t * 104_729 + k * t * 31) % 1009) as f64 / 1009.0 - 0.5;
+    let cierres: Vec<Vec<f64>> = (0..N)
+        .map(|k| {
+            let mut va = 100.0;
+            (0..HORAS)
+                .map(|t| {
+                    // Todos van con lo mismo; el 1 va además con el 0
+                    let suyo = azar(100 + if k == 1 { 0 } else { k }, t);
+                    va *= (0.01 * (azar(1, t) + suyo + 0.3 * azar(200 + k, t))).exp();
+                    va
+                })
+                .collect()
+        })
+        .collect();
+    let dinero = vec![1e6; HORAS];
+    let series: Vec<_> = (cierres.iter())
+        .map(|cierre| Serie { cierre, dinero: &dinero, se_opera: true })
+        .collect();
+    let dentro: Vec<_> = (cierres.iter().enumerate())
+        .map(|(i, c)| Dentro::mira(i, &cambios(&c[HORAS - ANTES - 1..]), &dinero).unwrap())
+        .collect();
+    let (contratos, _) = reparto(&dentro, &series, 0.1).unwrap();
+    let p = parecidos(&dentro, &contratos, 0.25);
+    assert_eq!(p[0], [(1, 1.0)]);
+    assert_eq!(p[1], [(0, 1.0)]);
+    assert!(p[2..].iter().all(Vec::is_empty), "{p:?}");
+}
+
 /// La orden que se llena no gana lo que dice la nota: se llena cuando el precio viene hacia ella. El caso que debe fallar: mirar
 /// al que vende con las medidas del que compra.
 #[test]

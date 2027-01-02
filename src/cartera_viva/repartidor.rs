@@ -113,6 +113,8 @@ pub(super) struct Manda {
     /// Con `aversion`, cuánto se cree de lo aprendido sobre lo que cuesta de verdad comprar o vender cada uno ahora, de cero a uno.
     /// Con cero, lo de siempre: algo fijo y algo de lo que se mueve.
     pub(super) coste: f64,
+    /// Con `aversion`, cuánto se cree de lo que siguen la acción y los contratos parecidos, de cero a uno. Con cero, nada.
+    pub(super) sigue: f64,
 }
 
 impl Default for Manda {
@@ -143,6 +145,7 @@ impl Default for Manda {
             aversion: None,
             garantia: None,
             coste: 0.0,
+            sigue: 0.0,
         }
     }
 }
@@ -187,12 +190,14 @@ impl Manda {
             })
             && (self.garantia).is_none_or(|x| self.aversion.is_some() && (0.5..=0.9).contains(&x))
             && (0.0..=1.0).contains(&self.coste)
-            && (self.coste == 0.0 || self.aversion.is_some())
+            && (0.0..=1.0).contains(&self.sigue)
+            && (self.coste == 0.0 && self.sigue == 0.0 || self.aversion.is_some())
     }
 
     pub(super) fn mira_a_todos(&self, r: &mut Reparto) {
         mira_a_todos(r, self.aversion, self.garantia);
         r.coste = self.coste;
+        r.sigue = self.sigue;
     }
 
     pub(super) fn tras(&self) -> u64 {
@@ -742,6 +747,10 @@ mod pruebas {
             (json!({"aversion": 25, "coste": 1.1}), false),
             (json!({"coste": 0.5}), false),
             (json!({"coste": 0}), true),
+            (json!({"aversion": 25, "sigue": 1}), true),
+            (json!({"aversion": 25, "sigue": 1.1}), false),
+            (json!({"sigue": 1}), false),
+            (json!({"sigue": 0}), true),
             (json!({"aversion": 25, "garantia": 0.9}), true),
             (json!({"aversion": 25, "garantia": 0.95}), false),
             (json!({"garantia": 0.9}), false),

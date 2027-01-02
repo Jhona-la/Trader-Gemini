@@ -379,6 +379,7 @@ fn banco_en_vivo() {
             .collect(),
         larga: larga(),
         juntos: solos(NOMBRES),
+        parecidos: vec![Vec::new(); NOMBRES],
     };
     let m: Vec<_> = inventa()
         .into_iter()

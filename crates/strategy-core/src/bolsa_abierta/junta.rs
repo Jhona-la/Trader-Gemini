@@ -8,8 +8,8 @@
 //! En 85 días de agosto a diciembre, contra la regla de cada uno lo suyo y con las mismas notas, gana la mitad más con 50 dólares
 //! y cuatro veces más con 500, y dentro del día cae la mitad. Estudio: PALANCA_QUE_SALE_SOLA_20261228.md.
 
-use super::{Cerca, Dia, Nota, CERCA, PLAZOS};
-use crate::bolsa_cerrada::{Contado, Decision, Reparto};
+use super::{Cerca, Dia, Nota, Viejos, CERCA, PLAZOS};
+use crate::bolsa_cerrada::{Contado, Decision, Reparto, SALTO};
 use crate::cartera_junta::{self, Ahora, Limites};
 
 /// Lo que se cumple de cada nota en la hora que viene: de la de un cuarto de hora, casi todo; de la de una hora, menos de la
@@ -33,6 +33,16 @@ const JUNTOS: f32 = 0.8;
 /// Lo que tiene que cambiar uno, en partes de lo más que cabe en él, para mandar una orden. Con la cuarta parte, que es lo que se
 /// pide a cada uno por su lado, la cartera se queda lejos de lo que se calcula: medio punto menos al día.
 const MEDIAS: f64 = 0.1;
+/// Desde cuánto se mueven dos a la vez, aparte de lo que hacen todos, para contar como parecidos.
+pub(super) const PARECIDOS: f64 = 0.25;
+/// Lo que sigue en la hora que viene, en lo que se mueve un minuto: por cada desviación que se han movido aparte los parecidos en la
+/// última hora, y por cada una que se ha movido aparte su propia acción en las dos últimas. Aprendido con 85 días de agosto a
+/// diciembre de 2026; con lo de agosto y septiembre solo, en los meses de después da lo mismo.
+const SIGUE: [f64; 2] = [0.116, 0.034];
+/// Las horas de cada uno de los dos.
+const HORAS_SIGUE: [f64; 2] = [1.0, 2.0];
+/// Lo más que cuenta, en desviaciones.
+const TOPE_SIGUE: f64 = 4.0;
 /// En cuántos minutos se mira si todo se mueve a la vez.
 const RATOS: [usize; 4] = [5, 15, 30, CERCA - 1];
 
@@ -68,6 +78,9 @@ fn se_mueve(precio: &[f64; CERCA], desvio: f64) -> f64 {
 pub struct Espera {
     /// Lo que sube.
     pub sube: f64,
+    /// Lo que sube de más, aparte de lo que dicen los árboles, porque lo suyo sigue: lo que ha hecho su acción en dos horas y lo que
+    /// han hecho los contratos que se le parecen en una. Los árboles miran a cada uno contra todos los demás, y eso no lo ven.
+    pub sigue: f64,
     /// Lo que cuesta de verdad comprarlo, y venderlo, sin la comisión, según las órdenes que se llenaron.
     pub cuesta: [f64; 2],
 }
@@ -75,6 +88,7 @@ pub struct Espera {
 impl Espera {
     pub const NADA: Self = Self {
         sube: f64::NAN,
+        sigue: 0.0,
         cuesta: [f64::NAN; 2],
     };
 }
@@ -111,6 +125,50 @@ impl Dia {
         }
     }
 
+    /// Lo que sigue cada uno de los que cuentan: [`Espera::sigue`], en lo que se mueve un minuto.
+    pub(super) fn siguen(
+        &self,
+        viejos: &Viejos,
+        cerca: impl Fn(usize) -> Option<Cerca>,
+    ) -> Vec<f64> {
+        // Lo que se ha movido el contrato en una hora, y su acción en dos
+        let movidos: Vec<[f64; 2]> = (self.contratos.iter().zip(&viejos.suyos))
+            .map(|(c, viejo)| {
+                let Some(m) = cerca(c.i) else {
+                    return [0.0; 2];
+                };
+                let precio = m.precio.iter().rfind(|x| x.is_finite());
+                let antes = Some(m.precio[0])
+                    .filter(|x| x.is_finite())
+                    .unwrap_or(viejo.precio);
+                let hace_dos = (viejo.minutos[1].iter().rev().nth(CERCA - 1)).unwrap_or(&f64::NAN);
+                let va = [
+                    precio.unwrap_or(&viejo.precio) - antes,
+                    m.indice[CERCA - 1] - hace_dos,
+                ];
+                va.map(|x| if x.abs() <= SALTO { x } else { 0.0 })
+            })
+            .collect();
+        let n = movidos.len().max(1) as f64;
+        let todos: [f64; 2] =
+            std::array::from_fn(|j| movidos.iter().map(|m| m[j]).sum::<f64>() / n);
+        let aparte: Vec<[f64; 2]> = (self.contratos.iter().zip(&movidos))
+            .map(|(c, m)| {
+                std::array::from_fn(|j| {
+                    (m[j] - c.con_todos * todos[j]) / (c.desvio * HORAS_SIGUE[j].sqrt())
+                })
+            })
+            .collect();
+        (self.parecidos.iter().zip(&aparte))
+            .map(|(suyos, suyo)| {
+                let ellos: f64 = suyos.iter().map(|(k, pesa)| pesa * aparte[*k][0]).sum();
+                ([ellos, suyo[1]].iter().zip(SIGUE))
+                    .map(|(x, cuanto)| cuanto * x.clamp(-TOPE_SIGUE, TOPE_SIGUE))
+                    .sum()
+            })
+            .collect()
+    }
+
     /// Cuánto debe haber de cada uno, mirándolos a todos a la vez. `lleva`, como en [`Dia::pesos_por_riesgo`]. `llega`, si en ese se
     /// puede entrar ahora: la hora la mira quien llama. El que no se sabe se queda como está. El que acaba de tener una noticia no
     /// sube, y sólo baja si pesa demasiado.
@@ -136,7 +194,12 @@ impl Dia {
         }
         let como_esta = |(c, varia): (&Contado, &f64)| {
             let hay = lleva[c.i];
-            let Espera { sube, cuesta } = vista.espera[c.i];
+            let Espera {
+                sube,
+                sigue,
+                cuesta,
+            } = vista.espera[c.i];
+            let sube = sube + reparto.sigue * sigue;
             let (gana, entra, sale) = match vista.notas[c.i] {
                 Nota::Puntos(_) | Nota::Sitio(..) if sube.is_finite() => (sube, llega[c.i], false),
                 Nota::Fuera => (0.0, false, true),

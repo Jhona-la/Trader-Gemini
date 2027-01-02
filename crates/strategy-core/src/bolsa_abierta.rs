@@ -15,7 +15,7 @@
 //! [`Dia::pesos`] le suma los minutos de los dos últimos días, y se puede llamar tantas veces como se quiera.
 
 use crate::bolsa_cerrada::{
-    cambios, con_todos, con_tope, cuentas, en_nueva_york, juntos, media_sesion, reparto, Contado,
+    cambios, con_todos, con_tope, cuentas, en_nueva_york, juntos, media_sesion, parecidos, reparto, Contado,
     Dentro, Reparto, Serie, ANTES, DIA_MS, HORAS, MINUTO_MS, ORDEN, SALTO,
 };
 use crate::bosque::{Bosque, Lector};
@@ -114,6 +114,8 @@ pub struct Dia {
     larga: Vec<f64>,
     /// Cuánto se mueven a la vez, por filas.
     juntos: Vec<f32>,
+    /// De cada uno, los que se le parecen y lo que pesan.
+    parecidos: Vec<Vec<(usize, f64)>>,
 }
 
 /// Lo que se sabe al acabar la última vela de `series`. `None` si no hay contratos bastantes.
@@ -127,6 +129,7 @@ pub fn dia(series: &[Serie]) -> Option<Dia> {
     let (contratos, filtro) = reparto(&dentro, series, SUELO)?;
     Some(Dia {
         series: series.len(),
+        parecidos: parecidos(&dentro, &contratos, junta::PARECIDOS),
         contratos,
         filtro,
         larga: larga(),
@@ -751,12 +754,15 @@ impl Dia {
     ) -> Option<(Vec<Nota>, Vec<Espera>)> {
         let mut notas = vec![Nota::NoSeSabe; self.series];
         let mut espera = vec![Espera::NADA; self.series];
-        for (c, x) in (self.contratos.iter()).zip(self.medidas(viejos, cerca, ahora_ms)?) {
+        let medidas = self.medidas(viejos, &cerca, ahora_ms)?;
+        let siguen = self.siguen(viejos, &cerca);
+        for ((c, x), sigue) in self.contratos.iter().zip(medidas).zip(siguen) {
             match x {
                 Ok((x, noticia)) => {
                     let mueve = c.desvio / 60f64.sqrt() * 1e4;
                     let suyo = &mut espera[c.i];
                     (notas[c.i], suyo.sube) = sabe.nota_y_hora(&x, mueve, noticia);
+                    suyo.sigue = sigue * mueve;
                     if cuestan {
                         suyo.cuesta = sabe.cuestan(&x, mueve);
                     }
@@ -1014,6 +1020,7 @@ mod pruebas {
                 .collect(),
             larga: larga(),
             juntos: solos(N),
+            parecidos: vec![Vec::new(); N],
         }
     }
 
@@ -1272,6 +1279,7 @@ mod pruebas {
         entre_todos: None,
         garantia: crate::bolsa_cerrada::GARANTIA,
         coste: 0.0,
+        sigue: 0.0,
         palancas: Vec::new(),
     };
     const SUYO: f64 = 0.09 / 0.21 / 7.0;
@@ -2057,6 +2065,7 @@ mod pruebas {
                 .collect(),
             larga: larga(),
             juntos: solos(n),
+            parecidos: vec![Vec::new(); n],
         };
         // Los minutos inventados acaban a la una de la madrugada
         let ahora = T - T % DIA_MS + (m[0].precio.len() as u64 - 1440) * MINUTO_MS;
@@ -2237,6 +2246,7 @@ mod pruebas {
                 filtro,
                 larga: larga(),
                 juntos: solos(m),
+                parecidos: vec![Vec::new(); m],
             };
             let min: Vec<_> = (0..m)
                 .map(|i| Minutos {

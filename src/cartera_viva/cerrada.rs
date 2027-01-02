@@ -301,6 +301,7 @@ impl Ajustes {
             entre_todos: self.entre_todos,
             garantia: regla::GARANTIA,
             coste: 0.0,
+            sigue: 0.0,
             palancas: Vec::new(),
         })
     }

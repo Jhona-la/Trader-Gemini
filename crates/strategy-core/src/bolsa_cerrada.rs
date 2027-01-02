@@ -309,6 +309,41 @@ pub(crate) fn juntos(dentro: &[Dentro]) -> Vec<f32> {
         .collect()
 }
 
+/// De cada uno, los que se mueven con él aparte de lo que hacen todos, con lo que pesa cada uno: el cuadrado de cuánto van a la vez,
+/// si pasa de `desde`. Lo que pesan suma uno.
+pub(crate) fn parecidos(
+    dentro: &[Dentro],
+    contratos: &[Contado],
+    desde: f64,
+) -> Vec<Vec<(usize, f64)>> {
+    let n = dentro.len() as f64;
+    let todos: Vec<f64> = (0..ANTES)
+        .map(|t| dentro.iter().map(|d| d.antes[t] * d.desvio).sum::<f64>() / n)
+        .collect();
+    let aparte: Vec<Vec<f64>> = (dentro.iter().zip(contratos))
+        .map(|(d, c)| {
+            let va = |(z, m): (&f64, &f64)| z - c.con_todos * m / d.desvio;
+            let r: Vec<_> = d.antes.iter().zip(&todos).map(va).collect();
+            let largo = r.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-12);
+            r.into_iter().map(|x| x / largo).collect()
+        })
+        .collect();
+    (aparte.iter().enumerate())
+        .map(|(i, a)| {
+            let junto = |b: &Vec<f64>| a.iter().zip(b).map(|(a, b)| a * b).sum::<f64>();
+            let mut suyos: Vec<_> = (aparte.iter().enumerate())
+                .filter(|(k, _)| *k != i)
+                .map(|(k, b)| (k, junto(b)))
+                .filter(|(_, x)| *x > desde)
+                .map(|(k, x)| (k, x * x))
+                .collect();
+            let suma: f64 = suyos.iter().map(|(_, x)| x).sum();
+            suyos.iter_mut().for_each(|(_, x)| *x /= suma);
+            suyos
+        })
+        .collect()
+}
+
 /// Lo que cuenta un dólar de cada uno para saber a qué lado va la cartera: uno, y también lo que se mueve.
 pub(crate) fn cuentas(series: usize, contratos: &[Contado]) -> [Vec<f64>; 2] {
     let mut mueve = vec![1.0; series];
@@ -428,6 +463,11 @@ pub struct Reparto {
     /// Con la bolsa abierta y `aversion`, cuánto se cree de lo aprendido sobre lo que cuesta cambiar, de cero a uno. Con cero, lo
     /// de siempre: algo fijo y algo de lo que se mueve cada uno.
     pub coste: f64,
+    /// Con la bolsa abierta y `aversion`, cuánto se cree de lo que siguen la acción y los contratos parecidos: [`Espera::sigue`]. De
+    /// cero a uno.
+    ///
+    /// [`Espera::sigue`]: crate::bolsa_abierta::Espera::sigue
+    pub sigue: f64,
     /// Los dólares que deja llevar Binance de cada uno por cada uno de margen. Sólo hacen falta con `aversion`.
     pub palancas: Vec<f64>,
     /// Grupos con los índices de esta foto.
@@ -1747,6 +1787,7 @@ pub(crate) mod pruebas {
         entre_todos: None,
         garantia: GARANTIA,
         coste: 0.0,
+        sigue: 0.0,
         palancas: Vec::new(),
     };
 
