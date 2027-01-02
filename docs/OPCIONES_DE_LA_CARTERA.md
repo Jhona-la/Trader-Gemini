@@ -18,7 +18,7 @@ Un nombre que empiece por TG_CARTERA_ y no esté aquí, o un interruptor que no 
 | TG_CARTERA_PAREJAS | Veces el capital en parejas (misma moneda vendida en un contrato y comprada en el otro) | 0: ninguna | 0.1 a 5, o 0 | Fuera de rango o con reparto de cuenta: no arranca |
 | TG_CARTERA_BOLSA_TAMANO | Tamaño propio de los contratos de bolsa | El de TG_CARTERA_TAMANO | 1 a 8; hasta 14 sólo con TG_CARTERA_BOLSA_EN_UNO | Fuera de rango: no arranca |
 | TG_CARTERA_BOLSA_EN_UNO | Cada contrato de bolsa lleva lo suyo según su peor salto | Apagado: todos llevan lo mismo | 0.05 a 1.2 | Fuera de rango: no arranca |
-| TG_CARTERA_BOLSA_PIERDE | Parte de la cuenta que se puede llevar ese salto | 0.09 | 0.05 a 0.2, sólo con EN_UNO | Sin EN_UNO o fuera de rango: no arranca |
+| TG_CARTERA_BOLSA_PIERDE | Parte de la cuenta que se puede llevar ese salto | 0.09 | 0.01 a 0.2, sólo con EN_UNO | Sin EN_UNO o fuera de rango: no arranca |
 | TG_CARTERA_BOLSA_SUELTA | Con la bolsa cerrada, parte de la cuenta que se puede llevar en una hora que todo se mueva a la vez. Cuanto más se mueve el conjunto, menos se deja inclinar la cartera, y lo que sobra a un lado sale cruzando | Off: sólo el tope de siempre a la inclinación, y se sale esperando | 0.02 a 0.2, sólo con EN_UNO | Sin EN_UNO o fuera de rango: no arranca |
 | TG_CARTERA_BOLSA_SEMANA_DOLARES | Lo más que se pone en un contrato con la bolsa abierta, en dólares | Sin tope en dólares | 10 o más, sólo con EN_UNO | Menor de 10 o sin EN_UNO: no arranca |
 | TG_MONEDAS_BOT | Contratos USDT que son del bot; la cartera no los toca | Sin reparto: cuenta entera | Lista USDT por comas, con TG_PARTE_CAPITAL | Sola o mal formada: no arranca |
