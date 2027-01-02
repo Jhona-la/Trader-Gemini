@@ -948,6 +948,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "strategy-core",
  "sysinfo 0.39.6",
  "zip",
 ]

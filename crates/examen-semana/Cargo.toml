@@ -5,6 +5,7 @@ edition = "2021"
 description = "Pasa por el programa de la cartera cada día que apuntó graba_bolsa.exe, y escribe lo que habría ganado"
 
 [dependencies]
+strategy-core = { path = "../strategy-core" }
 chrono = "0.4"
 flate2 = "=1.1.9"
 hex = "0.4"
