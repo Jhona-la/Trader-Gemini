@@ -160,7 +160,8 @@ impl Bosque {
     /// Lo que da [`Bosque::nota`] con cada fila, mucho antes. Se va árbol a árbol y no fila a fila: un árbol cabe en la memoria
     /// que el procesador tiene más a mano, y el bosque entero, no.
     pub(crate) fn notas<const N: usize>(&self, filas: &[[f64; N]]) -> Vec<f64> {
-        const { assert!(N <= 16) };
+        // Con más de dieciséis no compila
+        let () = const { [(); 17][N] };
         debug_assert!(filas.iter().flatten().all(|x| x.is_finite()));
         let en_corto = |x: &[f64; N]| {
             let mut mira = [0f32; 16];
