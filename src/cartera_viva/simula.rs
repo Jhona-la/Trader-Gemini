@@ -2488,6 +2488,7 @@ async fn la_cartera_entera_contra_el_libro_grabado() {
             contratos: std::env::var("TG_CARTERA_BOLSA_CONTRATOS")
                 .ok()
                 .map(|x| x.parse().unwrap()),
+            entre_todos: numero("TG_CARTERA_TOPE"),
             juntos: std::env::var("TG_CARTERA_BOLSA_JUNTOS")
                 .ok()
                 .map(|x| x.parse().unwrap()),

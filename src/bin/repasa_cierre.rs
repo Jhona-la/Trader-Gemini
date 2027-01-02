@@ -440,6 +440,7 @@ struct Marcha {
     cada_uno: Option<[f64; 2]>,
     suelta: Option<f64>,
     juntos: Option<usize>,
+    entre_todos: Option<f64>,
     /// Las reglas que dijo para la bolsa cerrada, y desde cuándo mandó cada una, si las llevaba según el dinero.
     cierra: Vec<(u64, Cierra)>,
     huella: Option<String>,
@@ -464,6 +465,7 @@ impl Marcha {
                 }
                 ["BOLSA", "SUELTA", x, ..] => m.suelta = numero(x),
                 ["BOLSA", "JUNTOS", x, ..] => m.juntos = x.trim_end_matches(':').parse().ok(),
+                ["BOLSA", "TOPE", x, ..] => m.entre_todos = numero(x),
                 ["BOLSA", "CERRADA", ms, "CON", _, "DOLARES", regla] => {
                     match ms.parse().ok().zip(Cierra::lee(regla)) {
                         Some(x) => m.cierra.push(x),
@@ -552,6 +554,7 @@ fn lo_que_hizo(carpeta: &Path, cierre: &Cierre) -> Resultado<Vec<DeVerdad>> {
                             cada_uno: m.cada_uno,
                             suelta: m.suelta,
                             juntos: m.juntos,
+                            entre_todos: m.entre_todos,
                             cierra: m.cierra.clone(),
                             pone: m.pone.clone(),
                             desde,
@@ -937,6 +940,15 @@ fn todos(carpeta: &Path, cuentas: &[[f64; 2]], corrida: Option<(&Path, bool)>) -
     }
 }
 
+/// El tope de la cuenta entera, si se pide como al programa.
+fn lee_tope() -> Resultado<Option<f64>> {
+    let Ok(x) = env::var("TG_CARTERA_TOPE") else {
+        return Ok(None);
+    };
+    let x = x.parse().ok().filter(|x| (1.0..=20.0).contains(x));
+    Ok(Some(x.ok_or("TG_CARTERA_TOPE va de 1 a 20")?))
+}
+
 fn simula(archivos: [&str; 3], cuenta: f64, veces: f64, como: Option<&str>) -> Resultado<()> {
     let [tratos, contratos, aprendido] = archivos.map(Path::new);
     let mut cierre = Cierre::lee(abre(tratos)?, &lee_contratos(contratos)?)?;
@@ -951,6 +963,7 @@ fn simula(archivos: [&str; 3], cuenta: f64, veces: f64, como: Option<&str>) -> R
         cada_uno: pierde.map(|x| [en_uno(x), x]),
         suelta: como.map(|_| SUELTA),
         juntos: como.map(|_| JUNTOS),
+        entre_todos: lee_tope()?,
         cierra: match regla {
             Some(ruta) => {
                 let regla = Cierra::lee(&fs::read_to_string(ruta)?).ok_or("la regla no vale")?;

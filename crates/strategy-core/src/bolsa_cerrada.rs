@@ -420,6 +420,9 @@ pub struct Reparto {
     /// Con `aversion`, el total no se queda en `veces`: llega hasta donde den el riesgo y el margen que pide Binance por cada
     /// contrato. Entonces `veces` sólo dice qué parte de esa cartera se lleva, y con catorce va entera.
     pub sin_tope: bool,
+    /// Aun con `sin_tope`, lo más que se lleva entre todos si el programa tiene uno, en veces la cuenta. Quien reparte tiene que
+    /// saberlo: si no, pide más de lo que se le va a dejar y se queda con lo que llegue primero.
+    pub entre_todos: Option<f64>,
     /// La parte de la cuenta que ocupa el margen de lo que se quiere llevar. Lo normal, [`GARANTIA`].
     pub garantia: f64,
     /// Con la bolsa abierta y `aversion`, cuánto se cree de lo aprendido sobre lo que cuesta cambiar, de cero a uno. Con cero, lo
@@ -553,7 +556,10 @@ impl Reparto {
     pub(crate) fn palanca(&self, i: usize) -> f64 {
         let caben = self.veces / self.garantia;
         let deja = |p: &f64| match self.sin_tope {
-            true => p * self.veces / ENTERA,
+            true => {
+                let mas = self.entre_todos.unwrap_or(f64::INFINITY);
+                (p * self.veces / ENTERA).min(mas / self.garantia)
+            }
             false => p.min(caben),
         };
         self.palancas.get(i).map_or(caben, deja).max(1.0)
@@ -1738,6 +1744,7 @@ pub(crate) mod pruebas {
         suelta: None,
         aversion: None,
         sin_tope: false,
+        entre_todos: None,
         garantia: GARANTIA,
         coste: 0.0,
         palancas: Vec::new(),

@@ -1269,6 +1269,7 @@ mod pruebas {
         suelta: None,
         aversion: None,
         sin_tope: false,
+        entre_todos: None,
         garantia: crate::bolsa_cerrada::GARANTIA,
         coste: 0.0,
         palancas: Vec::new(),

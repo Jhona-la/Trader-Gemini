@@ -113,6 +113,8 @@ pub struct Corrida {
     pub cada_uno: Option<[f64; 2]>,
     pub suelta: Option<f64>,
     pub juntos: Option<usize>,
+    /// Lo más que se ponía entre todos si la regla no lo decía.
+    pub entre_todos: Option<f64>,
     pub cierra: Vec<(u64, Cierra)>,
     /// La parte de la cuenta que ponía, y desde cuándo. Con cero no abría nada.
     pub pone: Vec<(u64, f64)>,
@@ -785,6 +787,7 @@ impl<'a> Visto<'a> {
             pierde: corrida.cada_uno.map_or(QUITA, |[_, pierde]| pierde),
             suelta: corrida.suelta,
             juntos: corrida.juntos,
+            entre_todos: corrida.entre_todos,
             ..Default::default()
         };
         let vivos = self.vivos(&fotos, &ajustes);
@@ -1250,6 +1253,7 @@ mod pruebas {
             cada_uno: Some([0.56, 0.09]),
             suelta,
             juntos: None,
+            entre_todos: None,
             cierra: Vec::new(),
             pone: Vec::new(),
             desde: CIERRA,
@@ -1606,6 +1610,7 @@ mod pruebas {
             cada_uno: None,
             suelta: None,
             juntos: None,
+            entre_todos: None,
             cierra: Vec::new(),
             pone: Vec::new(),
             desde: CIERRA,

@@ -218,6 +218,9 @@ pub(super) struct Ajustes {
     /// En cuántos contratos se tiene posición a la vez, contando los que están entrando. Binance se guarda dejar en sólo cerrar
     /// a quien tenga algo en cincuenta o más.
     pub(super) juntos: Option<usize>,
+    /// Lo más que se lleva entre todos, en veces la cuenta, cuando la regla no le pone tope: el de la cuenta entera, que mira cada
+    /// orden antes de mandarla.
+    pub(super) entre_todos: Option<f64>,
     /// Los que esta vez no se operan: el día que una acción se parte, su contrato puede valer la mitad durante una hora.
     pub(super) quita: BTreeSet<String>,
     /// Los que con la bolsa abierta no pagan, según lo que dejaron las noches anteriores. PREREGISTRO_LOS_QUE_NO_PAGAN.md.
@@ -295,6 +298,7 @@ impl Ajustes {
             suelta: self.suelta,
             aversion: None,
             sin_tope: false,
+            entre_todos: self.entre_todos,
             garantia: regla::GARANTIA,
             coste: 0.0,
             palancas: Vec::new(),
@@ -318,6 +322,7 @@ impl Default for Ajustes {
             delante: false,
             contratos: None,
             juntos: None,
+            entre_todos: None,
             quita: BTreeSet::new(),
             quita_semana: BTreeSet::new(),
             resultados: None,
@@ -1030,7 +1035,7 @@ impl Vivo {
         // Redondear al lote más cercano puede pasar del total: un poco, y no más. Con la bolsa abierta ocupa su sitio lo que
         // se lleva, y con ella cerrada, lo que se va a quedar. Sin tope, lo que manda es el margen
         let mut bruto = match self.sin_tope() {
-            Some(_) => f64::INFINITY,
+            Some(_) => (self.ajustes.entre_todos).map_or(f64::INFINITY, |x| x * capital - fuera),
             None => 1.05 * total - fuera,
         };
         for (hay, p) in lleva.iter().zip(&pesos) {
@@ -1975,19 +1980,32 @@ pub(super) mod pruebas {
         assert!(!v.les_falta_palanca(&c).contains_key("C03USDT"));
         c.palancas.extend(faltan);
         assert!(v.les_falta_palanca(&c).is_empty(), "ya la tienen");
-        let mut memoria = Memoria::default();
-        for k in 0..200 {
-            let t = v.mirado + k * 15_000;
-            let q = v.pesos(&mirada, t, &c, &reglas, &mut memoria).unwrap();
-            let hay = |p: f64| (p * 1400.0 / 100.0 * 1000.0).round() / 1000.0;
-            c.posiciones = (q.pesos.iter())
-                .map(|(s, p)| (s.clone(), hay(p.0)))
-                .filter(|(_, q)| *q != 0.0)
-                .collect();
-        }
-        let lleva: f64 = c.posiciones.values().map(|q| q.abs()).sum();
+        let mut llega = |tope| {
+            v.ajustes.entre_todos = tope;
+            c.posiciones.clear();
+            let mut memoria = Memoria::default();
+            let mut mas = 0.0f64;
+            for k in 0..200 {
+                let t = v.mirado + k * 15_000;
+                let q = v.pesos(&mirada, t, &c, &reglas, &mut memoria).unwrap();
+                let hay = |p: f64| (p * 1400.0 / 100.0 * 1000.0).round() / 1000.0;
+                c.posiciones = (q.pesos.iter())
+                    .map(|(s, p)| (s.clone(), hay(p.0)))
+                    .filter(|(_, q)| *q != 0.0)
+                    .collect();
+                mas = mas.max(c.posiciones.values().map(|q| q.abs()).sum());
+            }
+            mas
+        };
         // Veinte contratos y de cada uno como mucho 1,12 veces: ahora paran ahí, y no en catorce
+        let lleva = llega(None);
         assert!((16.0..=22.5).contains(&lleva), "{lleva}");
+        // Si la cuenta entera tiene tope, se reparte sabiéndolo: nunca pide más, y lo que cabe se pone
+        for tope in [14.0, 10.0] {
+            let lleva = llega(Some(tope));
+            let bien = lleva <= tope + 1e-9 && lleva > 0.9 * tope;
+            assert!(bien, "{lleva} con {tope}");
+        }
     }
 
     #[test]

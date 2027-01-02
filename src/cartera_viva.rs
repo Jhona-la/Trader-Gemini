@@ -403,6 +403,7 @@ fn ajustes(config: &Configuracion<'_>) -> Resultado<cerrada::Ajustes> {
         delante: config.delante_bolsa,
         contratos: config.contratos_bolsa,
         juntos: config.juntos_bolsa,
+        entre_todos: config.tope,
         quita: config.quita_bolsa.map_or(Ok(BTreeSet::new()), lista)?,
         quita_semana: match config.repartidor {
             Some(r) => r.quita.clone(),
@@ -6195,6 +6196,9 @@ pub async fn ejecutar(
     }
     if let Some(n) = ajustes.juntos {
         println!("BOLSA JUNTOS {n}: con posición en tantos contratos, no entra en otro");
+    }
+    if let Some(x) = ajustes.entre_todos {
+        println!("BOLSA TOPE {x}: lo más que se lleva entre todos, aunque quede margen");
     }
     if !ajustes.quita.is_empty() {
         println!("BOLSA SIN {:?}", ajustes.quita);
