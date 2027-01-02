@@ -967,6 +967,39 @@ async fn con_la_parada_en_duda_el_temporizador_se_queda_como_este() {
     assert!(m.auxiliares.is_empty());
 }
 
+/// Sin órdenes que esperen, el temporizador ya no protege de nada y se llevaría la parada: se quita aunque esté por confirmar.
+#[tokio::test(start_paused = true)]
+async fn lo_lleno_con_la_parada_en_camino_quita_el_temporizador() {
+    let (b, mut m) = iniciar();
+    m.registro.pendientes.insert(7, A.into());
+    pulso(&b, &mut m, 0, 100., false).await;
+    assert!(b.plaza.lock().unwrap().vencen.contains_key(A));
+    m.registro.pendientes.clear();
+    b.plaza.lock().unwrap().perder_acuse = true;
+    pulso(&b, &mut m, 30_000, 100., false).await;
+    let mut p = b.plaza.lock().unwrap();
+    assert!(p.vencen.is_empty());
+    p.avanzar(T + 200_000);
+    assert_eq!(p.vivas().len(), 1);
+}
+
+/// Un no al quitarlo se repite a los diez segundos: a los treinta, uno de sesenta ya podría haberse llevado la parada.
+#[tokio::test(start_paused = true)]
+async fn un_no_al_quitar_el_temporizador_se_repite_antes_de_que_venza() {
+    let (b, mut m) = iniciar();
+    m.registro.pendientes.insert(7, A.into());
+    pulso(&b, &mut m, 0, 100., false).await;
+    pulso(&b, &mut m, 30_000, 100., false).await;
+    b.plaza.lock().unwrap().niega = Some(-1001);
+    pulso(&b, &mut m, 31_000, 100., false).await;
+    assert!(b.plaza.lock().unwrap().vencen.contains_key(A));
+    b.plaza.lock().unwrap().niega = None;
+    pulso(&b, &mut m, 40_999, 100., false).await;
+    assert!(b.plaza.lock().unwrap().vencen.contains_key(A));
+    pulso(&b, &mut m, 41_000, 100., false).await;
+    assert!(b.plaza.lock().unwrap().vencen.is_empty());
+}
+
 #[tokio::test(start_paused = true)]
 async fn reloj_corto_se_renueva_a_veinte() {
     let (b, mut m) = iniciar();
