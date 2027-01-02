@@ -39,7 +39,7 @@
 | `/fapi/v3/positionRisk` | GET | 5 ✔ | [Vigilante y ADL](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/trade), sustituye su lectura V2 | executor.rs posiciones_vigilante |
 | `/fapi/v1/userTrades` | GET | 5 ✔ (doc oficial USD-M Trade, consultada 2026-12-25) | [Lo comprado y vendido de una moneda](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/trade), con su comisión: lo que costó cada reparto de la cartera, cada cuatro horas y siempre con `symbol` | cartera_viva/apunte.rs |
 | `/fapi/v1/algoOrder` | GET | 1 ✔ | Estado de la parada por clientAlgoId | cartera_viva/parada.rs |
-| `/fapi/v1/countdownCancelAll` | POST | 10 ✔ | Temporizador de las órdenes de un contrato | cartera_viva/parada.rs |
+| `/fapi/v1/countdownCancelAll` | POST | 10 ✔ | Temporizador de las órdenes de un contrato. Al vencer quita también las condicionales de `algoOrder`, paradas incluidas (Testnet, 29 dic 2026). Con `countdownTime=0` se apaga | cartera_viva/parada.rs |
 
 ### Corte F0 de A4: comportamiento instalado frente a candidato
 
